@@ -1,2 +1,3 @@
 out/
 play/web/dist/
+__pycache__/
