@@ -921,9 +921,11 @@ priv fn rasterize_triangle(
     if !std.f32.is_finite(area) {
         return
     }
-    if opts.backface_cull && area >= 0.0 {
+    let back = area >= 0.0
+    if opts.backface_cull && back && !material.double_sided {
         return
     }
+    let face_sign: f32 = if back && material.double_sided { -1.0 } else { 1.0 }
     if std.f32.abs(area) < 1e-5 {
         return
     }
@@ -966,7 +968,7 @@ priv fn rasterize_triangle(
                         let wp_sum = math.Vec3.add(math.Vec3.add(math.Vec3.scale(v0.world_pos, b0), math.Vec3.scale(v1.world_pos, b1)), math.Vec3.scale(v2.world_pos, b2))
                         let wp = math.Vec3.scale(wp_sum, persp)
                         let wn_sum = math.Vec3.add(math.Vec3.add(math.Vec3.scale(v0.world_normal, b0), math.Vec3.scale(v1.world_normal, b1)), math.Vec3.scale(v2.world_normal, b2))
-                        let wn = math.Vec3.scale(wn_sum, persp)
+                        let wn = math.Vec3.scale(wn_sum, persp * face_sign)
                         let uv_sum = math.Vec2.add(math.Vec2.add(math.Vec2.scale(v0.uv, b0), math.Vec2.scale(v1.uv, b1)), math.Vec2.scale(v2.uv, b2))
                         let uv = math.Vec2.scale(uv_sum, persp)
                         let tex_rgb = if tex is .Some(t) {
@@ -1193,9 +1195,11 @@ priv fn rasterize_triangle_lit(
     if !std.f32.is_finite(area) {
         return
     }
-    if opts.backface_cull && area >= 0.0 {
+    let back = area >= 0.0
+    if opts.backface_cull && back && !material.double_sided {
         return
     }
+    let face_sign: f32 = if back && material.double_sided { -1.0 } else { 1.0 }
     if std.f32.abs(area) < 1e-5 {
         return
     }
@@ -1245,7 +1249,7 @@ priv fn rasterize_triangle_lit(
                         let wp_sum = math.Vec3.add(math.Vec3.add(math.Vec3.scale(v0.world_pos, b0), math.Vec3.scale(v1.world_pos, b1)), math.Vec3.scale(v2.world_pos, b2))
                         let wp = math.Vec3.scale(wp_sum, persp)
                         let wn_sum = math.Vec3.add(math.Vec3.add(math.Vec3.scale(v0.world_normal, b0), math.Vec3.scale(v1.world_normal, b1)), math.Vec3.scale(v2.world_normal, b2))
-                        let wn = safe_normalize(math.Vec3.scale(wn_sum, persp))
+                        let wn = safe_normalize(math.Vec3.scale(wn_sum, persp * face_sign))
                         let uv_sum = math.Vec2.add(math.Vec2.add(math.Vec2.scale(v0.uv, b0), math.Vec2.scale(v1.uv, b1)), math.Vec2.scale(v2.uv, b2))
                         let uv = math.Vec2.scale(uv_sum, persp)
                         let tex_rgb = if tex is .Some(t) {

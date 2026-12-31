@@ -1,0 +1,171 @@
+/// Behavioural tests for friction, spin, stacking, kinematic bodies, and shared collision queries.
+namespace dasp.phys
+
+priv const TICK: f32 = 0.016_666_668
+priv const G: math.Vec3 = math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+
+priv fn add_floor(mut w: dasp.ecs.World) -> dasp.EntityId {
+    let id = w.spawn("floor", dasp.Transform3D.identity())
+    let _ = w.set_collider(id, .Some(dasp.Collider.Plane { normal: math.Vec3.Y, offset: 0.0 }))
+    id
+}
+
+priv fn add_body(mut w: dasp.ecs.World, t: dasp.Transform3D, c: dasp.Collider, b: dasp.RigidBody) -> dasp.EntityId {
+    let id = w.spawn("body", t)
+    let _ = w.set_collider(id, .Some(c))
+    let _ = w.set_body(id, .Some(b))
+    id
+}
+
+priv fn run(mut w: dasp.ecs.World, steps: u32) {
+    for _i in 0u32..steps {
+        let _ = step_world(mut w, TICK, G)
+    }
+}
+
+priv fn pose(w: dasp.ecs.World, id: dasp.EntityId) -> dasp.Transform3D {
+    w.local_transform(id) ?? dasp.Transform3D.identity()
+}
+
+priv fn body_of(w: dasp.ecs.World, id: dasp.EntityId) -> dasp.RigidBody {
+    w.body(id) ?? dasp.RigidBody.static_body(0.0)
+}
+
+test "friction stops a sliding crate and a frictionless one keeps going" {
+    let w = dasp.ecs.World.new()
+    let _ = add_floor(mut w)
+    let crate = dasp.Collider.Box { half_extents: math.Vec3.splat(0.5) }
+    let start = math.Vec3.new(4.0, 0.0, 0.0)
+    let rough = add_body(mut w, dasp.Transform3D.from_pos(math.Vec3.new(0.0, 0.5, 0.0)), crate, dasp.RigidBody { velocity: start, friction: 0.8, restitution: 0.0 })
+    let ice = add_body(mut w, dasp.Transform3D.from_pos(math.Vec3.new(0.0, 0.5, 5.0)), crate, dasp.RigidBody { velocity: start, friction: 0.0, restitution: 0.0, linear_damping: 0.0 })
+    run(mut w, 120u32)
+    assert body_of(w, rough).velocity.length() < 0.05
+    assert std.f32.abs(body_of(w, ice).velocity.x - 4.0) < 0.05
+    assert pose(w, ice).pos.x > pose(w, rough).pos.x + 3.0
+}
+
+test "a tilted crate tumbles flat and comes to rest" {
+    let w = dasp.ecs.World.new()
+    let _ = add_floor(mut w)
+    let tilt = math.Quat.from_rotation_z(0.5).mul(math.Quat.from_rotation_x(0.3))
+    let id = add_body(mut w, dasp.Transform3D.from_pos_rot(math.Vec3.new(0.0, 2.0, 0.0), tilt), .Box { half_extents: math.Vec3.splat(0.5) }, dasp.RigidBody.dynamic(1.0, 0.1))
+    run(mut w, 300u32)
+    let t = pose(w, id)
+    let flat = std.f32.max(std.f32.abs(t.up().y), std.f32.max(std.f32.abs(t.right().y), std.f32.abs(t.forward().y)))
+    assert flat > 0.999
+    assert std.f32.abs(t.pos.y - 0.5) < 0.02
+    assert body_of(w, id).velocity.length() < 0.05
+    assert body_of(w, id).angular_velocity.length() < 0.05
+}
+
+test "a stack of five crates stands" {
+    let w = dasp.ecs.World.new()
+    let _ = add_floor(mut w)
+    let ids: Vec<dasp.EntityId> = []
+    for i in 0u32..5u32 {
+        let y = 0.5 + i.to_f32() * 1.001
+        ids.push(add_body(mut w, dasp.Transform3D.from_pos(math.Vec3.new(0.0, y, 0.0)), .Box { half_extents: math.Vec3.splat(0.5) }, dasp.RigidBody.dynamic(1.0, 0.0)))
+    }
+    run(mut w, 600u32)
+    for i in 0u64..5u64 {
+        let p = pose(w, ids[i]).pos
+        assert std.f32.abs(p.y - (0.5 + i.to_f32())) < 0.05
+        assert std.f32.abs(p.x) < 0.05 && std.f32.abs(p.z) < 0.05
+    }
+}
+
+test "friction turns sliding into rolling" {
+    let w = dasp.ecs.World.new()
+    let _ = add_floor(mut w)
+    let id = add_body(mut w, dasp.Transform3D.from_pos(math.Vec3.new(0.0, 0.5, 0.0)), .Sphere { radius: 0.5 }, dasp.RigidBody { velocity: math.Vec3.new(7.0, 0.0, 0.0), restitution: 0.0, linear_damping: 0.0 })
+    run(mut w, 120u32)
+    let b = body_of(w, id)
+    // A solid sphere that starts sliding settles at 5/7 of its launch speed, rolling without slip.
+    assert std.f32.abs(b.velocity.x - 5.0) < 0.1
+    assert std.f32.abs(b.angular_velocity.z + b.velocity.x / 0.5) < 0.2
+}
+
+test "a sphere rolls down a rotated box" {
+    let w = dasp.ecs.World.new()
+    let ramp = w.spawn("ramp", dasp.Transform3D.from_pos_rot(math.Vec3.ZERO, math.Quat.from_rotation_z(0.4)))
+    let _ = w.set_collider(ramp, .Some(dasp.Collider.Box { half_extents: math.Vec3.new(5.0, 0.5, 5.0) }))
+    let id = add_body(mut w, dasp.Transform3D.from_pos(math.Vec3.new(1.0, 1.7, 0.0)), .Sphere { radius: 0.4 }, dasp.RigidBody.dynamic(1.0, 0.0))
+    run(mut w, 60u32)
+    assert pose(w, id).pos.x < 0.0
+    assert body_of(w, id).angular_velocity.z > 1.0
+}
+
+test "a kinematic platform carries its passenger" {
+    let w = dasp.ecs.World.new()
+    let lift = add_body(mut w, dasp.Transform3D.identity(), .Box { half_extents: math.Vec3.new(2.0, 0.25, 2.0) }, dasp.RigidBody.kinematic(math.Vec3.new(1.0, 0.0, 0.0), math.Vec3.ZERO))
+    let rider = add_body(mut w, dasp.Transform3D.from_pos(math.Vec3.new(0.0, 0.75, 0.0)), .Box { half_extents: math.Vec3.splat(0.5) }, dasp.RigidBody.dynamic(1.0, 0.0))
+    run(mut w, 120u32)
+    assert std.f32.abs(pose(w, lift).pos.x - 2.0) < 0.01
+    assert std.f32.abs(pose(w, rider).pos.x - 2.0) < 0.25
+    assert std.f32.abs(pose(w, rider).pos.y - 0.75) < 0.02
+}
+
+test "a capsule falls over and rests on its side" {
+    let w = dasp.ecs.World.new()
+    let _ = add_floor(mut w)
+    let lean = math.Quat.from_rotation_z(0.2)
+    let id = add_body(mut w, dasp.Transform3D.from_pos_rot(math.Vec3.new(0.0, 1.0, 0.0), lean), .Capsule { radius: 0.3, half_height: 0.6 }, dasp.RigidBody.dynamic(1.0, 0.0))
+    run(mut w, 240u32)
+    assert std.f32.abs(pose(w, id).up().y) < 0.05
+    assert std.f32.abs(pose(w, id).pos.y - 0.3) < 0.02
+}
+
+test "apply_impulse spins only when off center and respects lock_rotation" {
+    let w = dasp.ecs.World.new()
+    let crate = dasp.Collider.Box { half_extents: math.Vec3.splat(0.5) }
+    let free = add_body(mut w, dasp.Transform3D.identity(), crate, dasp.RigidBody.dynamic(2.0, 0.0))
+    let locked = add_body(mut w, dasp.Transform3D.identity(), crate, dasp.RigidBody { lock_rotation: true })
+    let j = math.Vec3.new(4.0, 0.0, 0.0)
+    assert apply_impulse(mut w, free, j, math.Vec3.ZERO)
+    assert std.f32.abs(body_of(w, free).velocity.x - 2.0) < 0.001
+    assert body_of(w, free).angular_velocity.length() < 0.001
+    assert apply_impulse(mut w, free, j, math.Vec3.new(0.0, 0.5, 0.0))
+    assert body_of(w, free).angular_velocity.z < -0.5
+    assert apply_impulse(mut w, locked, j, math.Vec3.new(0.0, 0.5, 0.0))
+    assert body_of(w, locked).angular_velocity.length() < 0.001
+    assert !apply_impulse(mut w, dasp.EntityId.INVALID, j, math.Vec3.ZERO)
+}
+
+test "raycast_world hits rotated boxes and capsules" {
+    let w = dasp.ecs.World.new()
+    let diamond = w.spawn("diamond", dasp.Transform3D.from_pos_rot(math.Vec3.ZERO, math.Quat.from_rotation_y(std.f32.PI * 0.25)))
+    let _ = w.set_collider(diamond, .Some(dasp.Collider.Box { half_extents: math.Vec3.ONE }))
+    let pill = w.spawn("pill", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 5.0, 0.0)))
+    let _ = w.set_collider(pill, .Some(dasp.Collider.Capsule { radius: 0.5, half_height: 1.0 }))
+    let .Some(h) = raycast_world(w, math.Ray.new(math.Vec3.new(5.0, 0.0, 0.1), math.Vec3.NEG_X), 20.0) else {
+        assert false
+        return
+    }
+    assert h.entity == diamond
+    assert std.f32.abs(h.point.x - 1.314) < 0.01
+    let .Some(p) = raycast_world(w, math.Ray.new(math.Vec3.new(5.0, 5.8, 0.0), math.Vec3.NEG_X), 20.0) else {
+        assert false
+        return
+    }
+    assert p.entity == pill
+    assert std.f32.abs(p.t - 4.5) < 0.01
+}
+
+test "capsule_cast stops a fast sweep at a thin wall" {
+    let set = dasp.col.ShapeSet { shapes: [
+        dasp.col.Shape {
+            entity: dasp.EntityId.INVALID
+            collider: .Box { half_extents: math.Vec3.new(0.01, 2.0, 2.0) }
+            pos: math.Vec3.new(50.0, 0.0, 0.0)
+        }
+    ] }
+    let a = math.Vec3.new(0.0, -0.5, 0.0)
+    let b = math.Vec3.new(0.0, 0.5, 0.0)
+    let .Some(h) = set.capsule_cast(a, b, 0.4, math.Vec3.X, 100.0) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(h.t - 49.59) < 0.01
+    assert h.normal.x < -0.99
+    assert set.capsule_cast(a, b, 0.4, math.Vec3.NEG_X, 100.0).is_none()
+}

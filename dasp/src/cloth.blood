@@ -1,0 +1,635 @@
+/// Real-time cloth: extended position-based dynamics (XPBD) with small substeps.
+///
+/// Any triangle mesh can be cloth. Edges resist stretch, opposite corners of neighbouring triangles
+/// resist bending, and tethers to the nearest pin keep long sheets from sagging like rubber. Air
+/// pushes on every triangle, so flags flap and capes trail without scripted motion.
+namespace dasp.cloth
+
+priv const AIR_DENSITY: f32 = 1.2
+priv const MAX_SPEED: f32 = 40.0
+priv const TETHER_SLACK: f32 = 1.02
+priv const WELD_SCALE: f32 = 10_000.0
+priv const HASH_SIZE: u64 = 4096u64
+
+@derive(Copy, Eq)
+pub struct ClothConfig {
+    /// Mass per area in kg/m^2. Silk is near 0.1, denim near 0.4.
+    pub density: f32 = 0.2
+    /// Inverse stiffness. Zero does not stretch; 1e-5 is springy.
+    pub stretch_compliance: f32 = 0.0
+    /// Inverse bending stiffness. 1e-2 drapes like silk; 1e-5 is close to leather.
+    pub bend_compliance: f32 = 0.002
+    pub damping: f32 = 0.3
+    /// Air force coefficient. Zero ignores wind and air resistance.
+    pub drag: f32 = 1.2
+    /// Wind turbulence as a fraction of wind speed.
+    pub gust: f32 = 0.45
+    /// Gap kept between the sheet and colliders.
+    pub thickness: f32 = 0.03
+    pub friction: f32 = 0.4
+    pub substeps: u32 = 10u32
+    pub self_collision: bool = true
+}
+
+/// Distance constraint between two particles.
+@derive(Copy, Eq)
+priv struct Link {
+    a: u32
+    b: u32
+    rest: f32
+    compliance: f32
+}
+
+/// One-sided limit: `particle` may not get farther than `length` from the pinned `anchor`.
+@derive(Copy, Eq)
+priv struct Tether {
+    particle: u32
+    anchor: u32
+    length: f32
+}
+
+/// A pinned particle. `entity` pins follow that entity; the rest hold a world position.
+@derive(Copy, Eq)
+priv struct Pin {
+    particle: u32
+    entity: Option<dasp.EntityId>
+    local: math.Vec3
+    from: math.Vec3
+    to: math.Vec3
+}
+
+pub struct Cloth {
+    pub config: ClothConfig
+    priv pos: Vec<math.Vec3>
+    priv prev: Vec<math.Vec3>
+    priv vel: Vec<math.Vec3>
+    priv rest: Vec<math.Vec3>
+    priv air: Vec<math.Vec3>
+    priv normals: Vec<math.Vec3>
+    priv inv_mass: Vec<f32>
+    priv free_inv_mass: Vec<f32>
+    priv links: Vec<Link>
+    priv stretch_links: u64
+    priv tethers: Vec<Tether>
+    priv tethers_stale: bool
+    priv pins: Vec<Pin>
+    priv tris: Vec<u32>
+    /// Render vertex to particle. UV seams map several vertices to one particle.
+    priv vertex_particle: Vec<u32>
+    priv spacing: f32
+    priv time: f32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct WeldKey {
+    x: i64
+    y: i64
+    z: i64
+}
+
+@derive(Copy, Eq)
+priv struct EdgeSide {
+    opposite: u32
+}
+
+priv fn weld_key(p: math.Vec3) -> WeldKey {
+    WeldKey {
+        x: std.f32.round(p.x * WELD_SCALE).to_i64()
+        y: std.f32.round(p.y * WELD_SCALE).to_i64()
+        z: std.f32.round(p.z * WELD_SCALE).to_i64()
+    }
+}
+
+priv fn edge_key(a: u32, b: u32) -> u64 {
+    if a < b { (a.to_u64() << 32u64) | b.to_u64() } else { (b.to_u64() << 32u64) | a.to_u64() }
+}
+
+/// Builds cloth from any triangle mesh placed by `model`. Vertices at the same position are welded,
+/// so meshes with UV seams or hard normals stay in one piece.
+pub fn Cloth.from_mesh(mesh: dasp.Mesh, model: math.Mat4, config: ClothConfig) -> Cloth fails { dasp.DaspError } {
+    if mesh.vertices.is_empty() || mesh.indices.len() < 3u64 || mesh.indices.len() % 3u64 != 0u64 {
+        fail .InvalidMesh
+    }
+    let pos: Vec<math.Vec3> = []
+    let vertex_particle: Vec<u32> = []
+    let welded: Map<WeldKey, u32> = Map.new()
+    for v in mesh.vertices {
+        let p = model.transform_point3(v.pos)
+        if !p.is_finite() {
+            fail .InvalidMesh
+        }
+        let key = weld_key(p)
+        if welded.lookup(key) is .Some(existing) {
+            vertex_particle.push(existing)
+        } else {
+            let id = pos.len().to_u32()
+            welded.insert(key, id)
+            pos.push(p)
+            vertex_particle.push(id)
+        }
+    }
+
+    let n = pos.len()
+    let mass: Vec<f32> = Vec.filled(n, 0.0)
+    let tris: Vec<u32> = []
+    let links: Vec<Link> = []
+    let bends: Vec<Link> = []
+    let edges: Map<u64, EdgeSide> = Map.new()
+    let total_len: f32 = 0.0
+    for t in 0u64..(mesh.indices.len() / 3u64) {
+        let corner: [u32; 3] = [0u32; 3]
+        for k in 0u64..3u64 {
+            let v = mesh.indices[t * 3u64 + k].to_u64()
+            if v >= vertex_particle.len() {
+                fail .InvalidMesh
+            }
+            corner[k] = vertex_particle[v]
+        }
+        if corner[0] == corner[1] || corner[1] == corner[2] || corner[2] == corner[0] {
+            continue
+        }
+        let p0 = pos[corner[0].to_u64()]
+        let area = pos[corner[1].to_u64()].sub(p0).cross(pos[corner[2].to_u64()].sub(p0)).length() * 0.5
+        for k in 0u64..3u64 {
+            let a = corner[k]
+            let b = corner[(k + 1u64) % 3u64]
+            let opposite = corner[(k + 2u64) % 3u64]
+            tris.push(a)
+            mass[a.to_u64()] += area * config.density / 3.0
+            let key = edge_key(a, b)
+            if edges.lookup(key) is .Some(other) {
+                if other.opposite != opposite {
+                    let rest = pos[opposite.to_u64()].distance(pos[other.opposite.to_u64()])
+                    bends.push(Link { a: other.opposite, b: opposite, rest, compliance: config.bend_compliance })
+                }
+            } else {
+                edges.insert(key, EdgeSide { opposite })
+                let rest = pos[a.to_u64()].distance(pos[b.to_u64()])
+                total_len += rest
+                links.push(Link { a, b, rest, compliance: config.stretch_compliance })
+            }
+        }
+    }
+    if links.is_empty() {
+        fail .InvalidMesh
+    }
+    let stretch_links = links.len()
+    links.append_copy(bends)
+    let inv_mass: Vec<f32> = []
+    for m in mass {
+        inv_mass.push(if m > 0.0 { 1.0 / m } else { 0.0 })
+    }
+    Cloth {
+        config
+        prev: pos.clone()
+        rest: pos.clone()
+        pos
+        vel: Vec.filled(n, math.Vec3.ZERO)
+        air: Vec.filled(n, math.Vec3.ZERO)
+        normals: Vec.filled(n, math.Vec3.Y)
+        free_inv_mass: inv_mass.clone()
+        inv_mass
+        links
+        stretch_links
+        tethers: []
+        tethers_stale: false
+        pins: []
+        tris
+        vertex_particle
+        spacing: total_len / stretch_links.to_f32()
+        time: 0.0
+    }
+}
+
+/// Rectangular sheet in the local XZ plane, centered at the origin and placed by `t`.
+pub fn Cloth.sheet(width: f32, height: f32, seg_x: u32, seg_y: u32, t: dasp.Transform3D, config: ClothConfig) -> Cloth fails { dasp.DaspError } {
+    Cloth.from_mesh(dasp.geom.plane(width, height, seg_x, seg_y), t.to_mat4(), config)?
+}
+
+pub fn Cloth.particle_count(c: Cloth) -> u64 {
+    c.pos.len()
+}
+
+pub fn Cloth.triangle_count(c: Cloth) -> u64 {
+    c.tris.len() / 3u64
+}
+
+pub fn Cloth.position(c: Cloth, particle: u32) -> math.Vec3 {
+    if particle.to_u64() < c.pos.len() { c.pos[particle.to_u64()] } else { math.Vec3.ZERO }
+}
+
+/// Particle closest to a world point, for choosing what to pin.
+pub fn Cloth.nearest_particle(c: Cloth, p: math.Vec3) -> u32 {
+    let best: u32 = 0u32
+    let best_sq = std.f32.INFINITY
+    for i in 0u64..c.pos.len() {
+        let d = c.pos[i].distance_sq(p)
+        if d < best_sq {
+            best_sq = d
+            best = i.to_u32()
+        }
+    }
+    best
+}
+
+priv fn add_pin(mut c: Cloth, particle: u32, entity: Option<dasp.EntityId>, local: math.Vec3) {
+    let i = particle.to_u64()
+    if i >= c.pos.len() {
+        return
+    }
+    c.release(particle)
+    let at = c.pos[i]
+    c.pins.push(Pin { particle, entity, local, from: at, to: at })
+    c.inv_mass[i] = 0.0
+    c.vel[i] = math.Vec3.ZERO
+    c.tethers_stale = true
+}
+
+/// Holds a particle where it is now.
+pub fn Cloth.pin(mut c: Cloth, particle: u32) {
+    add_pin(mut c, particle, .None, math.Vec3.ZERO)
+}
+
+/// Pins every particle within `radius` of `p` and returns how many were pinned.
+pub fn Cloth.pin_near(mut c: Cloth, p: math.Vec3, radius: f32) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..c.pos.len() {
+        if c.pos[i].distance_sq(p) <= radius * radius {
+            c.pin(i.to_u32())
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Pins a particle to an entity, keeping its current offset, so the sheet moves with that entity.
+/// Returns false when the entity does not exist.
+pub fn Cloth.attach(mut c: Cloth, particle: u32, w: dasp.ecs.World, entity: dasp.EntityId) -> bool {
+    let .Some(m) = w.world_matrix(entity) else {
+        return false
+    }
+    let .Some(inv) = m.try_inverse() else {
+        return false
+    }
+    add_pin(mut c, particle, .Some(entity), inv.transform_point3(c.position(particle)))
+    true
+}
+
+/// Moves a pinned particle's target. The sheet is dragged there over the next step.
+pub fn Cloth.move_pin(mut c: Cloth, particle: u32, to: math.Vec3) {
+    for i in 0u64..c.pins.len() {
+        if c.pins[i].particle == particle && to.is_finite() {
+            c.pins[i].to = to
+        }
+    }
+}
+
+/// Lets go of a pinned particle.
+pub fn Cloth.release(mut c: Cloth, particle: u32) {
+    let i: u64 = 0u64
+    while i < c.pins.len() {
+        if c.pins[i].particle == particle {
+            let last = c.pins.len() - 1u64
+            c.pins[i] = c.pins[last]
+            c.pins.truncate(last)
+            c.inv_mass[particle.to_u64()] = c.free_inv_mass[particle.to_u64()]
+            c.tethers_stale = true
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Reads the target of every entity pin from the world.
+pub fn Cloth.follow_entities(mut c: Cloth, w: dasp.ecs.World) {
+    for i in 0u64..c.pins.len() {
+        if c.pins[i].entity is .Some(id) {
+            if w.world_matrix(id) is .Some(m) {
+                c.pins[i].to = m.transform_point3(c.pins[i].local)
+            }
+        }
+    }
+}
+
+/// Finds each free particle's nearest pin along the sheet and how far apart they may get.
+priv fn rebuild_tethers(mut c: Cloth) {
+    c.tethers_stale = false
+    c.tethers = []
+    if c.pins.is_empty() {
+        return
+    }
+    let n = c.pos.len()
+    let dist: Vec<f32> = Vec.filled(n, std.f32.INFINITY)
+    let source: Vec<u32> = Vec.filled(n, 0u32)
+    for p in c.pins {
+        dist[p.particle.to_u64()] = 0.0
+        source[p.particle.to_u64()] = p.particle
+    }
+    // Bellman-Ford over the edge graph; it settles in about as many sweeps as the sheet is wide.
+    for _sweep in 0u64..n {
+        let changed = false
+        for k in 0u64..c.stretch_links {
+            let l = c.links[k]
+            let a = l.a.to_u64()
+            let b = l.b.to_u64()
+            if dist[a] + l.rest < dist[b] {
+                dist[b] = dist[a] + l.rest
+                source[b] = source[a]
+                changed = true
+            } else if dist[b] + l.rest < dist[a] {
+                dist[a] = dist[b] + l.rest
+                source[a] = source[b]
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    for i in 0u64..n {
+        if dist[i] > 0.0 && std.f32.is_finite(dist[i]) {
+            c.tethers.push(Tether { particle: i.to_u32(), anchor: source[i], length: dist[i] * TETHER_SLACK })
+        }
+    }
+}
+
+/// Fills per-particle wind with slow gusts and faster ripples that travel across the sheet.
+priv fn update_air(mut c: Cloth, wind: math.Vec3) {
+    let speed = wind.length()
+    if speed <= 0.001 || c.config.gust <= 0.0 {
+        for i in 0u64..c.air.len() {
+            c.air[i] = wind
+        }
+        return
+    }
+    let side = math.Vec3.new(-wind.z, speed * 0.35, wind.x)
+    let g = c.config.gust
+    let t = c.time
+    for i in 0u64..c.air.len() {
+        let p = c.pos[i]
+        let slow = std.f32.sin(t * 1.7 + p.x * 0.7 + p.z * 0.9)
+        let fast = std.f32.sin(t * 5.3 - p.x * 2.1 + p.y * 1.7 + p.z * 1.3)
+        c.air[i] = wind.scale(1.0 + g * (0.6 * slow + 0.4 * fast)).add(side.scale(g * 0.5 * fast * slow))
+    }
+}
+
+/// Pushes each triangle along its normal by the air flowing through it.
+priv fn apply_air(mut c: Cloth, h: f32) {
+    let k = 0.5 * AIR_DENSITY * c.config.drag * h / 3.0
+    for t in 0u64..(c.tris.len() / 3u64) {
+        let i0 = c.tris[t * 3u64].to_u64()
+        let i1 = c.tris[t * 3u64 + 1u64].to_u64()
+        let i2 = c.tris[t * 3u64 + 2u64].to_u64()
+        let cross = c.pos[i1].sub(c.pos[i0]).cross(c.pos[i2].sub(c.pos[i0]))
+        let double_area = cross.length()
+        if double_area <= 1e-9 {
+            continue
+        }
+        let n = cross.scale(1.0 / double_area)
+        let flow = c.air[i0].add(c.air[i1]).add(c.air[i2]).sub(c.vel[i0]).sub(c.vel[i1]).sub(c.vel[i2]).scale(1.0 / 3.0)
+        let through = flow.dot(n)
+        let strength = k * double_area * 0.5 * flow.length()
+        for i in [i0, i1, i2] {
+            // Capped so light cloth can be carried by the air but never overshoots it.
+            let gain = std.f32.min(strength * c.inv_mass[i], 0.5)
+            c.vel[i] = c.vel[i].add(n.scale(through * gain))
+        }
+    }
+}
+
+priv fn solve_links(mut c: Cloth, h: f32) {
+    let inv_h2 = 1.0 / (h * h)
+    for k in 0u64..c.links.len() {
+        let l = c.links[k]
+        let a = l.a.to_u64()
+        let b = l.b.to_u64()
+        let wa = c.inv_mass[a]
+        let wb = c.inv_mass[b]
+        let w = wa + wb
+        if w <= 0.0 {
+            continue
+        }
+        let d = c.pos[b].sub(c.pos[a])
+        let len = std.f32.sqrt(d.length_sq())
+        if len <= 1e-7 {
+            continue
+        }
+        let corr = d.scale((len - l.rest) / (len * (w + l.compliance * inv_h2)))
+        c.pos[a] = c.pos[a].add(corr.scale(wa))
+        c.pos[b] = c.pos[b].sub(corr.scale(wb))
+    }
+    for k in 0u64..c.tethers.len() {
+        let t = c.tethers[k]
+        let i = t.particle.to_u64()
+        let anchor = c.pos[t.anchor.to_u64()]
+        let d = c.pos[i].sub(anchor)
+        let len_sq = d.length_sq()
+        if len_sq > t.length * t.length {
+            c.pos[i] = anchor.add(d.scale(t.length / std.f32.sqrt(len_sq)))
+        }
+    }
+}
+
+/// Keeps particles outside colliders and drags them along by friction. `behind` rewinds each moving
+/// collider to where it was during this substep, so fast bodies push the sheet instead of kicking it.
+priv fn solve_colliders(mut c: Cloth, set: dasp.col.ShapeSet, h: f32, behind: f32) {
+    let gap = c.config.thickness
+    let mu = c.config.friction
+    for s in set.shapes {
+        let shift = s.velocity.scale(behind)
+        for i in 0u64..c.pos.len() {
+            if c.inv_mass[i] <= 0.0 {
+                continue
+            }
+            let p = c.pos[i]
+            let surf = s.surface(p.add(shift))
+            let depth = gap - surf.dist
+            if depth <= 0.0 {
+                continue
+            }
+            let out = p.add(surf.normal.scale(depth))
+            let slide = out.sub(c.prev[i]).sub(s.velocity_at(p).scale(h))
+            let tangent = slide.sub(surf.normal.scale(slide.dot(surf.normal)))
+            let len = tangent.length()
+            let grip = if len > 1e-9 { std.f32.min(mu * depth / len, 1.0) } else { 0.0 }
+            c.pos[i] = out.sub(tangent.scale(grip))
+        }
+    }
+}
+
+priv fn cell_of(p: math.Vec3, inv_cell: f32) -> (i64, i64, i64) {
+    (std.f32.floor(p.x * inv_cell).to_i64(), std.f32.floor(p.y * inv_cell).to_i64(), std.f32.floor(p.z * inv_cell).to_i64())
+}
+
+@overflow(wrap)
+priv fn cell_hash(x: i64, y: i64, z: i64) -> u64 {
+    let h = (x * 73_856_093i64) ^ (y * 19_349_663i64) ^ (z * 83_492_791i64)
+    h.to_u64() % HASH_SIZE
+}
+
+/// Particle pairs that could meet during this step, from a uniform hash grid.
+priv fn nearby_pairs(c: Cloth, reach: f32, keep_apart: f32) -> Vec<(u32, u32)> {
+    let n = c.pos.len()
+    let inv_cell = 1.0 / reach
+    let start: Vec<u32> = Vec.filled(HASH_SIZE + 1u64, 0u32)
+    let bucket: Vec<u64> = Vec.with_capacity(n)
+    for p in c.pos {
+        let (x, y, z) = cell_of(p, inv_cell)
+        let b = cell_hash(x, y, z)
+        bucket.push(b)
+        start[b + 1u64] += 1u32
+    }
+    for b in 0u64..HASH_SIZE {
+        start[b + 1u64] += start[b]
+    }
+    let cursor = start.clone()
+    let items: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0u64..n {
+        let b = bucket[i]
+        items[cursor[b].to_u64()] = i.to_u32()
+        cursor[b] += 1u32
+    }
+    let out: Vec<(u32, u32)> = []
+    for i in 0u64..n {
+        let (x, y, z) = cell_of(c.pos[i], inv_cell)
+        for dx in -1i64..2i64 {
+            for dy in -1i64..2i64 {
+                for dz in -1i64..2i64 {
+                    let b = cell_hash(x + dx, y + dy, z + dz)
+                    for at in start[b].to_u64()..start[b + 1u64].to_u64() {
+                        let j = items[at].to_u64()
+                        if j <= i || c.pos[i].distance_sq(c.pos[j]) > reach * reach {
+                            continue
+                        }
+                        // Two cells can share a bucket; count the pair only from its real cell.
+                        let (jx, jy, jz) = cell_of(c.pos[j], inv_cell)
+                        if jx != x + dx || jy != y + dy || jz != z + dz {
+                            continue
+                        }
+                        if c.rest[i].distance_sq(c.rest[j]) > keep_apart * keep_apart {
+                            out.push((i.to_u32(), j.to_u32()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn solve_self(mut c: Cloth, pairs: Vec<(u32, u32)>, keep_apart: f32) {
+    for k in 0u64..pairs.len() {
+        let (pa, pb) = pairs[k]
+        let a = pa.to_u64()
+        let b = pb.to_u64()
+        let w = c.inv_mass[a] + c.inv_mass[b]
+        let d = c.pos[b].sub(c.pos[a])
+        let len_sq = d.length_sq()
+        if w <= 0.0 || len_sq >= keep_apart * keep_apart || len_sq <= 1e-12 {
+            continue
+        }
+        let len = std.f32.sqrt(len_sq)
+        let corr = d.scale((keep_apart - len) / (len * w))
+        c.pos[a] = c.pos[a].sub(corr.scale(c.inv_mass[a]))
+        c.pos[b] = c.pos[b].add(corr.scale(c.inv_mass[b]))
+    }
+}
+
+/// Colliders the sheet can reach during a step of `dt`.
+priv fn reachable(c: Cloth, set: dasp.col.ShapeSet, dt: f32) -> dasp.col.ShapeSet {
+    let bounds = math.Aabb.EMPTY
+    let fastest: f32 = 0.0
+    for i in 0u64..c.pos.len() {
+        bounds = bounds.expand(c.pos[i])
+        fastest = std.f32.max(fastest, c.vel[i].length_sq())
+    }
+    let radius = bounds.max.sub(bounds.min).length() * 0.5
+    let motion = (std.f32.sqrt(fastest) + 10.0) * dt
+    set.near(bounds.min.lerp(bounds.max, 0.5), radius + c.config.thickness + motion, dasp.EntityId.INVALID)
+}
+
+priv fn refresh_normals(mut c: Cloth) {
+    for i in 0u64..c.normals.len() {
+        c.normals[i] = math.Vec3.ZERO
+    }
+    for t in 0u64..(c.tris.len() / 3u64) {
+        let i0 = c.tris[t * 3u64].to_u64()
+        let i1 = c.tris[t * 3u64 + 1u64].to_u64()
+        let i2 = c.tris[t * 3u64 + 2u64].to_u64()
+        let n = c.pos[i1].sub(c.pos[i0]).cross(c.pos[i2].sub(c.pos[i0]))
+        c.normals[i0] = c.normals[i0].add(n)
+        c.normals[i1] = c.normals[i1].add(n)
+        c.normals[i2] = c.normals[i2].add(n)
+    }
+    for i in 0u64..c.normals.len() {
+        c.normals[i] = c.normals[i].try_normalize() ?? math.Vec3.Y
+    }
+}
+
+/// Advances the sheet by `dt` under gravity and wind, colliding with `set` and with itself.
+pub fn Cloth.step(mut c: Cloth, set: dasp.col.ShapeSet, gravity: math.Vec3, wind: math.Vec3, dt: f32) {
+    if !(dt > 0.0) || !std.f32.is_finite(dt) || !wind.is_finite() || !gravity.is_finite() {
+        return
+    }
+    if c.tethers_stale {
+        rebuild_tethers(mut c)
+    }
+    c.time += dt
+    update_air(mut c, wind)
+    let shapes = reachable(c, set, dt)
+    let keep_apart = std.f32.min(c.spacing * 0.7, c.config.thickness * 2.0)
+    let pairs: Vec<(u32, u32)> = if c.config.self_collision {
+        nearby_pairs(c, keep_apart * 1.6, keep_apart)
+    } else {
+        []
+    }
+    let substeps = if c.config.substeps == 0u32 { 1u32 } else { c.config.substeps }
+    let h = dt / substeps.to_f32()
+    let keep = 1.0 / (1.0 + std.f32.max(c.config.damping, 0.0) * h)
+    let n = c.pos.len()
+    for step in 0u32..substeps {
+        let done = (step + 1u32).to_f32() / substeps.to_f32()
+        apply_air(mut c, h)
+        for i in 0u64..n {
+            c.prev[i] = c.pos[i]
+            if c.inv_mass[i] > 0.0 {
+                c.vel[i] = c.vel[i].add(gravity.scale(h)).scale(keep)
+                c.pos[i] = c.pos[i].add(c.vel[i].scale(h))
+            }
+        }
+        for k in 0u64..c.pins.len() {
+            let p = c.pins[k]
+            c.pos[p.particle.to_u64()] = p.from.lerp(p.to, done)
+        }
+        solve_links(mut c, h)
+        solve_self(mut c, pairs, keep_apart)
+        solve_colliders(mut c, shapes, h, dt * (1.0 - done))
+        for i in 0u64..n {
+            let v = c.pos[i].sub(c.prev[i]).scale(1.0 / h)
+            let speed_sq = v.length_sq()
+            c.vel[i] = if speed_sq > MAX_SPEED * MAX_SPEED { v.scale(MAX_SPEED / std.f32.sqrt(speed_sq)) } else { v }
+        }
+    }
+    for k in 0u64..c.pins.len() {
+        c.pins[k].from = c.pins[k].to
+    }
+    refresh_normals(mut c)
+}
+
+/// Largest edge stretch as a fraction of rest length: 0.05 means some edge is 5% too long.
+pub fn Cloth.max_strain(c: Cloth) -> f32 {
+    let worst: f32 = 0.0
+    for k in 0u64..c.stretch_links {
+        let l = c.links[k]
+        if l.rest > 0.0 {
+            let len = c.pos[l.a.to_u64()].distance(c.pos[l.b.to_u64()])
+            worst = std.f32.max(worst, len / l.rest - 1.0)
+        }
+    }
+    worst
+}
+
+/// Writes simulated positions and normals into the render mesh the cloth was built from.
+pub fn Cloth.write_mesh(c: Cloth, mut w: dasp.ecs.World, id: dasp.MeshId) -> bool {
+    w.deform_mesh(id, c.pos, c.normals, c.vertex_particle)
+}

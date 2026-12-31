@@ -123,6 +123,8 @@ pub struct Material {
     pub bump_strength: f32 = 0.0
     pub texture: Option<TextureId> = .None
     pub unlit: bool = false
+    /// Shades both faces, flipping the normal on the back. Needed for cloth and other open sheets.
+    pub double_sided: bool = false
 }
 
 pub fn Material.matte(albedo: color.Rgb) -> Material {
@@ -284,8 +286,12 @@ pub enum Collider {
     Sphere { radius: f32 }
     Box { half_extents: math.Vec3 }
     Plane { normal: math.Vec3, offset: f32 }
+    /// Segment along local `+Y` of length `2 * half_height`, inflated by `radius`.
+    Capsule { radius: f32, half_height: f32 }
 }
 
+/// A body with `inv_mass == 0` is immovable, but still moves at its own `velocity` and
+/// `angular_velocity`, which makes it a kinematic platform.
 @derive(Copy, Eq)
 pub struct RigidBody {
     pub velocity: math.Vec3 = math.Vec3.ZERO
@@ -294,6 +300,9 @@ pub struct RigidBody {
     pub restitution: f32 = 0.4
     pub linear_damping: f32 = 0.02
     pub use_gravity: bool = true
+    pub friction: f32 = 0.5
+    pub angular_damping: f32 = 0.0
+    pub lock_rotation: bool = false
 }
 
 pub fn RigidBody.dynamic(mass: f32, restitution: f32) -> RigidBody {
@@ -308,7 +317,19 @@ pub fn RigidBody.dynamic(mass: f32, restitution: f32) -> RigidBody {
             inv_mass: 1.0 / mass
             restitution
             use_gravity: true
+            angular_damping: 0.05
         }
+    }
+}
+
+/// Immovable body that travels at a fixed velocity and carries whatever stands on it.
+pub fn RigidBody.kinematic(velocity: math.Vec3, angular_velocity: math.Vec3) -> RigidBody {
+    RigidBody {
+        velocity
+        angular_velocity
+        inv_mass: 0.0
+        restitution: 0.0
+        use_gravity: false
     }
 }
 
@@ -320,6 +341,17 @@ pub fn RigidBody.static_body(restitution: f32) -> RigidBody {
     }
 }
 
+/// Impulse a contact point ended the last physics step with. Reusing it as the next step's first
+/// guess is what lets tall stacks settle.
+@derive(Copy, Eq)
+pub struct ContactMemory {
+    pub a: EntityId
+    pub b: EntityId
+    pub arm: math.Vec3
+    pub normal_impulse: f32
+    pub tangent_impulse: math.Vec3
+}
+
 @derive(Copy, Eq)
 pub struct InputState {
     pub move_x: f32 = 0.0
@@ -329,6 +361,9 @@ pub struct InputState {
     pub look_dy: f32 = 0.0
     pub jump: bool = false
     pub action: bool = false
+    pub sprint: bool = false
+    pub crouch: bool = false
+    pub dash: bool = false
 }
 
 pub fn InputState.empty() -> InputState {

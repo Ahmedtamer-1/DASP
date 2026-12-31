@@ -1,0 +1,263 @@
+/// Signed-distance collision queries shared by rigid bodies, characters, cloth, and cameras.
+///
+/// Every collider answers one question: how far is a point from the surface, and which way is out?
+/// Spheres, capsules, sweeps, and cloth particles are all built from that single query.
+namespace dasp.col
+
+priv const EPS: f32 = 0.000_001
+priv const SEGMENT_STEPS: u32 = 14u32
+priv const CAST_STEPS: u32 = 48u32
+priv const CAST_TOUCH: f32 = 0.002
+
+/// World-space collider snapshot, including the surface motion that carries riders and cloth.
+@derive(Eq)
+pub struct Shape {
+    pub entity: dasp.EntityId
+    pub collider: dasp.Collider
+    pub pos: math.Vec3
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub angular_velocity: math.Vec3 = math.Vec3.ZERO
+    pub inv_mass: f32 = 0.0
+}
+
+/// Signed distance to a surface (negative inside) and the outward unit normal there.
+@derive(Copy, Eq)
+pub struct Surface {
+    pub dist: f32
+    pub normal: math.Vec3
+}
+
+/// Closest approach of a capsule or swept sphere. `dist` is measured from the capsule skin.
+@derive(Copy, Eq)
+pub struct Touch {
+    pub index: u64
+    pub dist: f32
+    pub normal: math.Vec3
+    pub point: math.Vec3
+}
+
+/// Swept-sphere result: travel distance before contact and the surface hit.
+@derive(Copy, Eq)
+pub struct Hit {
+    pub index: u64
+    pub t: f32
+    pub normal: math.Vec3
+    pub point: math.Vec3
+}
+
+pub struct ShapeSet {
+    pub shapes: Vec<Shape>
+}
+
+priv fn unit_or(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    let len_sq = v.length_sq()
+    if len_sq > 1e-12 { v.scale(1.0 / std.f32.sqrt(len_sq)) } else { fallback }
+}
+
+/// Closest point to `p` on the segment `a..b`.
+pub fn closest_on_segment(p: math.Vec3, a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    let ab = b.sub(a)
+    let len_sq = ab.length_sq()
+    if len_sq <= EPS {
+        return a
+    }
+    a.add(ab.scale(std.f32.clamp(p.sub(a).dot(ab) / len_sq, 0.0, 1.0)))
+}
+
+priv fn box_surface(local: math.Vec3, half: math.Vec3) -> Surface {
+    let clamped = local.clamp(half.neg(), half)
+    let delta = local.sub(clamped)
+    let out_sq = delta.length_sq()
+    if out_sq > 1e-12 {
+        let dist = std.f32.sqrt(out_sq)
+        return Surface { dist, normal: delta.scale(1.0 / dist) }
+    }
+    let gap = local.abs().sub(half)
+    if gap.x >= gap.y && gap.x >= gap.z {
+        Surface { dist: gap.x, normal: if local.x >= 0.0 { math.Vec3.X } else { math.Vec3.NEG_X } }
+    } else if gap.y >= gap.z {
+        Surface { dist: gap.y, normal: if local.y >= 0.0 { math.Vec3.Y } else { math.Vec3.NEG_Y } }
+    } else {
+        Surface { dist: gap.z, normal: if local.z >= 0.0 { math.Vec3.Z } else { math.Vec3.NEG_Z } }
+    }
+}
+
+/// End points of a capsule's core segment.
+pub fn capsule_segment(pos: math.Vec3, rot: math.Quat, half_height: f32) -> (math.Vec3, math.Vec3) {
+    let axis = rot.mul_vec3(math.Vec3.Y).scale(half_height)
+    (pos.sub(axis), pos.add(axis))
+}
+
+/// Signed distance and outward normal of `s` at world point `p`.
+pub fn Shape.surface(s: Shape, p: math.Vec3) -> Surface {
+    match s.collider {
+        .Sphere { radius } => {
+            let d = p.sub(s.pos)
+            Surface { dist: d.length() - radius, normal: unit_or(d, math.Vec3.Y) }
+        }
+        .Box { half_extents } => {
+            let local = s.rot.conjugate().mul_vec3(p.sub(s.pos))
+            let hit = box_surface(local, half_extents)
+            Surface { dist: hit.dist, normal: s.rot.mul_vec3(hit.normal) }
+        }
+        .Plane { normal, offset } => {
+            let n = unit_or(normal, math.Vec3.Y)
+            Surface { dist: n.dot(p) - offset, normal: n }
+        }
+        .Capsule { radius, half_height } => {
+            let (a, b) = capsule_segment(s.pos, s.rot, half_height)
+            let d = p.sub(closest_on_segment(p, a, b))
+            Surface { dist: d.length() - radius, normal: unit_or(d, math.Vec3.X) }
+        }
+    }
+}
+
+/// Radius of a sphere around `pos` that encloses the shape, or infinity for planes.
+pub fn bounding_radius(c: dasp.Collider) -> f32 {
+    match c {
+        .Sphere { radius } => radius
+        .Box { half_extents } => half_extents.length()
+        .Capsule { radius, half_height } => radius + half_height
+        .Plane { .. } => std.f32.INFINITY
+    }
+}
+
+/// Velocity of the shape's surface at `p`, combining linear and angular motion.
+pub fn Shape.velocity_at(s: Shape, p: math.Vec3) -> math.Vec3 {
+    s.velocity.add(s.angular_velocity.cross(p.sub(s.pos)))
+}
+
+/// Closest point on segment `a..b` to a convex shape. Distance to a convex set is convex along a
+/// segment, so a ternary search converges on the global minimum.
+priv fn nearest_on_segment(s: Shape, a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _i in 0u32..SEGMENT_STEPS {
+        let third = (hi - lo) / 3.0
+        let m1 = lo + third
+        let m2 = hi - third
+        if s.surface(a.lerp(b, m1)).dist <= s.surface(a.lerp(b, m2)).dist {
+            hi = m2
+        } else {
+            lo = m1
+        }
+    }
+    a.lerp(b, (lo + hi) * 0.5)
+}
+
+/// Distance between a shape and the capsule of `radius` around segment `a..b`.
+pub fn Shape.capsule_touch(s: Shape, index: u64, a: math.Vec3, b: math.Vec3, radius: f32) -> Touch {
+    let sa = s.surface(a)
+    let sb = s.surface(b)
+    let best = if sa.dist <= sb.dist { sa } else { sb }
+    let at = if sa.dist <= sb.dist { a } else { b }
+    // A plane is always closest to an end point; other shapes may be closest mid-segment.
+    let mid_possible = match s.collider {
+        .Plane { .. } => false
+        _ => true
+    }
+    if mid_possible {
+        let m = nearest_on_segment(s, a, b)
+        let sm = s.surface(m)
+        if sm.dist < best.dist - 0.000_1 {
+            best = sm
+            at = m
+        }
+    }
+    Touch { index, dist: best.dist - radius, normal: best.normal, point: at.sub(best.normal.scale(best.dist)) }
+}
+
+pub fn ShapeSet.empty() -> ShapeSet {
+    ShapeSet { shapes: [] }
+}
+
+/// Snapshots every collider in `w`. Transforms are read from local space, matching `dasp.phys`.
+pub fn ShapeSet.from_world(w: dasp.ecs.World) -> ShapeSet {
+    let shapes: Vec<Shape> = []
+    for id in w.alive_entities() {
+        let .Some(collider) = w.collider(id) else {
+            continue
+        }
+        let .Some(t) = w.local_transform(id) else {
+            continue
+        }
+        let body = w.body(id) ?? dasp.RigidBody.static_body(0.0)
+        shapes.push(Shape {
+            entity: id
+            collider
+            pos: t.pos
+            rot: t.rot
+            velocity: body.velocity
+            angular_velocity: body.angular_velocity
+            inv_mass: body.inv_mass
+        })
+    }
+    ShapeSet { shapes }
+}
+
+/// Copies the shapes that can touch a sphere at `center`, leaving out `skip` when it is valid.
+pub fn ShapeSet.near(set: ShapeSet, center: math.Vec3, radius: f32, skip: dasp.EntityId) -> ShapeSet {
+    let shapes: Vec<Shape> = []
+    for s in set.shapes {
+        if skip.is_valid() && s.entity == skip {
+            continue
+        }
+        let reach = bounding_radius(s.collider)
+        let close = if std.f32.is_finite(reach) {
+            let r = reach + radius
+            s.pos.distance_sq(center) <= r * r
+        } else {
+            s.surface(center).dist <= radius
+        }
+        if close {
+            shapes.push(s.clone())
+        }
+    }
+    ShapeSet { shapes }
+}
+
+/// Nearest shape to the capsule, or `.None` for an empty set.
+pub fn ShapeSet.capsule_nearest(set: ShapeSet, a: math.Vec3, b: math.Vec3, radius: f32) -> Option<Touch> {
+    let best: Option<Touch> = .None
+    let best_dist = std.f32.INFINITY
+    for i in 0u64..set.shapes.len() {
+        let t = set.shapes[i].capsule_touch(i, a, b, radius)
+        if t.dist < best_dist {
+            best_dist = t.dist
+            best = .Some(t)
+        }
+    }
+    best
+}
+
+/// Sweeps a capsule along unit `dir` by conservative advancement, so it cannot tunnel.
+/// Shapes already touched at the start only block motion that heads further into them.
+pub fn ShapeSet.capsule_cast(set: ShapeSet, a: math.Vec3, b: math.Vec3, radius: f32, dir: math.Vec3, max_dist: f32) -> Option<Hit> {
+    let best: Option<Hit> = .None
+    let best_t = max_dist
+    for i in 0u64..set.shapes.len() {
+        let t: f32 = 0.0
+        for _step in 0u32..CAST_STEPS {
+            let off = dir.scale(t)
+            let touch = set.shapes[i].capsule_touch(i, a.add(off), b.add(off), radius)
+            if touch.dist <= CAST_TOUCH {
+                if touch.normal.dot(dir) < -0.001 {
+                    best_t = t
+                    best = .Some(Hit { index: i, t, normal: touch.normal, point: touch.point })
+                }
+                break
+            }
+            t += touch.dist
+            if t > best_t {
+                break
+            }
+        }
+    }
+    best
+}
+
+/// Sweeps a sphere along unit `dir`. A zero radius is a ray cast.
+pub fn ShapeSet.sphere_cast(set: ShapeSet, origin: math.Vec3, radius: f32, dir: math.Vec3, max_dist: f32) -> Option<Hit> {
+    set.capsule_cast(origin, origin, radius, dir, max_dist)
+}

@@ -1,0 +1,762 @@
+/// Momentum-based character movement: run, sprint, slide, jump, air jump, wall run, wall jump,
+/// dash, mantle, and step climbing, on any mix of slopes, crates, and moving platforms.
+///
+/// `Mover` owns no entity and reads no input device, so players, AI, and replays share it. Each step
+/// also reports `events` for sound and effects, and a `pose` with lean, squash, facing, and stride
+/// for an animated character to follow.
+namespace dasp.loco
+
+priv const SKIN: f32 = 0.001
+priv const MAX_DT: f32 = 0.05
+priv const RESOLVE_STEPS: u32 = 6u32
+priv const WALL_NORMAL_Y: f32 = 0.25
+
+@derive(Copy, Eq, Show)
+pub enum MoveState {
+    Ground
+    Air
+    Slide
+    WallRun
+    Dash
+    Mantle
+}
+
+/// Tuning for a mover. Lengths are meters, times are seconds, and speeds are meters per second.
+@derive(Eq)
+pub struct MoveConfig {
+    pub radius: f32 = 0.35
+    pub height: f32 = 1.8
+    pub crouch_height: f32 = 1.0
+    pub mass: f32 = 70.0
+
+    pub run_speed: f32 = 6.0
+    pub sprint_speed: f32 = 9.5
+    pub crouch_speed: f32 = 3.0
+    pub ground_accel: f32 = 55.0
+    pub ground_decel: f32 = 45.0
+    /// Multiplies acceleration when steering against current motion, for sharp reversals.
+    pub turn_boost: f32 = 2.0
+    pub air_accel: f32 = 24.0
+    /// How quickly speed above the current limit bleeds away. Low values preserve momentum.
+    pub overspeed_decay: f32 = 5.0
+    pub air_overspeed_decay: f32 = 1.0
+
+    pub gravity: f32 = 26.0
+    pub jump_height: f32 = 1.7
+    pub air_jumps: u32 = 1u32
+    /// Extra gravity while falling, and while rising after jump is released early.
+    pub fall_gravity: f32 = 1.5
+    pub cut_gravity: f32 = 2.6
+    /// Reduced gravity near the top of a held jump.
+    pub apex_gravity: f32 = 0.55
+    pub apex_speed: f32 = 1.6
+    pub terminal_speed: f32 = 38.0
+    /// Grace period to jump after leaving a ledge, and to jump early before landing.
+    pub coyote_time: f32 = 0.12
+    pub jump_buffer: f32 = 0.13
+
+    pub max_slope_deg: f32 = 50.0
+    pub step_height: f32 = 0.33
+    pub snap_distance: f32 = 0.35
+
+    pub slide_min_speed: f32 = 5.5
+    pub slide_boost: f32 = 3.0
+    pub slide_max_boosted: f32 = 13.0
+    pub slide_friction: f32 = 4.5
+    pub slide_steer: f32 = 9.0
+    pub slide_end_speed: f32 = 3.0
+
+    pub dash_speed: f32 = 19.0
+    pub dash_time: f32 = 0.16
+    pub dash_cooldown: f32 = 0.7
+    pub dash_exit_speed: f32 = 11.0
+
+    pub wall_run_time: f32 = 1.3
+    pub wall_run_speed: f32 = 8.5
+    pub wall_min_speed: f32 = 4.0
+    pub wall_gravity: f32 = 0.22
+    pub wall_reach: f32 = 0.18
+    pub wall_jump_push: f32 = 7.5
+
+    pub mantle_reach: f32 = 2.1
+    pub mantle_time: f32 = 0.26
+}
+
+/// What happened during the last step.
+@derive(Copy, Eq)
+pub struct MoveEvents {
+    pub jumped: bool = false
+    pub air_jumped: bool = false
+    pub wall_jumped: bool = false
+    pub dashed: bool = false
+    pub slide_started: bool = false
+    pub mantled: bool = false
+    pub landed: bool = false
+    /// Downward speed at touchdown when `landed` is set.
+    pub landing_speed: f32 = 0.0
+}
+
+/// Smoothed motion cues for animating a body.
+@derive(Copy, Eq)
+pub struct MovePose {
+    /// Heading in radians, where forward is `(sin yaw, 0, -cos yaw)`.
+    pub yaw: f32 = 0.0
+    /// Lean into turns (`x`, positive right) and into acceleration (`y`, positive forward), radians.
+    pub lean: math.Vec2 = math.Vec2.ZERO
+    /// Vertical scale around 1: below on landing, above on takeoff.
+    pub squash: f32 = 1.0
+    /// Run-cycle phase in `0..1`, advanced by distance so feet do not skate.
+    pub stride: f32 = 0.0
+    /// Height the body still has to catch up after a step, so stairs look smooth.
+    pub step_offset: f32 = 0.0
+}
+
+/// Impulse to give a dynamic body the mover ran into.
+@derive(Copy, Eq)
+pub struct Push {
+    pub entity: dasp.EntityId
+    pub impulse: math.Vec3
+    pub point: math.Vec3
+}
+
+pub struct Mover {
+    pub config: MoveConfig
+    /// Bottom center of the body.
+    pub feet: math.Vec3
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub state: MoveState = .Air
+    pub pose: MovePose = MovePose {}
+    pub events: MoveEvents = MoveEvents {}
+    pub pushes: Vec<Push> = []
+    pub ground_normal: math.Vec3 = math.Vec3.Y
+    pub wall_normal: math.Vec3 = math.Vec3.ZERO
+    /// Motion of the platform underfoot.
+    pub ground_velocity: math.Vec3 = math.Vec3.ZERO
+
+    priv crouched: bool = false
+    priv jumps_left: u32 = 0u32
+    priv coyote: f32 = 0.0
+    priv buffered: f32 = 0.0
+    priv rising: bool = false
+    priv dash_left: f32 = 0.0
+    priv dash_wait: f32 = 0.0
+    priv air_dash_ready: bool = true
+    priv wall_left: f32 = 0.0
+    priv last_wall: math.Vec3 = math.Vec3.ZERO
+    priv mantle_t: f32 = 0.0
+    priv mantle_from: math.Vec3 = math.Vec3.ZERO
+    priv mantle_to: math.Vec3 = math.Vec3.ZERO
+    priv held_jump: bool = false
+    priv held_dash: bool = false
+    priv held_crouch: bool = false
+    priv lean_speed: math.Vec2 = math.Vec2.ZERO
+    priv squash_speed: f32 = 0.0
+}
+
+priv enum Footing {
+    Walkable
+    /// Low ledge the mover rolls over, with the height gained.
+    Step { lift: f32 }
+    Blocked
+}
+
+pub fn Mover.new(feet: math.Vec3, move config: MoveConfig) -> Mover {
+    Mover { feet, config }
+}
+
+priv fn flat(v: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(v.x, 0.0, v.z)
+}
+
+priv fn approach(v: math.Vec3, target: math.Vec3, max_change: f32) -> math.Vec3 {
+    let d = target.sub(v)
+    let len = d.length()
+    if len <= max_change || len <= 1e-6 { target } else { v.add(d.scale(max_change / len)) }
+}
+
+priv fn without(v: math.Vec3, n: math.Vec3) -> math.Vec3 {
+    v.sub(n.scale(v.dot(n)))
+}
+
+priv fn tick_down(t: f32, dt: f32) -> f32 {
+    std.f32.max(t - dt, 0.0)
+}
+
+/// Shortest signed turn from `from` to `to`.
+priv fn angle_delta(from: f32, to: f32) -> f32 {
+    let turns = (to - from) / std.f32.TAU
+    (turns - std.f32.round(turns)) * std.f32.TAU
+}
+
+/// Core segment of the body capsule standing at `feet`.
+priv fn segment(c: MoveConfig, feet: math.Vec3, height: f32) -> (math.Vec3, math.Vec3) {
+    let top = std.f32.max(height - c.radius, c.radius)
+    (feet.add(math.Vec3.new(0.0, c.radius, 0.0)), feet.add(math.Vec3.new(0.0, top, 0.0)))
+}
+
+priv fn fits(m: Mover, near: dasp.col.ShapeSet, feet: math.Vec3, height: f32) -> bool {
+    let (a, b) = segment(m.config, feet, height)
+    match near.capsule_nearest(a, b, m.config.radius) {
+        .Some(t) => t.dist > -SKIN * 2.0
+        .None => true
+    }
+}
+
+/// Current body height, which drops while crouching or sliding.
+pub fn Mover.height(m: Mover) -> f32 {
+    if m.crouched { m.config.crouch_height } else { m.config.height }
+}
+
+pub fn Mover.center(m: Mover) -> math.Vec3 {
+    m.feet.add(math.Vec3.new(0.0, m.height() * 0.5, 0.0))
+}
+
+/// Capsule matching the current pose, for the world entity other systems collide with.
+pub fn Mover.collider(m: Mover) -> dasp.Collider {
+    .Capsule { radius: m.config.radius, half_height: std.f32.max(m.height() * 0.5 - m.config.radius, 0.0) }
+}
+
+pub fn Mover.grounded(m: Mover) -> bool {
+    m.state is .Ground | .Slide
+}
+
+/// Horizontal speed relative to the platform underfoot.
+pub fn Mover.speed(m: Mover) -> f32 {
+    let base = if m.grounded() { m.ground_velocity } else { math.Vec3.ZERO }
+    flat(m.velocity.sub(base)).length()
+}
+
+/// Center-of-body transform with heading and lean applied and stair steps smoothed out.
+pub fn Mover.transform(m: Mover) -> dasp.Transform3D {
+    let heading = math.Quat.from_rotation_y(-m.pose.yaw)
+    let tilt = math.Quat.from_rotation_z(-m.pose.lean.x).mul(math.Quat.from_rotation_x(-m.pose.lean.y))
+    dasp.Transform3D.from_pos_rot(m.center().add(math.Vec3.new(0.0, m.pose.step_offset, 0.0)), heading.mul(tilt))
+}
+
+/// Moves the body somewhere else and clears its motion.
+pub fn Mover.teleport(mut m: Mover, feet: math.Vec3) {
+    m.feet = feet
+    m.velocity = math.Vec3.ZERO
+    m.ground_velocity = math.Vec3.ZERO
+    m.state = .Air
+    m.crouched = false
+    m.dash_left = 0.0
+    m.pose.step_offset = 0.0
+}
+
+priv fn wish_direction(input: dasp.InputState, view_forward: math.Vec3) -> math.Vec3 {
+    let f = flat(view_forward).try_normalize() ?? math.Vec3.NEG_Z
+    let r = f.cross(math.Vec3.Y)
+    let wish = f.scale(input.move_z).add(r.scale(input.move_x))
+    let len = wish.length()
+    if !std.f32.is_finite(len) {
+        math.Vec3.ZERO
+    } else if len > 1.0 {
+        wish.scale(1.0 / len)
+    } else {
+        wish
+    }
+}
+
+/// Classifies a touched surface. A low edge with a flat top is a step rather than a wall.
+priv fn footing(m: Mover, near: dasp.col.ShapeSet, t: dasp.col.Touch, can_step: bool) -> Footing {
+    let c = m.config
+    if t.normal.y >= std.f32.cos(c.max_slope_deg * std.f32.PI / 180.0) {
+        return .Walkable
+    }
+    let rise = t.point.y - m.feet.y
+    let into = flat(t.normal.neg()).try_normalize()
+    if !can_step || rise > c.step_height || t.normal.y < 0.01 {
+        return .Blocked
+    }
+    let .Some(dir) = into else {
+        return .Blocked
+    }
+    let probe = t.point.add(dir.scale(0.04)).add(math.Vec3.new(0.0, 0.02, 0.0))
+    let top = near.shapes[t.index].surface(probe)
+    if top.normal.y < 0.7 || top.dist < 0.0 {
+        return .Blocked
+    }
+    let d_sq = flat(t.point.sub(m.feet)).length_sq()
+    let rest_y = t.point.y + std.f32.sqrt(std.f32.max(c.radius * c.radius - d_sq, 0.0)) - c.radius
+    .Step { lift: std.f32.max(rest_y - m.feet.y, 0.0) }
+}
+
+priv fn stand_on(mut m: Mover, s: dasp.col.Shape, normal: math.Vec3) {
+    m.ground_normal = normal
+    m.ground_velocity = s.velocity_at(m.feet)
+}
+
+/// Removes velocity into a wall or ceiling, sharing it with bodies that can be pushed.
+priv fn press_against(mut m: Mover, s: dasp.col.Shape, n: math.Vec3, point: math.Vec3) {
+    let into = m.velocity.sub(s.velocity_at(point)).dot(n)
+    if into >= 0.0 {
+        return
+    }
+    if s.inv_mass > 0.0 {
+        let shared = 1.0 / (1.0 / m.config.mass + s.inv_mass)
+        m.pushes.push(Push { entity: s.entity, impulse: n.scale(into * shared), point })
+        m.velocity = m.velocity.sub(n.scale(into * shared / m.config.mass))
+    } else {
+        m.velocity = m.velocity.sub(n.scale(into))
+    }
+}
+
+/// Moves the body and pushes it out of whatever it hits. Returns whether it ended on footing.
+priv fn move_body(mut m: Mover, near: dasp.col.ShapeSet, dt: f32, was_grounded: bool) -> bool {
+    let c_radius = m.config.radius
+    let travel = m.velocity.length() * dt
+    let slices = std.f32.clamp(std.f32.ceil(travel / (c_radius * 0.5)), 1.0, 24.0)
+    let h = dt / slices
+    let on_ground = false
+    for _slice in 0u32..slices.to_u32() {
+        m.feet = m.feet.add(m.velocity.scale(h))
+        for _i in 0u32..RESOLVE_STEPS {
+            let (a, b) = segment(m.config, m.feet, m.height())
+            let .Some(t) = near.capsule_nearest(a, b, c_radius) else {
+                break
+            }
+            if t.dist >= 0.0 {
+                break
+            }
+            match footing(m, near, t, was_grounded || on_ground) {
+                .Walkable => {
+                    // Lifting straight up keeps the body from creeping down slopes.
+                    m.feet.y += -t.dist / t.normal.y
+                    on_ground = true
+                    stand_on(mut m, near.shapes[t.index], t.normal)
+                    let into = m.velocity.sub(m.ground_velocity).dot(t.normal)
+                    if into < 0.0 {
+                        m.velocity = m.velocity.sub(t.normal.scale(into))
+                    }
+                }
+                .Step { lift } => {
+                    m.feet.y += lift + SKIN
+                    m.pose.step_offset -= lift
+                    on_ground = true
+                    stand_on(mut m, near.shapes[t.index], math.Vec3.Y)
+                    m.velocity.y = std.f32.max(m.velocity.y, m.ground_velocity.y)
+                }
+                .Blocked => {
+                    m.feet = m.feet.add(t.normal.scale(SKIN - t.dist))
+                    let n = t.normal
+                    if was_grounded && n.y > 0.0 {
+                        n = flat(n).try_normalize() ?? n
+                    }
+                    press_against(mut m, near.shapes[t.index], n, t.point)
+                }
+            }
+        }
+    }
+    on_ground
+}
+
+/// Follows ground that falls away, so running downhill or off a curb does not leave the floor.
+priv fn snap_down(mut m: Mover, near: dasp.col.ShapeSet, max_drop: f32) -> bool {
+    let (a, b) = segment(m.config, m.feet, m.height())
+    let .Some(hit) = near.capsule_cast(a, b, m.config.radius, math.Vec3.NEG_Y, max_drop) else {
+        return false
+    }
+    let before = m.feet
+    m.feet.y -= hit.t
+    let t = dasp.col.Touch { index: hit.index, dist: 0.0, normal: hit.normal, point: hit.point }
+    match footing(m, near, t, true) {
+        .Walkable => {
+            stand_on(mut m, near.shapes[hit.index], hit.normal)
+            true
+        }
+        .Step { .. } => {
+            stand_on(mut m, near.shapes[hit.index], math.Vec3.Y)
+            true
+        }
+        .Blocked => {
+            m.feet = before
+            false
+        }
+    }
+}
+
+/// Near-vertical immovable surface within reach of the body, as its outward normal.
+priv fn find_wall(m: Mover, near: dasp.col.ShapeSet) -> Option<dasp.col.Touch> {
+    let (a, b) = segment(m.config, m.feet.add(math.Vec3.new(0.0, 0.25, 0.0)), m.height() - 0.25)
+    let best: Option<dasp.col.Touch> = .None
+    let best_dist = m.config.wall_reach
+    for i in 0u64..near.shapes.len() {
+        if near.shapes[i].inv_mass > 0.0 {
+            continue
+        }
+        let t = near.shapes[i].capsule_touch(i, a, b, m.config.radius)
+        if t.dist < best_dist && std.f32.abs(t.normal.y) < WALL_NORMAL_Y {
+            best_dist = t.dist
+            best = .Some(t)
+        }
+    }
+    best
+}
+
+/// Looks for a ledge to climb onto and returns where the feet would stand.
+priv fn find_ledge(m: Mover, near: dasp.col.ShapeSet, wall: dasp.col.Touch) -> Option<math.Vec3> {
+    let c = m.config
+    let into = flat(wall.normal.neg()).try_normalize()
+    let .Some(dir) = into else {
+        return .None
+    }
+    let probe_radius: f32 = 0.1
+    let above = m.feet.add(dir.scale(c.radius * 2.0 + wall.dist)).add(math.Vec3.new(0.0, c.mantle_reach + probe_radius, 0.0))
+    let .Some(hit) = near.sphere_cast(above, probe_radius, math.Vec3.NEG_Y, c.mantle_reach - c.step_height) else {
+        return .None
+    }
+    if hit.t < 0.01 || hit.normal.y < 0.8 {
+        return .None
+    }
+    let target = math.Vec3.new(above.x, hit.point.y + SKIN * 4.0, above.z)
+    if fits(m, near, target, c.crouch_height) { .Some(target) } else { .None }
+}
+
+priv fn steer(m: Mover, v: math.Vec3, wish: math.Vec3, limit: f32, accel: f32, decel: f32, bleed: f32, dt: f32) -> math.Vec3 {
+    let along = v.dot(wish)
+    let speed = v.length()
+    let rate = if wish.length_sq() < 0.0001 {
+        decel
+    } else if along < 0.0 {
+        accel * m.config.turn_boost
+    } else {
+        accel
+    }
+    let target = wish.scale(limit)
+    if speed > limit && along > speed * wish.length() * 0.5 {
+        // Already faster than input allows: turn freely, but give up the extra speed slowly.
+        let turned = approach(v, wish.normalize_or_zero().scale(speed), accel * dt)
+        let kept = std.f32.max(speed - bleed * dt, limit)
+        return turned.normalize_or_zero().scale(kept)
+    }
+    approach(v, target, rate * dt)
+}
+
+priv fn begin_jump(mut m: Mover, lift: f32) {
+    m.velocity.y = lift
+    m.state = .Air
+    m.rising = true
+    m.buffered = 0.0
+    m.coyote = 0.0
+    m.dash_left = 0.0
+    m.squash_speed += 3.0
+}
+
+priv fn try_jump(mut m: Mover, near: dasp.col.ShapeSet) {
+    if m.buffered <= 0.0 {
+        return
+    }
+    let lift = std.f32.sqrt(2.0 * m.config.gravity * m.config.jump_height)
+    if m.coyote > 0.0 {
+        begin_jump(mut m, lift + std.f32.max(m.ground_velocity.y, 0.0))
+        m.events.jumped = true
+        return
+    }
+    if find_wall(m, near) is .Some(wall) {
+        let n = flat(wall.normal).normalize_or_zero()
+        let along = without(flat(m.velocity), n)
+        m.velocity = along.add(n.scale(m.config.wall_jump_push))
+        begin_jump(mut m, lift)
+        m.last_wall = n
+        m.wall_left = m.config.wall_run_time
+        m.jumps_left = m.config.air_jumps
+        m.air_dash_ready = true
+        m.events.wall_jumped = true
+        return
+    }
+    if m.jumps_left > 0u32 {
+        m.jumps_left -= 1u32
+        begin_jump(mut m, lift)
+        m.last_wall = math.Vec3.ZERO
+        m.events.air_jumped = true
+    }
+}
+
+priv fn try_dash(mut m: Mover, wish: math.Vec3) {
+    if m.dash_wait > 0.0 || (!m.grounded() && !m.air_dash_ready) {
+        return
+    }
+    let facing = math.Vec3.new(std.f32.sin(m.pose.yaw), 0.0, -std.f32.cos(m.pose.yaw))
+    let dir = wish.try_normalize() ?? facing
+    let speed = std.f32.max(m.config.dash_speed, flat(m.velocity).length())
+    m.velocity = dir.scale(speed)
+    m.air_dash_ready = m.grounded()
+    m.state = .Dash
+    m.dash_left = m.config.dash_time
+    m.dash_wait = m.config.dash_cooldown
+    m.events.dashed = true
+}
+
+/// Applies input to velocity while on the ground.
+priv fn drive_ground(mut m: Mover, input: dasp.InputState, wish: math.Vec3, crouch_pressed: bool, dt: f32) {
+    let c_run = m.config.run_speed
+    let v = flat(m.velocity.sub(m.ground_velocity))
+    let speed = v.length()
+    let landing_slide = m.events.landed && input.crouch
+    if m.state is .Ground && (crouch_pressed || landing_slide) && speed >= m.config.slide_min_speed {
+        m.state = .Slide
+        m.crouched = true
+        m.events.slide_started = true
+        let boosted = std.f32.max(speed, std.f32.min(speed + m.config.slide_boost, m.config.slide_max_boosted))
+        v = v.scale(boosted / speed)
+    }
+    if m.state is .Slide {
+        let downhill = flat(m.ground_normal).scale(m.ground_normal.y * m.config.gravity * dt)
+        let turned = approach(v, wish.scale(v.length()), m.config.slide_steer * wish.length() * dt)
+        let pace = std.f32.max(v.length() - m.config.slide_friction * dt, 0.0)
+        v = turned.normalize_or_zero().scale(pace).add(downhill)
+    } else {
+        let limit = if m.crouched {
+            m.config.crouch_speed
+        } else if input.sprint {
+            m.config.sprint_speed
+        } else {
+            c_run
+        }
+        v = steer(m, v, wish, limit, m.config.ground_accel, m.config.ground_decel, m.config.overspeed_decay, dt)
+    }
+    // Follow the slope so the body neither launches off nor digs in.
+    let n = m.ground_normal
+    let climb = -(n.x * v.x + n.z * v.z) / std.f32.max(n.y, 0.1)
+    m.velocity = math.Vec3.new(v.x, climb, v.z).add(m.ground_velocity)
+}
+
+/// Applies input and shaped gravity while airborne.
+priv fn drive_air(mut m: Mover, input: dasp.InputState, wish: math.Vec3, dt: f32) {
+    let limit = if input.sprint { m.config.sprint_speed } else { m.config.run_speed }
+    let v = steer(m, flat(m.velocity), wish, limit, m.config.air_accel, m.config.air_accel * 0.25, m.config.air_overspeed_decay, dt)
+    let vy = m.velocity.y
+    if vy <= 0.0 {
+        m.rising = false
+    }
+    let pull = if vy > 0.0 && !(m.rising && input.jump) {
+        m.config.cut_gravity
+    } else if input.jump && std.f32.abs(vy) < m.config.apex_speed {
+        m.config.apex_gravity
+    } else if vy < 0.0 {
+        m.config.fall_gravity
+    } else {
+        1.0
+    }
+    vy = std.f32.max(vy - m.config.gravity * pull * dt, -m.config.terminal_speed)
+    m.velocity = math.Vec3.new(v.x, vy, v.z)
+}
+
+/// Starts, sustains, or ends a wall run. Runs after the body has moved.
+priv fn update_wall(mut m: Mover, near: dasp.col.ShapeSet, input: dasp.InputState, wish: math.Vec3, dt: f32) {
+    let running = m.state is .WallRun
+    let .Some(wall) = find_wall(m, near) else {
+        m.state = .Air
+        m.wall_normal = math.Vec3.ZERO
+        return
+    }
+    let n = flat(wall.normal).normalize_or_zero()
+    let v = flat(m.velocity)
+    let along = without(v, n)
+    let dir = along.normalize_or_zero()
+    let fresh = running || n.dot(m.last_wall) < 0.9
+    let able = m.wall_left > 0.0 && fresh && !input.crouch && along.length() >= m.config.wall_min_speed
+    if !able || wish.dot(dir) < 0.35 || wish.dot(n) > 0.5 || m.velocity.y < -9.0 {
+        m.state = .Air
+        m.wall_normal = math.Vec3.ZERO
+        if running {
+            m.last_wall = n
+        }
+        return
+    }
+    if !running {
+        m.velocity.y = std.f32.clamp(m.velocity.y, 1.5, 5.0)
+        m.jumps_left = m.config.air_jumps
+        m.air_dash_ready = true
+    }
+    m.state = .WallRun
+    m.wall_normal = n
+    m.last_wall = n
+    m.wall_left = tick_down(m.wall_left, dt)
+    let pace = std.f32.max(along.length(), m.config.wall_run_speed)
+    let next = approach(along, dir.scale(pace), m.config.air_accel * dt)
+    let vy = m.velocity.y - m.config.gravity * m.config.wall_gravity * dt
+    // A light pull keeps the body in contact around gentle curves.
+    m.velocity = next.sub(n.scale(std.f32.max(wall.dist, 0.0) * 8.0)).add(math.Vec3.new(0.0, vy, 0.0))
+}
+
+priv fn try_mantle(mut m: Mover, near: dasp.col.ShapeSet, wish: math.Vec3) {
+    let .Some(wall) = find_wall(m, near) else {
+        return
+    }
+    if wish.dot(wall.normal) > -0.5 || m.velocity.y > 4.0 {
+        return
+    }
+    let .Some(target) = find_ledge(m, near, wall) else {
+        return
+    }
+    m.state = .Mantle
+    m.mantle_t = 0.0
+    m.mantle_from = m.feet
+    m.mantle_to = target
+    m.velocity = math.Vec3.ZERO
+    m.events.mantled = true
+}
+
+priv fn drive_mantle(mut m: Mover, near: dasp.col.ShapeSet, dt: f32) {
+    m.mantle_t = std.f32.min(m.mantle_t + dt / std.f32.max(m.config.mantle_time, 0.01), 1.0)
+    let t = m.mantle_t
+    // Rise first, then move over the lip.
+    let up = std.f32.min(t * 1.6, 1.0)
+    let over = std.f32.clamp((t - 0.35) / 0.65, 0.0, 1.0)
+    let rise = up * (2.0 - up)
+    let flat_at = m.mantle_from.lerp(m.mantle_to, over * over * (3.0 - 2.0 * over))
+    m.feet = math.Vec3.new(flat_at.x, m.mantle_from.y + (m.mantle_to.y - m.mantle_from.y) * rise, flat_at.z)
+    if t >= 1.0 {
+        let dir = flat(m.mantle_to.sub(m.mantle_from)).normalize_or_zero()
+        m.velocity = dir.scale(m.config.run_speed * 0.6)
+        m.crouched = !fits(m, near, m.feet, m.config.height)
+        m.state = .Air
+        if snap_down(mut m, near, m.config.snap_distance) {
+            m.state = .Ground
+            refill(mut m)
+        }
+    }
+}
+
+/// Restores everything that touching the ground resets.
+priv fn refill(mut m: Mover) {
+    m.jumps_left = m.config.air_jumps
+    m.air_dash_ready = true
+    m.coyote = m.config.coyote_time
+    m.wall_left = m.config.wall_run_time
+    m.last_wall = math.Vec3.ZERO
+    m.wall_normal = math.Vec3.ZERO
+    m.rising = false
+}
+
+priv fn update_pose(mut m: Mover, before: math.Vec3, wish: math.Vec3, dt: f32) {
+    let base = if m.grounded() { m.ground_velocity } else { math.Vec3.ZERO }
+    let v = flat(m.velocity.sub(base))
+    let speed = v.length()
+    let heading = if speed > 0.6 { v } else { wish }
+    if heading.length_sq() > 0.01 && !(m.state is .Mantle) {
+        let target = std.f32.atan2(heading.x, -heading.z)
+        m.pose.yaw += angle_delta(m.pose.yaw, target) * (1.0 - std.f32.exp(-14.0 * dt))
+    }
+    let fwd = math.Vec3.new(std.f32.sin(m.pose.yaw), 0.0, -std.f32.cos(m.pose.yaw))
+    let right = fwd.cross(math.Vec3.Y)
+    let accel = flat(m.velocity.sub(before)).scale(1.0 / dt)
+    let want = math.Vec2.new(std.f32.clamp(accel.dot(right) * 0.008, -0.32, 0.32), std.f32.clamp(accel.dot(fwd) * 0.004 + speed * 0.012, -0.22, 0.26))
+    if m.state is .WallRun {
+        want.x = m.wall_normal.dot(right) * 0.38
+    } else if m.state is .Slide {
+        want.y = -0.45
+    }
+    // Damped springs, integrated semi-implicitly.
+    let pull = want.sub(m.pose.lean).scale(140.0).sub(m.lean_speed.scale(22.0))
+    m.lean_speed = m.lean_speed.add(pull.scale(dt))
+    m.pose.lean = m.pose.lean.add(m.lean_speed.scale(dt))
+    if m.events.landed {
+        m.squash_speed -= std.f32.min(m.events.landing_speed * 0.32, 5.0)
+    }
+    m.squash_speed += ((1.0 - m.pose.squash) * 260.0 - m.squash_speed * 20.0) * dt
+    m.pose.squash = std.f32.clamp(m.pose.squash + m.squash_speed * dt, 0.6, 1.35)
+    m.pose.step_offset *= std.f32.exp(-16.0 * dt)
+    if m.state is .Ground | .WallRun {
+        let phase = m.pose.stride + speed * dt / (1.7 + speed * 0.14)
+        m.pose.stride = phase - std.f32.floor(phase)
+    }
+}
+
+/// Advances the body by `dt`. `set` holds world colliders and `own` is the body's entity in it.
+/// Movement input is relative to `view_forward`.
+pub fn Mover.step(mut m: Mover, set: dasp.col.ShapeSet, own: dasp.EntityId, input: dasp.InputState, view_forward: math.Vec3, dt: f32) {
+    m.events = MoveEvents {}
+    m.pushes = []
+    if !(dt > 0.0) || !m.velocity.is_finite() || !m.feet.is_finite() {
+        return
+    }
+    let tick = std.f32.min(dt, MAX_DT)
+    let before = m.velocity
+    let wish = wish_direction(input, view_forward)
+    let reach = m.config.height + m.velocity.length() * tick + m.config.mantle_reach
+    let near = set.near(m.center(), reach, own)
+
+    let jump_pressed = input.jump && !m.held_jump
+    let dash_pressed = input.dash && !m.held_dash
+    let crouch_pressed = input.crouch && !m.held_crouch
+    m.held_jump = input.jump
+    m.held_dash = input.dash
+    m.held_crouch = input.crouch
+    m.buffered = if jump_pressed { m.config.jump_buffer } else { tick_down(m.buffered, tick) }
+    m.dash_wait = tick_down(m.dash_wait, tick)
+
+    if m.state is .Mantle {
+        drive_mantle(mut m, near, tick)
+        update_pose(mut m, m.velocity, wish, tick)
+        return
+    }
+
+    // Crouch and slide lower the body; standing up waits for headroom.
+    let slide_over = m.state is .Slide && (!input.crouch || m.speed() < m.config.slide_end_speed)
+    if slide_over {
+        m.state = .Ground
+    }
+    if m.state is .Ground && input.crouch {
+        m.crouched = true
+    } else if m.crouched && !(m.state is .Slide) && !input.crouch {
+        m.crouched = !fits(m, near, m.feet, m.config.height)
+    }
+
+    if dash_pressed {
+        try_dash(mut m, wish)
+    }
+    try_jump(mut m, near)
+
+    let was_grounded = m.grounded()
+    match m.state {
+        .Ground | .Slide => drive_ground(mut m, input, wish, crouch_pressed, tick)
+        .Dash => {
+            m.dash_left = tick_down(m.dash_left, tick)
+            m.velocity.y = 0.0
+            if m.dash_left <= 0.0 {
+                m.velocity = flat(m.velocity).normalize_or_zero().scale(m.config.dash_exit_speed)
+                m.state = .Air
+            }
+        }
+        .Air => drive_air(mut m, input, wish, tick)
+        .WallRun | .Mantle => {}
+    }
+
+    let fall_speed = -m.velocity.y
+    let on_ground = move_body(mut m, near, tick, was_grounded)
+    let left_by_jump = m.events.jumped || m.events.wall_jumped || m.events.air_jumped
+    if !on_ground && was_grounded && !left_by_jump {
+        // Slides launch off ramps; walking stays glued to them.
+        let drop = if m.state is .Slide && m.velocity.y > 2.0 { 0.02 } else { m.config.snap_distance }
+        on_ground = snap_down(mut m, near, drop)
+    }
+
+    if m.state is .Dash {
+        if on_ground {
+            refill(mut m)
+        }
+    } else if on_ground && !(left_by_jump && m.velocity.y > 0.0) {
+        if !was_grounded {
+            m.events.landed = true
+            m.events.landing_speed = std.f32.max(fall_speed + m.ground_velocity.y, 0.0)
+            m.state = .Ground
+            if input.crouch {
+                drive_ground(mut m, input, wish, false, tick)
+            }
+        }
+        refill(mut m)
+    } else {
+        if was_grounded {
+            m.state = .Air
+        }
+        m.coyote = if left_by_jump { 0.0 } else { tick_down(m.coyote, tick) }
+        update_wall(mut m, near, input, wish, tick)
+        if m.state is .Air {
+            try_mantle(mut m, near, wish)
+        }
+    }
+    update_pose(mut m, before, wish, tick)
+}

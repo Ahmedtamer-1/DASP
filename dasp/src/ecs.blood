@@ -20,6 +20,8 @@ pub struct World {
     priv meshes: Vec<dasp.Mesh>
     priv materials: Vec<dasp.Material>
     priv textures: Vec<dasp.Texture2D>
+    /// Owned by `dasp.phys.step_world`.
+    pub contact_memory: Vec<dasp.ContactMemory>
 }
 
 priv fn slot_index_if_alive(w: World, id: dasp.EntityId) -> Option<u64> {
@@ -44,6 +46,7 @@ pub fn World.new() -> World {
         meshes: []
         materials: []
         textures: []
+        contact_memory: []
     }
 }
 
@@ -81,6 +84,29 @@ pub fn World.material(w: World, id: dasp.MaterialId) -> Option<dasp.Material> {
 
 pub fn World.texture_view(w: World, id: dasp.TextureId) -> Option<view dasp.Texture2D> {
     w.textures.get_view(id.raw.to_u64())
+}
+
+/// Moves a mesh's vertices. `source[i]` picks the position and normal for vertex `i`.
+/// Returns false, changing nothing, when the inputs do not match the mesh.
+pub fn World.deform_mesh(mut w: World, id: dasp.MeshId, positions: [math.Vec3], normals: [math.Vec3], source: [u32]) -> bool {
+    let idx = id.raw.to_u64()
+    if idx >= w.meshes.len() || w.meshes[idx].vertices.len() != source.len() || positions.len() != normals.len() {
+        return false
+    }
+    for s in source {
+        if s.to_u64() >= positions.len() {
+            return false
+        }
+    }
+    let bounds = math.Aabb.EMPTY
+    for i in 0u64..source.len() {
+        let s = source[i].to_u64()
+        w.meshes[idx].vertices[i].pos = positions[s]
+        w.meshes[idx].vertices[i].normal = normals[s]
+        bounds = bounds.expand(positions[s])
+    }
+    w.meshes[idx].bounds = bounds
+    true
 }
 
 pub fn World.mesh_count(w: World) -> u64 {

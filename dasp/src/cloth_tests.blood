@@ -1,0 +1,178 @@
+/// Tests for XPBD cloth: hanging, stretch limits, collisions, air, pins, and mesh output.
+namespace dasp.cloth
+
+priv const DT: f32 = 0.016_666_668
+priv const DOWN: math.Vec3 = math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+
+/// Upright sheet in the XY plane whose top edge sits at `top`.
+priv fn banner(width: f32, height: f32, nx: u32, ny: u32, top: f32) -> Cloth {
+    let t = dasp.Transform3D.from_pos_rot(math.Vec3.new(0.0, top - height * 0.5, 0.0), math.Quat.from_rotation_x(std.f32.PI * 0.5))
+    let made = try { Cloth.sheet(width, height, nx, ny, t, ClothConfig {})? } catch {
+        e => {
+            assert e == dasp.DaspError.InvalidEntity
+            return banner(width, height, nx, ny, top)
+        }
+    }
+    made
+}
+
+priv fn pin_top(mut c: Cloth, top: f32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..c.particle_count() {
+        if std.f32.abs(c.position(i.to_u32()).y - top) < 0.001 {
+            c.pin(i.to_u32())
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn extent_y(c: Cloth) -> (f32, f32) {
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    for i in 0u64..c.particle_count() {
+        let y = c.position(i.to_u32()).y
+        lo = std.f32.min(lo, y)
+        hi = std.f32.max(hi, y)
+    }
+    (lo, hi)
+}
+
+priv fn simulate(mut c: Cloth, set: dasp.col.ShapeSet, wind: math.Vec3, steps: u32) {
+    for _i in 0u32..steps {
+        c.step(set, DOWN, wind, DT)
+    }
+}
+
+test "a pinned banner hangs without stretching or falling" {
+    let c = banner(2.0, 2.0, 16u32, 16u32, 3.0)
+    assert pin_top(mut c, 3.0) == 17u64
+    simulate(mut c, dasp.col.ShapeSet.empty(), math.Vec3.ZERO, 240u32)
+    let (lo, hi) = extent_y(c)
+    assert std.f32.abs(hi - 3.0) < 0.001
+    assert std.f32.abs(lo - 1.0) < 0.05
+    assert c.max_strain() < 0.03
+}
+
+test "a sheet drops over a sphere and never sinks in" {
+    let c = Cloth.sheet(2.4, 2.4, 24u32, 24u32, dasp.Transform3D.from_pos(math.Vec3.new(0.0, 1.6, 0.0)), ClothConfig { friction: 0.8 })?
+    let set = dasp.col.ShapeSet { shapes: [
+        dasp.col.Shape { entity: dasp.EntityId.INVALID, collider: .Sphere { radius: 0.6 }, pos: math.Vec3.new(0.0, 0.8, 0.0) }
+        dasp.col.Shape { entity: dasp.EntityId.INVALID, collider: .Plane { normal: math.Vec3.Y, offset: 0.0 }, pos: math.Vec3.ZERO }
+    ] }
+    simulate(mut c, set, math.Vec3.ZERO, 180u32)
+    let (lo, hi) = extent_y(c)
+    assert lo > 0.0
+    assert hi > 1.35 && hi < 1.5
+    for i in 0u64..c.particle_count() {
+        assert c.position(i.to_u32()).distance(math.Vec3.new(0.0, 0.8, 0.0)) > 0.6
+    }
+}
+
+test "wind carries a flag downwind and calm air lets it drop" {
+    let c = banner(2.0, 1.2, 20u32, 12u32, 4.0)
+    for i in 0u64..c.particle_count() {
+        if c.position(i.to_u32()).x < -0.999 {
+            c.pin(i.to_u32())
+        }
+    }
+    let tip = c.nearest_particle(math.Vec3.new(1.0, 3.4, 0.0))
+    simulate(mut c, dasp.col.ShapeSet.empty(), math.Vec3.ZERO, 240u32)
+    let calm = c.position(tip)
+    assert calm.x < 0.2
+    simulate(mut c, dasp.col.ShapeSet.empty(), math.Vec3.new(14.0, 0.0, 2.0), 240u32)
+    let windy = c.position(tip)
+    assert windy.x > 0.4
+    assert windy.y > calm.y + 0.5
+    assert c.max_strain() < 0.12
+}
+
+test "a fast collider pushes cloth ahead of it instead of passing through" {
+    let c = banner(2.0, 2.0, 24u32, 24u32, 2.0)
+    let _ = pin_top(mut c, 2.0)
+    let vel = math.Vec3.new(0.0, 0.0, 6.0)
+    let ball = math.Vec3.new(0.0, 0.8, -1.0)
+    for _i in 0u32..18u32 {
+        ball = ball.add(vel.scale(DT))
+        let set = dasp.col.ShapeSet { shapes: [dasp.col.Shape { entity: dasp.EntityId.INVALID, collider: .Sphere { radius: 0.4 }, pos: ball, velocity: vel }] }
+        c.step(set, DOWN, math.Vec3.ZERO, DT)
+        for i in 0u64..c.particle_count() {
+            assert c.position(i.to_u32()).distance(ball) > 0.4
+        }
+    }
+    let hit = c.position(c.nearest_particle(ball.add(math.Vec3.new(0.0, 0.0, 0.4))))
+    assert hit.z > 1.0
+}
+
+/// Hangs a napkin from its center so its folds bunch together, then counts particle pairs squeezed
+/// closer than cloth allows.
+priv fn crowded_pairs(self_collision: bool) -> u64 fails { dasp.DaspError } {
+    let c = Cloth.sheet(1.2, 1.2, 20u32, 20u32, dasp.Transform3D.from_pos(math.Vec3.new(0.0, 2.0, 0.0)), ClothConfig { self_collision, bend_compliance: 0.05 })?
+    c.pin(c.nearest_particle(math.Vec3.new(0.0, 2.0, 0.0)))
+    simulate(mut c, dasp.col.ShapeSet.empty(), math.Vec3.ZERO, 240u32)
+    let crowded: u64 = 0u64
+    for i in 0u64..c.particle_count() {
+        for j in (i + 1u64)..c.particle_count() {
+            if c.position(i.to_u32()).distance(c.position(j.to_u32())) < 0.035 {
+                crowded += 1u64
+            }
+        }
+    }
+    crowded
+}
+
+test "self collision keeps crumpled layers apart" {
+    let without = crowded_pairs(false)?
+    let with = crowded_pairs(true)?
+    assert without > 20u64
+    assert with * 5u64 < without
+}
+
+test "entity pins follow the entity and release drops the sheet" {
+    let w = dasp.ecs.World.new()
+    let pole = w.spawn("pole", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 2.0, 0.0)))
+    let c = banner(1.0, 1.0, 8u32, 8u32, 2.0)
+    let corner = c.nearest_particle(math.Vec3.new(-0.5, 2.0, 0.0))
+    assert c.attach(corner, w, pole)
+    assert !c.attach(corner, w, dasp.EntityId.INVALID)
+    let _ = w.set_local_transform(pole, dasp.Transform3D.from_pos(math.Vec3.new(1.0, 3.0, 0.0)))
+    w.update_transforms()
+    c.follow_entities(w)
+    c.step(dasp.col.ShapeSet.empty(), DOWN, math.Vec3.ZERO, DT)
+    assert c.position(corner).distance(math.Vec3.new(0.5, 3.0, 0.0)) < 0.001
+    c.release(corner)
+    simulate(mut c, dasp.col.ShapeSet.empty(), math.Vec3.ZERO, 150u32)
+    assert c.position(corner).y < 0.0
+}
+
+test "seams are welded and the render mesh is updated" {
+    let w = dasp.ecs.World.new()
+    let cube = dasp.geom.cube(1.0)
+    let c = Cloth.from_mesh(cube, math.Mat4.IDENTITY, ClothConfig {})?
+    assert c.particle_count() == 8u64
+    assert c.triangle_count() == 12u64
+    let id = w.add_mesh(move cube)
+    simulate(mut c, dasp.col.ShapeSet.empty(), math.Vec3.ZERO, 10u32)
+    assert c.write_mesh(mut w, id)
+    let .Some(m) = w.mesh_view(id) else {
+        assert false
+        return
+    }
+    assert m.vertices.len() == 24u64
+    assert m.bounds.max.y < 0.45
+    assert !c.write_mesh(mut w, dasp.MeshId { raw: 9u32 })
+}
+
+test "bad meshes are refused and bad steps are ignored" {
+    let empty = dasp.Mesh { vertices: [], indices: [] }
+    let refused = try { Cloth.from_mesh(empty, math.Mat4.IDENTITY, ClothConfig {})?
+        false } catch {
+        e => e == dasp.DaspError.InvalidMesh
+    }
+    assert refused
+    let c = banner(1.0, 1.0, 4u32, 4u32, 2.0)
+    let before = c.position(3u32)
+    c.step(dasp.col.ShapeSet.empty(), DOWN, math.Vec3.ZERO, 0.0)
+    c.step(dasp.col.ShapeSet.empty(), DOWN, math.Vec3.ZERO, std.f32.NAN)
+    assert c.position(3u32) == before
+}

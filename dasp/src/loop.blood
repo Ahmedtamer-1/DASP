@@ -103,9 +103,7 @@ priv fn reflector_shape_for_entity(
                     return .Some(dasp.light.ReflectorShape.Plane { y: offset })
                 }
             },
-            .Box { half_extents } => {
-                let _he = half_extents
-            },
+            .Box { .. } | .Capsule { .. } => {},
         }
     }
     match w.world_aabb(id) {
