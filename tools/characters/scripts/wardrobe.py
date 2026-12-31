@@ -73,9 +73,15 @@ def ring(points, side, count=COLS):
     return q * [side, 1]
 
 
+KNOWN = {}
+
+
 def section(p, t, height):
     """Points where a level field crosses zero; `height` holds one value per vertex."""
-    e = edges(t)
+    # The same mesh is cut many times over, and finding its edges is the slow part.
+    if id(t) not in KNOWN:
+        KNOWN[id(t)] = t, edges(t)
+    e = KNOWN[id(t)][1]
     d0, d1 = height[e[:, 0]], height[e[:, 1]]
     e, k = e[d0 * d1 < 0], (d0 / (d0 - d1 + 1e-15))[d0 * d1 < 0]
     return p[e[:, 0]] + (p[e[:, 1]] - p[e[:, 0]]) * k[:, None]
@@ -318,9 +324,9 @@ def tights(body):
     return p[vert], tri, np.array(uv, float)
 
 
-def skirt(body):
-    """Flared tube hung from the waist to the middle of the thigh."""
-    cols, rows, top, length = 84, 25, .100, .375
+def skirt(body, length=.375, flare=.052, cols=84, rows=25):
+    """Flared tube hung from the waist, by default to the middle of the thigh."""
+    top = .100
     s = section(body.p, body.t, body.p[:, 1] - top)
     q = hull(s[:, [0, 2]])
     q = np.roll(q, -np.argmin(np.where(q[:, 1] < q[:, 1].mean(), np.abs(q[:, 0]), 9)), 0)[(np.arange(cols) * len(q)) // cols]
@@ -339,7 +345,7 @@ def skirt(body):
         mix = mix * mix * (3 - 2 * mix)
         out = q + (wide - q) * mix
         d = (out - c) / np.linalg.norm(out - c, axis=1, keepdims=True)
-        out = out + d * (.012 + .052 * k)
+        out = out + d * (.012 + flare * k)
         grid.append(np.c_[out[:, 0], np.full(cols, top - k * length), out[:, 1]])
     p = np.array(grid)
     p = np.concatenate((p, p[:, :1]), 1).reshape(-1, 3)

@@ -1,0 +1,267 @@
+/// Looks: the everyday clothes of the character creator, simulated on a walking body.
+///
+/// The body is a coarse closed skin with arms. Trousers rest on it directly. Tops rest on the same
+/// skin with wider hips, which leaves room for what is worn below.
+namespace dasp_play
+
+/// Joint and share of the arm swing. The arms swing against the legs.
+priv const ARM_Y: f32 = 0.48
+priv const ARM_Z: f32 = 0.05
+priv const ARM_SHARE: f32 = 0.6
+/// Below this height a tucked top is held against the waist.
+priv const TUCK_Y: f32 = 0.093
+
+/// What a garment is made of.
+pub enum Fabric {
+    Denim
+    Cotton
+    Fleece
+    Twill
+}
+
+pub struct Piece {
+    pub cloth: dasp.cloth.Cloth
+    pub is_top: bool
+    priv was: Vec<math.Vec3> = []
+    /// Where every particle was sewn, for finding the knees.
+    priv sewn: Vec<math.Vec3> = []
+    /// Scraps that a rip cut off, and where they were on the standing body. They stay with the leg.
+    priv loose: Vec<(u32, math.Vec3)> = []
+}
+
+pub struct Look {
+    pub skin: dasp.cloth.Skin
+    pub over: dasp.cloth.Skin
+    pub pieces: Vec<Piece> = []
+    pub gait: f32 = 0.0
+    /// Height of the floor below the origin. Shoes lower it.
+    pub floor: f32
+    priv shape: Vec<math.Vec3>
+    priv shape_over: Vec<math.Vec3>
+    priv arms: Vec<f32>
+    priv gait_was: f32 = 0.0
+    priv left_over: f32 = 0.0
+    priv dice: u32 = 11u32
+}
+
+/// Swings a point of the body. `arm` is how far it follows the arm, `0..1`. The vertex shaders of the
+/// game and the creator do the same.
+pub fn swing_body(p: math.Vec3, arm: f32, gait: f32) -> math.Vec3 {
+    if arm <= 0.0 {
+        return swing_leg(p, gait)
+    }
+    let a = std.f32.clamp(p.x / 0.03, -1.0, 1.0) * gait * FIT_SWING
+    let leg = swing_leg(p, gait)
+    turn_x(leg.lerp(p, arm), ARM_Y, ARM_Z, -a * ARM_SHARE * arm)
+}
+
+priv fn fabric_of(kind: u32) -> Fabric {
+    match kind {
+        0u32 => .Denim
+        2u32 => .Fleece
+        3u32 => .Twill
+        _ => .Cotton
+    }
+}
+
+priv fn cloth_of(fabric: Fabric) -> dasp.cloth.ClothConfig {
+    let config = dasp.cloth.ClothConfig {
+        density: 0.2
+        stretch_compliance: 0.0006
+        bend_compliance: 0.004
+        damping: 2.0
+        drag: 0.5
+        thickness: 0.004
+        friction: 0.35
+        substeps: 6u32
+        self_collision: false
+        // Only `rip` opens these. Some threads are under a millimetre long, so strain says little.
+        tear_strain: 1000.0
+        wale: math.Vec3.Y
+    }
+    match fabric {
+        .Denim => {
+            config.density = 0.34
+            config.stretch_compliance = 0.0001
+            config.bend_compliance = 0.0012
+        }
+        .Cotton => {}
+        .Fleece => {
+            config.density = 0.32
+            config.bend_compliance = 0.002
+            config.thickness = 0.005
+        }
+        .Twill => {
+            config.density = 0.24
+            config.stretch_compliance = 0.0003
+            config.bend_compliance = 0.003
+        }
+    }
+    config
+}
+
+/// `body` is the skin and `arms` one weight per vertex. `room` is how much wider the hips are for tops.
+pub fn Look.new(body: dasp.Mesh, arms: Vec<f32>, room: f32, floor: f32) -> Look fails { dasp.DaspError } {
+    let config = dasp.cloth.ClothConfig { self_collision: false }
+    let c = dasp.cloth.Cloth.from_mesh(body, math.Mat4.IDENTITY, config)?
+    let skin = dasp.cloth.Skin.from_cloth(c)
+    let n = c.particle_count()
+    let shape: Vec<math.Vec3> = Vec.with_capacity(n)
+    let shape_over: Vec<math.Vec3> = Vec.with_capacity(n)
+    let weights: Vec<f32> = Vec.filled(n, 0.0)
+    for v in 0u64..std.num.min(arms.len(), c.vertex_count()) {
+        weights[c.particle_of(v.to_u32()).to_u64()] = arms[v]
+    }
+    for i in 0u64..n {
+        let p = skin.point(i.to_u32())
+        shape.push(p)
+        let wide = (1.0 - smooth(0.09, 0.13, p.y)) * (1.0 - weights[i]) * std.f32.clamp(room, 0.0, 0.05)
+        shape_over.push(p.add(skin.normal(i.to_u32()).scale(wide)))
+    }
+    let over = dasp.cloth.Skin.from_cloth(c)
+    over.pose(shape_over)
+    over.pose(shape_over)
+    Look { skin, over, shape, shape_over, arms: weights, floor }
+}
+
+/// Nearest point just outside the skin.
+priv fn against(s: dasp.cloth.Skin, p: math.Vec3) -> math.Vec3 {
+    let best = 0u32
+    let near = std.f32.INFINITY
+    for i in 0u64..s.len() {
+        let d = s.point(i.to_u32()).distance_sq(p)
+        if d < near {
+            near = d
+            best = i.to_u32()
+        }
+    }
+    s.point(best).add(s.normal(best).scale(0.0025))
+}
+
+/// Puts on a garment. `held` marks the vertices that stay where they are: a waistband or a collar.
+/// `drape` is where a recorded simulation left each vertex; without it the garment starts as sewn.
+/// A tucked top is held flat against the waist.
+pub fn Look.wear(mut l: Look, mesh: dasp.Mesh, held: Vec<bool>, drape: Vec<math.Vec3>, fabric: Fabric, is_top: bool, tucked: bool) fails { dasp.DaspError } {
+    let c = dasp.cloth.Cloth.from_mesh(mesh, math.Mat4.IDENTITY, cloth_of(fabric))?
+    let sewn = points_of(c)
+    let at = points_of(c)
+    if drape.len() == c.vertex_count() {
+        for v in 0u64..drape.len() {
+            at[c.particle_of(v.to_u32()).to_u64()] = drape[v]
+        }
+    }
+    for v in 0u64..std.num.min(held.len(), c.vertex_count()) {
+        let i = c.particle_of(v.to_u32())
+        if held[v] {
+            c.pin(i)
+            c.reinforce(i)
+            at[i.to_u64()] = sewn[i.to_u64()]
+        }
+    }
+    if is_top && tucked {
+        for i in 0u64..sewn.len() {
+            if sewn[i].y < TUCK_Y {
+                c.pin(i.to_u32())
+                at[i] = against(l.skin, math.Vec3.new(sewn[i].x, std.f32.max(sewn[i].y, 0.03), sewn[i].z))
+            }
+        }
+    }
+    c.place(at)
+    l.pieces.push(Piece { cloth: c, is_top, was: at, sewn })
+}
+
+priv fn look_step(mut l: Look, gait: f32, wind: math.Vec3, dt: f32) {
+    let most = 12.0 * dt
+    l.gait_was = l.gait
+    l.gait += std.f32.clamp(std.f32.clamp(gait, -1.0, 1.0) - l.gait, -most, most)
+    let under: Vec<math.Vec3> = Vec.with_capacity(l.shape.len())
+    let over: Vec<math.Vec3> = Vec.with_capacity(l.shape.len())
+    for i in 0u64..l.shape.len() {
+        under.push(swing_body(l.shape[i], l.arms[i], l.gait))
+        over.push(swing_body(l.shape_over[i], l.arms[i], l.gait))
+    }
+    l.skin.pose(under)
+    l.over.pose(over)
+    let ground = fit_ground(l.floor + floor_rise(l.gait))
+    let gravity = math.Vec3.new(0.0, -9.81, 0.0)
+    for k in 0u64..l.pieces.len() {
+        l.pieces[k].was = points_of(l.pieces[k].cloth)
+        if l.pieces[k].is_top {
+            l.pieces[k].cloth.step_worn(l.over, ground, gravity, wind, dt)
+        } else {
+            l.pieces[k].cloth.step_worn(l.skin, ground, gravity, wind, dt)
+            for s in 0u64..l.pieces[k].loose.len() {
+                let (i, home) = l.pieces[k].loose[s]
+                l.pieces[k].cloth.carry(i, swing_leg(home, l.gait))
+            }
+        }
+    }
+}
+
+/// Advances by one display frame. `gait` is the wanted leg swing in `-1..1` and `wind` the air passing
+/// the body, capped so that falling and dashing do not turn clothes inside out.
+pub fn Look.update(mut l: Look, gait: f32, wind: math.Vec3, dt: f32) {
+    let fast = std.f32.max(std.f32.hypot(wind.x, wind.z) / 4.0, 1.0)
+    let air = math.Vec3.new(wind.x / fast, std.f32.clamp(wind.y, -1.2, 1.2), wind.z / fast)
+    l.left_over += std.f32.clamp(dt, 0.0, 0.1)
+    let steps = 0u32
+    while l.left_over >= STEP && steps < 2u32 {
+        look_step(mut l, gait, air, STEP)
+        l.left_over -= STEP
+        steps += 1u32
+    }
+    l.left_over = std.f32.min(l.left_over, STEP)
+}
+
+/// Leg swing to draw, between the last two steps.
+pub fn Look.drawn_gait(l: Look) -> f32 {
+    l.gait_was + (l.gait - l.gait_was) * l.left_over / STEP
+}
+
+/// Where to draw a particle of a garment, between the last two steps.
+pub fn Look.drawn(l: Look, piece: u64, i: u32) -> math.Vec3 {
+    l.pieces[piece].was[i.to_u64()].lerp(l.pieces[piece].cloth.position(i), l.left_over / STEP)
+}
+
+/// Tears the trousers over a knee, or down the back of a leg for a slide. Returns the threads snapped.
+/// `side` picks the leg: 1, -1, or 0 for either.
+pub fn Look.rip(mut l: Look, slide: bool, side: f32, size: f32) -> u32 {
+    for k in 0u64..l.pieces.len() {
+        if l.pieces[k].is_top {
+            continue
+        }
+        let spots: Vec<u32> = []
+        for i in 0u64..l.pieces[k].sewn.len() {
+            let p = l.pieces[k].sewn[i]
+            let fits = if slide { p.y > -0.68 && p.y < -0.30 && p.z > 0.09 } else { p.y > -0.44 && p.y < -0.36 && p.z < -0.02 }
+            if fits && p.x * side >= 0.0 {
+                spots.push(i.to_u32())
+            }
+        }
+        if spots.is_empty() {
+            return 0u32
+        }
+        l.dice = (l.dice * 4005u32 + 2531u32) % 65521u32
+        let at = spots[l.dice.to_u64() % spots.len()]
+        let snapped = l.pieces[k].cloth.snag(l.pieces[k].cloth.position(at), std.f32.clamp(size, 0.01, 0.05))
+        for i in l.pieces[k].cloth.scraps() {
+            let known = false
+            for (j, _) in l.pieces[k].loose {
+                known = known || j == i
+            }
+            if !known {
+                l.pieces[k].loose.push((i, swing_leg(l.pieces[k].cloth.position(i), -l.gait)))
+            }
+        }
+        return snapped
+    }
+    0u32
+}
+
+/// Sews up every tear at once.
+pub fn Look.freshen(mut l: Look) {
+    for k in 0u64..l.pieces.len() {
+        l.pieces[k].loose = []
+        l.pieces[k].cloth.mend()
+    }
+}

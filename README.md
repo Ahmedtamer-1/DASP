@@ -4,7 +4,7 @@
 
 **Pure-Blood 3D Game Engine — Zero FFI, PBR, Soft Shadows, Reflections, Bloom, Studio HUD & Multi-Format Export**
 
-[Features](#features) · [Gallery](#gallery) · [Architecture](#architecture) · [Quickstart](#quickstart) · [CLI & Exports](#cli-flags) · [Roadmap](#roadmap)
+[Character creator](#character-creator) · [Features](#features) · [Gallery](#gallery) · [Architecture](#architecture) · [Quickstart](#quickstart) · [CLI & Exports](#cli-flags) · [Roadmap](#roadmap)
 
 <br>
 
@@ -54,12 +54,15 @@ DASP is a general-purpose 3D game engine written in [Blood](https://github.com/a
 
 ![DASP playground: a caped runner heading for simulated curtains and flags](docs/assets/playground.jpg)
 
-`play/` is a small parkour course that uses every movement ability. The whole game, together with the fabric lab below, is a **295 KB WebAssembly file, 124 KB gzipped**, with no host imports. The page around it is one hand-written HTML file with a WebGL2 renderer.
+`play/` is a small parkour course that uses every movement ability. The whole game, together with the fabric lab below, is a **360 KB WebAssembly file, 148 KB gzipped**, with no host imports. The page around it is one hand-written HTML file with a WebGL2 renderer.
 
 ```sh
-./play/web/build.sh
-python3 -m http.server -d play/web/dist
+python3 play/web/start.py            # the game
+python3 play/web/start.py creator    # the character creator
+python3 play/web/start.py wardrobe   # or fabric
 ```
+
+This builds what is missing (with [Blood](#quickstart)), serves it on this computer, and opens the browser. To do it by hand, run `./play/web/build.sh` and serve `play/web/dist` over HTTP.
 
 | Input | Action |
 | --- | --- |
@@ -70,6 +73,33 @@ python3 -m http.server -d play/web/dist
 | `C` or `Ctrl` | Slide, crouch |
 | `E` or click | Dash |
 | `R` | Restart |
+| `V` | Change character |
+
+### Character creator
+
+![Eight characters made in the creator, from baggy jeans to a suit](docs/assets/creator_cast.jpg)
+
+<table>
+  <tr>
+    <td align="center" width="36%"><img src="docs/assets/creator.gif" alt="Characters walking in baggy jeans, cargos, a midi skirt, and a suit" width="100%"><br><sub>Simulated clothes while walking</sub></td>
+    <td align="center" width="64%"><img src="docs/assets/creator_game.gif" alt="A created character running, sliding, and climbing stairs in baggy jeans" width="100%"><br><sub>The same character in the game</sub></td>
+  </tr>
+</table>
+
+Open it from the game's menu or with `python3 play/web/start.py creator`. Pick a body, skin tone, height, and hair, then dress the character:
+
+| | Styles |
+| --- | --- |
+| Bottoms | Baggy, straight, or slim jeans, cargos, wide leg, suit trousers, joggers, track pants, shorts, skirt, midi skirt |
+| Tops | T-shirt, oversized tee, long sleeve, hoodie, shirt, striped shirt, field jacket, suit and tie, cropped tee, tank |
+| Details | Prints, tucked in or out, ripped knees, sheer or opaque tights, sneakers, boots, leather shoes, barefoot |
+| Hair | Bob, curly, long, ponytail, bun, shaved |
+
+Every color can be changed. **Save** keeps a character in this browser, **Copy link** shares it, and **Play as this character** takes it into the game, where slides and hard landings rip the trousers and `R` mends them.
+
+![The creator page](docs/assets/creator.jpg)
+
+Trousers, skirts, tees, and hoodies are simulated by `dasp.cloth`. Each was hung on the body once until it settled, and that shape is stored, so characters appear already dressed. Most garments are MakeHuman models released under CC0; [`CLOTHES.md`](tools/characters/CLOTHES.md) lists all sources and how to rebuild them. `node play/web/verify_creator.cjs` wears every garment on both bodies while standing, running, dashing, falling, and ripped.
 
 ### Fabric lab
 
@@ -94,7 +124,7 @@ She wears the same outfit in the playground. There the skirt catches the wind as
 - **Momentum movement (`dasp.loco`)** — A kinematic capsule with run, sprint, slide, variable-height jump, air jump, wall run, wall jump, dash, ledge climb, stair stepping, slope limits, coyote time, jump buffering, and moving-platform carry. It reports events and a pose (heading, lean, squash, crouch, stride) for a character model to follow, and AI can drive the same code.
 - **Real cloth (`dasp.cloth`)** — XPBD simulation of any triangle mesh: stretch, bend, tethers, wind with gusts, friction against every collider, self-collision, and pins that follow entities. Used for capes, flags, and curtains.
 - **Tearing and runs:** `ClothConfig.knit(denier)` gives stretchy fabric from sheer to dense. Threads snap under strain, runs travel along the knit, `grab` pulls a soft tent, and `mend` restores everything at once.
-- **Garments:** `Cloth.step_worn` rests cloth on a moving `Skin`, with `tighten` for hosiery tension, `reinforce` for hems and waistbands, and `mend_onto` to lead torn cloth back around a limb.
+- **Garments:** `Cloth.step_worn` rests cloth on a moving `Skin`, with `tighten` for hosiery tension, `reinforce` for hems and waistbands, `mend_onto` to lead torn cloth back around a limb, and `place` to put on a drape recorded earlier.
 - **Surface liquids (`dasp.fluid`):** a conservative height-field solver on the fabric's UV square. Drops bead, cling, run, soak in, stain, and drain through holes.
 - **Secondary motion (`dasp.sway`):** `Strand` for hair, tails, and straps; `Bob` for ears, pouches, and charms.
 - **Stable rigid bodies (`dasp.phys`)** — Sequential impulses with warm starting, box SAT manifolds, friction, rolling, tumbling, and stacks that come to rest.
@@ -132,6 +162,7 @@ She wears the same outfit in the playground. There the skirt catches the wind as
 | [`demo/src/main.blood`](demo/src/main.blood) | `dasp_demo` | Golden-hour showcase scene, CLI flags, frame-sequence capture, and full 9-file export run |
 | [`play/src/lab.blood`](play/src/lab.blood) | `dasp_play` | Fabric lab: frame, pressing forms, tools |
 | [`play/src/wardrobe.blood`](play/src/wardrobe.blood) | `dasp_play` | Tights and skirt worn by a walking character |
+| [`play/src/look.blood`](play/src/look.blood) | `dasp_play` | Everyday clothes of created characters |
 | [`play/src/course.blood`](play/src/course.blood) | `dasp_play` | Playground course, orbs, checkpoints, frame blending |
 | [`play/src/web.blood`](play/src/web.blood) | `dasp_play` | WebAssembly exports used by [`play/web/index.html`](play/web/index.html) |
 
@@ -154,7 +185,7 @@ blood build dasp_demo.main -o dasp_demo
 ./dasp_demo
 ```
 
-The workspace currently passes **179/179** unit and integration tests with **0 lint warnings**.
+The workspace currently passes **188/188** unit and integration tests with **0 lint warnings**.
 
 ---
 

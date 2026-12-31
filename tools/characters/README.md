@@ -23,6 +23,10 @@ Use f or m followed by face, front, side, back or q, then width, height and samp
 
 The scripts adapt the provided Claude handoff. W7 and M use the project mesh, new procedural face edits and raw Vitruvian skin maps. The original fitted identity basis and retouched maps were absent. Optional idb.npz and tx4 arrays may be placed beside studio.py for comparison. No reference photographs are embedded.
 
+## Clothes
+
+CLOTHES.md covers the clothes and hair of the character creator: sources, licences, and how to rebuild them.
+
 ## Wardrobe revision
 
 The charcoal briefs are adapted from wolgade_female_panties_01 by Wolgade (CC0, as marked in the OBJ), distributed in the MakeHuman Community underwear01 pack at https://static.makehumancommunity.org/assets/assetpacks/underwear01.html. The OBJ and bump map are included under scripts/clothes. The material in use is created by studio.py. Its knit surface combines the asset bump with procedural fibres. The original diffuse map was not used. The matching V-neck top, straps, binding and underband are custom geometry. The woman's lashes follow front-facing intersections at the upper and lower eyelids. Hair settings are unchanged.

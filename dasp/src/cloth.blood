@@ -1275,6 +1275,28 @@ priv fn find_strays(c: Cloth) -> Vec<(u32, math.Vec3)> {
     out
 }
 
+/// Particles that no unbroken thread joins to a pin any more: scraps that have come off. Empty for
+/// cloth without pins.
+pub fn Cloth.scraps(c: Cloth) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !c.snapped.is_empty() {
+        for (i, _) in find_strays(c) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Puts one particle at `point`, at rest, for example to keep a scrap with the body it came from.
+pub fn Cloth.carry(mut c: Cloth, i: u32, point: math.Vec3) {
+    let k = i.to_u64()
+    if k < c.pos.len() && point.is_finite() {
+        c.pos[k] = point
+        c.prev[k] = point
+        c.vel[k] = math.Vec3.ZERO
+    }
+}
+
 /// Leads torn-off scraps back to their place in order. Threads alone would drag them in as a
 /// tangle that never unfolds.
 priv fn lead_strays(mut c: Cloth, h: f32) {
@@ -1607,6 +1629,36 @@ pub fn Cloth.settle_onto(mut c: Cloth, skin: Skin) {
     c.grips = []
     c.mending = 0.0
     c.homing = false
+}
+
+/// Puts every particle at the given point, at rest, and moves the pins along. Threads keep their own
+/// length, so a drape recorded from an earlier simulation can be worn at once instead of settling again.
+pub fn Cloth.place(mut c: Cloth, points: Vec<math.Vec3>) {
+    if points.len() != c.pos.len() {
+        return
+    }
+    for p in points {
+        if !p.is_finite() {
+            return
+        }
+    }
+    for i in 0u64..c.pos.len() {
+        c.pos[i] = points[i]
+        c.prev[i] = c.pos[i]
+        c.vel[i] = math.Vec3.ZERO
+        c.air[i] = math.Vec3.ZERO
+    }
+    for k in 0u64..c.pins.len() {
+        let at = c.pos[c.pins[k].particle.to_u64()]
+        c.pins[k].from = at
+        c.pins[k].to = at
+    }
+    c.under = []
+    c.strays = []
+    c.grips = []
+    c.mending = 0.0
+    c.homing = false
+    refresh_normals(mut c)
 }
 
 /// Number of snapped threads.

@@ -1,0 +1,79 @@
+/// Tests for the creator's clothes: how the body swings, how a garment is worn, and how it tears.
+namespace dasp_play
+
+/// Open tube around the Y axis.
+priv fn tube(x: f32, radius: f32, top: f32, bottom: f32, around: u32, rows: u32) -> dasp.Mesh {
+    let m = dasp.Mesh { vertices: [], indices: [] }
+    for j in 0u32..(rows + 1u32) {
+        let y = top + (bottom - top) * j.to_f32() / rows.to_f32()
+        for i in 0u32..around {
+            let a = std.f32.TAU * i.to_f32() / around.to_f32()
+            m.vertices.push(dasp.Vertex.new(math.Vec3.new(x + std.f32.cos(a) * radius, y, std.f32.sin(a) * radius), math.Vec3.Y, math.Vec2.ZERO))
+        }
+    }
+    for j in 0u32..rows {
+        for i in 0u32..around {
+            let a = j * around + i
+            let b = j * around + (i + 1u32) % around
+            for k in [a, b, a + around, b, b + around, a + around] {
+                m.indices.push(k)
+            }
+        }
+    }
+    m
+}
+
+/// One leg in one trouser leg, held at the top.
+priv fn dressed() -> Look fails { dasp.DaspError } {
+    let l = Look.new(tube(0.12, 0.07, 0.1, -0.85, 16u32, 24u32), [], 0.02, -0.898)?
+    let trousers = tube(0.12, 0.11, 0.05, -0.8, 24u32, 34u32)
+    let held: Vec<bool> = []
+    for v in trousers.vertices {
+        held.push(v.pos.y > 0.04)
+    }
+    l.wear(trousers, held, [], .Denim, false, false)?
+    l
+}
+
+test "arms swing against the legs and the chest stays" {
+    let hand = math.Vec3.new(0.28, 0.0, 0.0)
+    let foot = math.Vec3.new(0.15, -0.85, 0.0)
+    let chest = math.Vec3.new(0.0, 0.3, 0.0)
+    assert swing_body(chest, 0.0, 0.6).distance(chest) < 0.001
+    let h = swing_body(hand, 1.0, 0.6).z - hand.z
+    let f = swing_body(foot, 0.0, 0.6).z - foot.z
+    assert h * f < 0.0
+    assert swing_body(hand, 1.0, 0.0).distance(hand) < 0.0001
+}
+
+test "trousers hang on a walking leg without tearing" {
+    let l = dressed()?
+    for i in 0u32..180u32 {
+        l.update(0.6 * std.f32.sin(i.to_f32() * 0.12), math.Vec3.new(0.0, 0.0, 3.0), STEP)
+    }
+    assert l.pieces[0u64].cloth.torn_count() == 0u64
+    for i in 0u64..l.pieces[0u64].cloth.particle_count() {
+        let p = l.drawn(0u64, i.to_u32())
+        assert p.is_finite()
+        assert p.y < 0.1 && p.y > -0.95
+    }
+}
+
+test "a rip opens the trousers and freshen closes them" {
+    let l = dressed()?
+    let whole = l.pieces[0u64].cloth.live_indices().len()
+    assert l.rip(false, 1.0, 0.03) > 0u32
+    for i in 0u32..90u32 {
+        l.update(0.6 * std.f32.sin(i.to_f32() * 0.12), math.Vec3.new(0.0, 0.0, 8.0), STEP)
+    }
+    for i in 0u64..l.pieces[0u64].cloth.particle_count() {
+        assert l.drawn(0u64, i.to_u32()).length() < 1.2
+    }
+    assert l.pieces[0u64].cloth.live_indices().len() < whole
+    l.freshen()
+    for _i in 0u32..200u32 {
+        l.update(0.0, math.Vec3.ZERO, STEP)
+    }
+    assert l.pieces[0u64].cloth.torn_count() == 0u64
+    assert l.pieces[0u64].cloth.live_indices().len() == whole
+}

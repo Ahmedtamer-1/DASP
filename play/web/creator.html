@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DASP character creator</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75,500;75,700;100,500&display=swap">
+<style>
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;overflow:hidden;color-scheme:light;background:#c9cdd3;color:#1d1420;font:500 16px/1.35 Archivo,"Arial Narrow",Arial,sans-serif;font-stretch:75%;user-select:none;-webkit-user-select:none;display:flex}
+#stage{position:relative;flex:1;height:100%}
+canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+#top{position:absolute;left:24px;right:24px;top:max(18px,env(safe-area-inset-top));display:flex;justify-content:space-between;align-items:flex-start;gap:16px;pointer-events:none}
+#top>*{pointer-events:auto}
+#name{font:inherit;font-size:36px;font-weight:700;line-height:1.1;color:inherit;background:none;border:0;border-bottom:2px solid transparent;padding:0;width:min(420px,60vw);user-select:text;-webkit-user-select:text}
+#name:hover{border-color:#1d142044}
+#name:focus{outline:0;border-color:#1d1420}
+#top a{color:inherit;font-size:17px;padding:12px 0;white-space:nowrap}
+#read{position:absolute;left:24px;bottom:max(104px,calc(env(safe-area-inset-bottom) + 90px));font-size:17px;pointer-events:none;background:#1d1420;color:#fff;border-radius:5px;padding:8px 14px;transition:opacity .2s}
+#read:empty{opacity:0}
+#cast{position:absolute;left:0;right:0;bottom:0;padding:0 24px max(18px,env(safe-area-inset-bottom));display:flex;gap:8px;overflow-x:auto;scrollbar-width:none}
+#cast button{flex:none;display:flex;align-items:center;gap:9px;min-height:48px;padding:0 14px 0 9px;background:#ffffffd9;font-weight:500;font-size:16px}
+#cast button[aria-pressed=true]{background:#1d1420;color:#fff}
+#cast i{display:grid;grid-template-rows:9px 11px 12px;width:20px;border-radius:4px;overflow:hidden;flex:none}
+#panel{width:340px;height:100%;overflow-y:auto;background:#1d1420;color:#fff;color-scheme:dark;padding:0 max(20px,env(safe-area-inset-right)) 0 20px;display:flex;flex-direction:column;gap:20px}
+#tabs{position:sticky;top:0;z-index:2;background:#1d1420;padding:18px 0 8px;display:grid;grid-template-columns:repeat(4,1fr);gap:6px;flex:none}
+fieldset{border:0;margin:0;padding:0}
+fieldset[hidden],.page[hidden]{display:none}
+.page{display:flex;flex-direction:column;gap:20px}
+legend,label.row{padding:0;margin:0 0 8px;font-size:15px;color:#d8c9d6;display:flex;justify-content:space-between;width:100%}
+.opts{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+.opts label,#tabs label{position:relative;display:grid;place-items:center;min-height:44px;padding:4px 8px;line-height:1.15;border-radius:5px;background:#37283b;cursor:pointer;text-align:center;font-size:16px}
+input[type=radio]{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+.opts label:has(:checked),#tabs label:has(:checked){background:#f0ab2e;color:#1d1420;font-weight:700}
+label:has(:focus-visible),button:focus-visible,a:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.dyes{display:flex;flex-wrap:wrap;gap:8px}
+.dyes label{position:relative;width:36px;height:36px;border-radius:50%;border:1px solid #ffffff55;cursor:pointer;overflow:hidden}
+.dyes label:has(:checked){box-shadow:0 0 0 3px #1d1420,0 0 0 6px #f0ab2e}
+.dyes input[type=color]{position:absolute;inset:-8px;width:200%;height:200%;opacity:0;cursor:pointer}
+.dyes .own{background:conic-gradient(#d8432f,#f0ab2e,#6fae58,#3fa796,#4a74d6,#a55ab0,#d8432f)}
+input[type=range]{width:100%;height:32px;margin:0;accent-color:#f0ab2e;display:block}
+#acts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:auto;position:sticky;bottom:0;background:#1d1420;padding:12px 0 max(20px,env(safe-area-inset-bottom))}
+#acts #play{grid-column:1/-1;background:#f0ab2e;font-size:19px;min-height:54px}
+button{font:inherit;font-weight:700;font-size:16px;min-height:44px;border:0;border-radius:5px;background:#fff;color:#1d1420;cursor:pointer}
+#acts button:not(#play){background:#37283b;color:#fff}
+@media(max-width:760px){body{flex-direction:column}#stage{min-height:46%}#name{font-size:26px}#top{left:16px;right:16px;top:12px}#cast{padding:0 16px 10px}#cast button{min-height:44px}#read{left:16px;bottom:66px}#panel{width:100%;height:54%;padding:0 16px}#tabs{padding-top:12px}.opts{grid-template-columns:repeat(3,1fr)}.opts label{font-size:15px}}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="view" aria-label="Your character. Drag to turn, scroll to zoom."></canvas>
+  <div id="top"><input id="name" maxlength="24" aria-label="Name" spellcheck="false" autocomplete="off"><a href="index.html">Back to the game</a></div>
+  <div id="read" role="status">Loading</div>
+  <div id="cast" role="group" aria-label="Characters"></div>
+</div>
+<form id="panel">
+  <div id="tabs" role="radiogroup" aria-label="What to change"></div>
+  <div class="page" id="pages"></div>
+  <div id="acts">
+    <button type="button" id="dice">Randomize</button><button type="button" id="save">Save</button>
+    <button type="button" id="share">Copy link</button><button type="button" id="drop">Delete</button>
+    <button type="button" id="play">Play as this character</button>
+  </div>
+</form>
+<script src="look.js"></script>
+<script>
+{
+const { SLOTS, COLORS, PRESETS, clean, canRip, canPrint, canTuck, canTights, Stage, Roster, toLink, fromLink } = DaspLook;
+const $ = id => document.getElementById(id);
+// What is on each tab: a slot of the character, a color, or a slider.
+const TABS = [
+  ['Body', [['body', 'Body'], ['skinTone', 'Skin'], ['height', 'Height'], ['hair', 'Hair'], ['hairColor', 'Hair color']]],
+  ['Top', [['top', 'Top'], ['topColor', 'Color'], ['print', 'Print', canPrint], ['accent', 'Print color', c => canPrint(c) && c.print !== 'plain'], ['tuck', 'Hem', canTuck]]],
+  ['Bottom', [['bottom', 'Bottom'], ['bottomColor', 'Color'], ['rips', 'Knees', canRip], ['legs', 'Tights', canTights]]],
+  ['Shoes', [['shoes', 'Shoes'], ['shoesColor', 'Color', c => c.shoes !== 'bare'], ['walk', 'Movement'], ['frame', 'View']]],
+];
+const EXTRA = { walk: [['0', 'Stand'], ['1', 'Walk']], frame: [['0', 'Whole'], ['1', 'Top half'], ['2', 'Face'], ['3', 'Shoes']] };
+const VIEWS = [[-.10, 4.25], [.36, 2.1], [.72, 1.05], [-.72, 1.35]];   // Height looked at, and distance.
+const free = { walk: '0', frame: '0' };
+let saved = Roster.read(), current = fromLink(location.hash.slice(1)) ?? Roster.playing() ?? clean(PRESETS[0]), hero = null, stage = null, asked = 0, note = 0;
+
+// --- Panel ---------------------------------------------------------------------------------------
+$('tabs').innerHTML = TABS.map(([n], i) => `<label><input type="radio" name="tab" value="${i}"${i ? '' : ' checked'}>${n}</label>`).join('');
+$('pages').innerHTML = TABS.map(([, fields], i) => `<div class="page" id="page${i}"${i ? ' hidden' : ''}>${fields.map(([key, title]) => {
+  if (key === 'height') return `<div id="f-height"><label class="row" for="height">Height <span id="heightOut"></span></label><input type="range" id="height" min=".92" max="1.08" step=".01"></div>`;
+  if (COLORS[key]) return `<fieldset id="f-${key}"><legend>${title}</legend><div class="dyes">${COLORS[key].map(c => `<label style="background:${c}"><input type="radio" name="${key}" value="${c}" aria-label="${c}"></label>`).join('')}<label class="own"><input type="color" id="own-${key}" aria-label="Another color"></label></div></fieldset>`;
+  return `<fieldset id="f-${key}"><legend>${title}</legend><div class="opts">${(SLOTS[key] ?? EXTRA[key]).map(([v, n]) => `<label><input type="radio" name="${key}" value="${v}">${n}</label>`).join('')}</div></fieldset>`;
+}).join('')}</div>`).join('');
+function show() {
+  const c = current;
+  if ($('name') !== document.activeElement) $('name').value = c.name;
+  for (const [, fields] of TABS) for (const [key, , when] of fields) {
+    $('f-' + key).hidden = when ? !when(c) : false;
+    if (key === 'height') { $('height').value = c.height; $('heightOut').textContent = Math.round(c.height * (c.body === 'f' ? 172 : 176)) + ' cm'; continue; }
+    const value = c[key] ?? free[key]; for (const r of document.getElementsByName(key)) r.checked = r.value === value;
+    if (COLORS[key]) $('own-' + key).value = value;
+  }
+  $('cast').innerHTML = [...saved, ...PRESETS].map((p, i) => `<button type="button" data-i="${i}" aria-pressed="${p.name === c.name}"><i>${[p.hairColor, p.topColor, p.bottomColor].map(x => `<b style="background:${x}"></b>`).join('')}</i><span></span></button>`).join('');
+  [...$('cast').children].forEach((b, i) => { b.lastChild.textContent = [...saved, ...PRESETS][i].name; });
+  $('drop').disabled = !saved.some(p => p.name === c.name); $('drop').style.opacity = $('drop').disabled ? .45 : 1;
+}
+const say = text => { $('read').textContent = text; clearTimeout(note); if (text) note = setTimeout(() => { $('read').textContent = ''; }, 2600); };
+/* Colors change at once. A different cut is dressed first, and the old character stays until it is ready. */
+const SHAPES = ['body', 'hair', 'top', 'tuck', 'bottom', 'rips', 'legs', 'shoes'];
+async function change(next) {
+  next = clean(next); current = next; show(); history.replaceState(null, '', '#' + toLink(next));
+  if (hero && SHAPES.every(k => hero.c[k] === next[k])) { asked++; hero.paint(next); return; }
+  const mine = ++asked;
+  try {
+    const h = await stage.load(next);
+    if (mine !== asked) { h.free(); return; }
+    hero?.free(); hero = h; h.paint(current); $('read').textContent === 'Loading' && say('');
+  } catch (e) { console.error(e); if (mine === asked) say('This outfit could not be loaded'); }
+}
+$('panel').addEventListener('submit', e => e.preventDefault());
+$('panel').addEventListener('input', e => {
+  const t = e.target;
+  if (t.name === 'tab') { TABS.forEach((_, i) => { $('page' + i).hidden = i !== +t.value; }); $('panel').scrollTop = 0; return; }
+  if (t.name in free) { free[t.name] = t.value; if (t.name === 'frame') aim(); return; }
+  const key = t.name || t.id.replace('own-', ''); change({ ...current, [key]: t.value });
+});
+$('name').addEventListener('input', () => { current = clean({ ...current, name: $('name').value.trim() || 'Unnamed' }); history.replaceState(null, '', '#' + toLink(current)); show(); });
+$('name').addEventListener('keydown', e => { if (e.key === 'Enter') $('name').blur(); });
+$('cast').addEventListener('click', e => { const b = e.target.closest('button'); if (b) change([...saved, ...PRESETS][+b.dataset.i]); });
+const any = a => a[Math.floor(Math.random() * a.length)];
+$('dice').onclick = () => {
+  const c = { name: current.name, height: .94 + Math.random() * .12 };
+  for (const k in SLOTS) c[k] = any(SLOTS[k])[0]; for (const k in COLORS) c[k] = any(COLORS[k]);
+  if (c.shoes === 'bare') c.shoes = 'sneakers';
+  if (c.top === 'suit') { c.bottom = 'trousers'; c.bottomColor = c.topColor; }
+  if (PRESETS.some(p => p.name === c.name)) c.name = 'New character';
+  change(c);
+};
+$('save').onclick = () => {
+  if (PRESETS.some(p => p.name === current.name)) { say('Give your character a name of its own first'); $('name').focus(); $('name').select(); return; }
+  saved = [clean(current), ...saved.filter(p => p.name !== current.name)].slice(0, 40); say(Roster.write(saved) ? `${current.name} is saved in this browser` : 'This browser does not allow saving. Copy the link instead.'); show();
+};
+$('drop').onclick = () => { saved = saved.filter(p => p.name !== current.name); Roster.write(saved); say(`${current.name} is deleted`); show(); };
+$('share').onclick = async () => { const url = location.href.split('#')[0] + '#' + toLink(current); try { await navigator.clipboard.writeText(url); say('Link copied'); } catch { say('Copy the address of this page to share it'); } };
+$('play').onclick = () => { if (Roster.play(current)) location.href = 'index.html'; else location.href = 'index.html#' + toLink(current); };
+
+// --- Camera --------------------------------------------------------------------------------------
+const canvas = $('view'), view = { yaw: 0, pitch: 0, height: 0, dist: 0, h: 0, d: 0 }, touches = new Map(); let gap = 0;
+const aim = () => { [view.height, view.dist] = VIEWS[+free.frame]; };
+aim(); view.yaw = Math.PI - .42; view.pitch = .05; view.h = view.height; view.d = view.dist;
+const zoom = k => { view.dist = Math.max(.7, Math.min(6, view.dist * k)); };
+canvas.addEventListener('pointerdown', e => { canvas.setPointerCapture(e.pointerId); touches.set(e.pointerId, [e.clientX, e.clientY]); gap = 0; });
+canvas.addEventListener('pointermove', e => {
+  const was = touches.get(e.pointerId); if (!was) return;
+  touches.set(e.pointerId, [e.clientX, e.clientY]);
+  if (touches.size > 1) { const [a, b] = [...touches.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]); if (gap) zoom(gap / d); gap = d; }
+  view.yaw -= (e.clientX - was[0]) * .007 / touches.size; view.pitch = Math.max(-.04, Math.min(1.1, view.pitch + (e.clientY - was[1]) * .005 / touches.size));
+});
+for (const n of ['pointerup', 'pointercancel']) canvas.addEventListener(n, e => touches.delete(e.pointerId));
+canvas.addEventListener('wheel', e => { e.preventDefault(); zoom(Math.exp(e.deltaY * .001)); }, { passive: false });
+
+// --- Drawing -------------------------------------------------------------------------------------
+const gl = canvas.getContext('webgl2', { antialias: true, powerPreference: 'high-performance' });
+const HEAD = `#version 300 es
+precision highp float; precision highp sampler2DShadow;
+const vec3 KEY = normalize(vec3(-.50, .80, -.75));
+uniform sampler2DShadow shade; uniform vec3 eye;
+vec3 tone(vec3 x) { x *= .85; return pow(clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14), 0., 1.), vec3(1./2.2)); }
+vec3 ambient(vec3 n) { return mix(vec3(.40,.38,.37), vec3(.66,.69,.74), n.y*.5+.5); }
+float sun(vec4 l) { vec3 p = l.xyz / l.w * .5 + .5; if (any(lessThan(p.xy, vec2(0.))) || any(greaterThan(p.xy, vec2(1.)))) return 1.; float s = 0.; for (int y = -1; y < 2; y++) for (int x = -1; x < 2; x++) s += texture(shade, vec3(p.xy + vec2(x, y) * .0011, p.z - .004)); return s / 9.; }
+vec3 shade_look(vec3 base, vec3 N, vec3 V, vec3 world, vec4 lit, float rough, float shine) {
+  float wrap = max((dot(N, KEY) + .2) / 1.2, 0.) * mix(.25, 1., sun(lit)), rim = pow(1. - clamp(dot(N, V), 0., 1.), 4.), gloss = 1. - rough;
+  return tone(base * (ambient(N) * .72 + vec3(1.28,1.22,1.12) * wrap) + vec3(.9) * (pow(max(dot(N, normalize(KEY+V)), 0.), 12. + 60. * gloss) * .22 * gloss + rim * .05) * shine);
+}`;
+const FLOOR_VS = `#version 300 es
+layout(location=0) in vec2 at; uniform mat4 vp, lightVp; uniform float y; out vec3 world, n; out vec4 lit; void main() { world = vec3(at.x, y, at.y); n = vec3(0,1,0); lit = lightVp * vec4(world, 1.); gl_Position = vp * vec4(world, 1.); gl_Position.z = 2.*gl_Position.z - gl_Position.w; }`;
+const FLOOR_FS = HEAD + `
+in vec3 world, n; in vec4 lit; uniform vec2 feet[2]; out vec4 color;
+void main() { float r = length(world.xz), s = mix(.80, 1., sun(lit)); for (int i = 0; i < 2; i++) { vec2 d = (world.xz - feet[i]) / vec2(.10, .19); s *= 1. - .45 * exp(-dot(d, d)); }
+  color = vec4(mix(vec3(.788,.804,.827), vec3(.87,.88,.895), exp(-r*r*.8)) * s, 1.) * (1. - smoothstep(1.4, 2.6, r)); }`;
+const mul = (a, b) => { const o = new Float32Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k]; return o; };
+const sub = (a, b) => a.map((x, i) => x - b[i]), dot = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0), unit = a => { const l = Math.hypot(...a); return a.map(x => x / l); }, cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+function look(eye, to) { const f = unit(sub(to, eye)), r = unit(cross(f, [0, 1, 0])), u = cross(r, f); return new Float32Array([r[0], u[0], -f[0], 0, r[1], u[1], -f[1], 0, r[2], u[2], -f[2], 0, -dot(r, eye), -dot(u, eye), dot(f, eye), 1]); }
+// Depth runs from 0 to 1 here; the vertex shaders stretch it to what WebGL wants.
+const lens = (fov, aspect, near, far) => { const f = 1 / Math.tan(fov / 2); return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, far / (near - far), -1, 0, 0, near * far / (near - far), 0]); };
+const box = (w, h, near, far) => new Float32Array([1 / w, 0, 0, 0, 0, 1 / h, 0, 0, 0, 0, 1 / (near - far), 0, 0, 0, near / (near - far), 1]);
+// Shadow lookups use -1..1 depth, so this one is stretched already.
+const stretch = m => { const o = m.slice(); for (let c = 0; c < 4; c++) o[c * 4 + 2] = 2 * m[c * 4 + 2] - m[c * 4 + 3]; return o; };
+const LIGHT = unit([-.50, .80, -.75]), lightFlat = mul(box(1.15, 1.15, .5, 6), look(LIGHT.map(x => x * 3), [0, -.05, 0]));
+const SHADE = 2048; let depth, ground, floor, last = 0, walk = 0, stride = 0, frames = 0;
+function begin() {
+  const map = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, map); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, SHADE, SHADE);
+  for (const [k, v] of [[gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE], [gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL], [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  depth = { map, fb: gl.createFramebuffer() }; gl.bindFramebuffer(gl.FRAMEBUFFER, depth.fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, map, 0); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  ground = stage.program(FLOOR_VS, FLOOR_FS); floor = gl.createVertexArray(); gl.bindVertexArray(floor); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-3, -3, 3, -3, -3, 3, 3, 3]), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); gl.bindVertexArray(null);
+}
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(.05, (now - last) / 1000 || .016); last = now; if (!hero) return;
+  walk += ((free.walk === '1' ? .62 : 0) - walk) * Math.min(1, dt * 5); stride += dt * 6.4 * (walk > .02 ? 1 : 0);
+  hero.step(dt, Math.sin(stride) * walk, [0, 0, walk * 2.2]);
+  const ease = Math.min(1, dt * 9); view.h += (view.height - view.h) * ease; view.d += (view.dist - view.d) * ease;
+  draw();
+}
+function draw() {
+  const dpr = Math.min(2, devicePixelRatio || 1), w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  const s = current.height, y = -.898, lift = (hero.sole - hero.rise + .898) * s - .898, model = new Float32Array([s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, lift, 0, 1]);
+  const aspect = w / h, far = view.d * Math.max(1, .52 / aspect), to = [0, view.h * s, 0], cp = Math.cos(view.pitch);
+  const eye = [to[0] + Math.sin(view.yaw) * cp * far, Math.max(to[1] + Math.sin(view.pitch) * far, y + .06), to[2] + Math.cos(view.yaw) * cp * far];
+  const vp = mul(lens(.5, aspect, .05, 20), look(eye, to)), lit = stretch(lightFlat), scene = { vp, model, eye, lightVp: lit, drift: [0, 0, walk * .02] };
+  gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.disable(gl.BLEND);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, depth.fb); gl.viewport(0, 0, SHADE, SHADE); gl.clear(gl.DEPTH_BUFFER_BIT);
+  hero.draw({ ...scene, vp: lightFlat }, true);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, w, h); gl.clearColor(.788, .804, .827, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, depth.map);
+  gl.useProgram(ground.p); gl.uniformMatrix4fv(ground.u.vp, false, vp); gl.uniformMatrix4fv(ground.u.lightVp, false, lit); gl.uniform1f(ground.u.y, y); gl.uniform1i(ground.u.shade, 0);
+  const z = Math.sin(hero.gait * .51) * .75 * s; gl.uniform2fv(ground.u['feet[0]'], [.2 * s, -.04 - z, -.2 * s, -.04 + z]);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.bindVertexArray(floor); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.bindVertexArray(null); gl.disable(gl.BLEND);
+  gl.useProgram(stage.solid.p); gl.uniform1i(stage.solid.u.shade, 0);
+  hero.draw(scene); hero.drawSheer(scene); frames++;
+}
+(async () => {
+  if (!gl) { $('read').textContent = 'This page needs WebGL 2'; return; }
+  const get = async n => { const r = await fetch(n); if (!r.ok) throw Error(n + ' ' + r.status); return r.arrayBuffer(); };
+  const wasm = (await WebAssembly.instantiate(await get('play.wasm'), {})).instance.exports; wasm.__wasm_call_ctors?.();
+  stage = new Stage(gl, wasm, HEAD, get); begin(); await change(current); requestAnimationFrame(frame);
+})().catch(e => { console.error(e); $('read').textContent = 'The creator could not start. Reload to try again.'; });
+window.creator = { change, free, view, aim, get hero() { return hero; }, get current() { return current; }, get frames() { return frames; }, Roster, PRESETS };
+}
+</script>
+</body>
+</html>

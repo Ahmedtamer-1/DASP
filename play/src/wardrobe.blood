@@ -286,7 +286,7 @@ priv fn points_of(c: dasp.cloth.Cloth) -> Vec<math.Vec3> {
 }
 
 /// Advances the outfit by one display frame during play. Whole tights simply follow the legs, and are
-/// simulated from the first `rip` on. The skirt always is. `wind` is the air passing the body, in
+/// simulated from the first `rip` on. The skirt always is, while it is worn. `wind` is the air passing the body, in
 /// its own axes. It is capped so that falling or dashing does not turn the skirt inside out, and
 /// running never tears it.
 pub fn Fitting.wear(mut f: Fitting, gait: f32, wind: math.Vec3, dt: f32) {
@@ -312,7 +312,9 @@ pub fn Fitting.wear(mut f: Fitting, gait: f32, wind: math.Vec3, dt: f32) {
         if torn {
             f.tights.step_worn(f.skin, fit_ground(height - 0.012), gravity, math.Vec3.ZERO, STEP)
         }
-        f.skirt.step_worn(f.skin, fit_ground(height), gravity, air, STEP)
+        if f.skirt_on {
+            f.skirt.step_worn(f.skin, fit_ground(height), gravity, air, STEP)
+        }
         f.left_over -= STEP
         steps += 1u32
     }

@@ -21,6 +21,9 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:
 #menu p{margin:10px 0 20px;max-width:34em;font-size:20px}
 #menu dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:4px 20px;margin:0 0 22px;max-width:760px}
 #menu div{display:flex;gap:8px}
+#menu .go{gap:22px;align-items:center;flex-wrap:wrap}
+#menu .go a{color:#fff;font-size:20px;font-weight:700;padding:12px 0}
+#menu #who{margin:12px 0 0;font-size:17px;min-height:1.35em}
 dt{font-weight:700;color:#7ff2ff}dd{margin:0}
 button{font:inherit;font-size:22px;font-weight:700;line-height:1;color:#3a1830;background:#7ff2ff;border:0;border-radius:6px;padding:14px 30px;min-height:48px;cursor:pointer;align-self:flex-start}
 button:focus-visible{outline:3px solid #fff;outline-offset:3px}
@@ -49,10 +52,12 @@ button:focus-visible{outline:3px solid #fff;outline-offset:3px}
     <div><dt>WASD</dt><dd>move</dd></div><div><dt>Mouse</dt><dd>look</dd></div>
     <div><dt>Space</dt><dd>jump, twice in air</dd></div><div><dt>Shift</dt><dd>sprint</dd></div>
     <div><dt>C or Ctrl</dt><dd>slide</dd></div><div><dt>E or click</dt><dd>dash</dd></div>
-    <div><dt>R</dt><dd>restart</dd></div><div><dt>Gamepad</dt><dd>also works</dd></div>
+    <div><dt>R</dt><dd>restart</dd></div><div><dt>V</dt><dd>change character</dd></div><div><dt>Gamepad</dt><dd>also works</dd></div>
   </dl>
-  <button id="go" disabled>Loading</button>
+  <div class="go"><button id="go" disabled>Loading</button><a href="creator.html">Character creator</a></div>
+  <p id="who"></p>
 </div>
+<script src="look.js"></script>
 <script>
 {
 const $ = id => document.getElementById(id);
@@ -139,6 +144,17 @@ void main() {
   float dist = length(eye - world);
   c = mix(c, sky(-V), 1. - exp(-pow(dist * .0075, 1.8)));
   color = vec4(tone(c), 1.);
+}`;
+// How look.js lights a character made in the creator: like the rest of the scene.
+const HERO_HEAD = COMMON + `
+uniform sampler2DShadow shadow; uniform vec3 eye;
+vec3 shade_look(vec3 base, vec3 N, vec3 V, vec3 world, vec4 lit, float rough, float shine) {
+  vec3 p = lit.xyz * .5 + .5; float s = 1.;
+  if (all(lessThan(abs(p - .5), vec3(.5)))) { s = 0.; for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) s += texture(shadow, vec3(p.xy + vec2(x, y) * ${(1 / SHADOW).toFixed(7)} * 1.2, p.z - .0012)); s /= 9.; }
+  float d = max((dot(N, SUN) + .12) / 1.12, 0.), r = max(rough * rough, .02), nh = max(dot(N, normalize(V + SUN)), 0.), q = nh * nh * (r * r - 1.) + 1., fres = pow(1. - max(dot(N, V), 0.), 5.);
+  vec3 c = base * (mix(vec3(.34,.20,.17), vec3(.27,.27,.50), N.y * .5 + .5) + vec3(3.1,2.05,1.2) * d * s) + (.04 + .96 * fres) * min(r * r / (3.14 * q * q), 40.) * .25 * vec3(2.5,1.8,1.2) * d * s * shine;
+  c += sky(reflect(-V, N)) * (.04 + .96 * fres * (1. - rough)) * mix(1., .35, rough) * shine;
+  return tone(mix(c, sky(-V), 1. - exp(-pow(length(eye - world) * .0075, 1.8))));
 }`;
 // Sheer black tights with a reinforced panty and toe, as on the wardrobe page.
 // Whole tights are posed here like the body. Ripped ones arrive already posed, with `avatar` at 3.
@@ -365,7 +381,7 @@ function readScene() {
   outLen = HEADER + entities.length * 16 + cloths.reduce((s, m) => s + m.verts * 6, 0);
   out = wasm.blood_alloc(outLen * 4, 16) >>> 0;
 }
-function restart() { wasm.play_free(game); game = wasm.play_new(); orbs = 0; say('Go'); if (outfit) { wasm.fit_freshen(outfit.fit); outfit.slid = 0; } }
+function restart() { wasm.play_free(game); game = wasm.play_new(); orbs = 0; say('Go'); if (outfit) { wasm.fit_freshen(outfit.fit); outfit.slid = 0; } hero?.freshen(); }
 
 const scene = program(SCENE_VS, SCENE_FS), knit = program(KNIT_VS, KNIT_FS), sky = program(SKY_VS, SKY_FS), depth = program(SHADOW_VS, SHADOW_FS);
 const shadowTex = gl.createTexture(), shadowFb = gl.createFramebuffer(), empty = gl.createVertexArray();
@@ -450,7 +466,16 @@ async function dress(){
     outfit=ready;
   }catch(err){console.warn('DASP outfit unavailable',err)}
 }
-const dressed=()=>!!outfit&&actor?.id==='f';
+/* The character made in the creator, if there is one. While it is shown it replaces the actor above. */
+let hero=null, stage=null, asHero=false;
+const dressed=()=>!asHero&&!!outfit&&actor?.id==='f';
+async function callHero(character){
+  try{
+    stage??=new DaspLook.Stage(gl,wasm,HERO_HEAD,async n=>{const r=await fetch(n);if(!r.ok)throw Error(n+' '+r.status);return r.arrayBuffer()});
+    hero=await stage.load(character);asHero=true;gl.bindTexture(gl.TEXTURE_2D,shadowTex);
+  }catch(err){console.warn('DASP character unavailable',err)}
+}
+const who=()=>{$('who').textContent=asHero?`Playing as ${hero.c.name}`:''};
 function moveOutfit(dt){
   if(!dressed())return;
   if(!actor.arms){
@@ -474,9 +499,16 @@ function moveOutfit(dt){
 }
 /* Sliding scrapes the back of a leg every third of a second, and a hard landing splits a knee. */
 function ripTights(f,dt){
-  if(!dressed())return;
   const sliding=f[23]===2, fell=(f[27]&64)&&!(f[27]&128)?f[28]:0;
   let snapped=0;
+  if(asHero){ // Trousers wear through at the same moments.
+    hero.slid=sliding?(hero.slid??0)+dt:0;
+    if(hero.slid>.33){hero.slid-=.33;snapped+=hero.rip(true,0,.022)}
+    if(fell>HARD_LANDING)snapped+=hero.rip(false,0,Math.min(.022+(fell-HARD_LANDING)*.0015,.035));
+    if(snapped)hush(2600,.18,.3);
+    return;
+  }
+  if(!dressed())return;
   outfit.slid=sliding?outfit.slid+dt:0;
   if(outfit.slid>.33){outfit.slid-=.33;snapped+=wasm.fit_rip(outfit.fit,1,.010)}
   if(fell>HARD_LANDING)snapped+=wasm.fit_rip(outfit.fit,0,Math.min(.012+(fell-HARD_LANDING)*.0015,.025));
@@ -515,15 +547,24 @@ function drawTights(f,vp,eye,light){
 function bodyMatrix(f){
   const at=HEADER+16*(entities.length-3), m=f.slice(at,at+16);
   if(dressed())for(let k=0;k<3;k++)m[12+k]-=m[4+k]*outfit.rise;
+  if(asHero){ // Taller or shorter from the ground up, and standing on shoes.
+    const s=hero.c.height, up=(hero.sole-hero.rise+.898)*s-.898;
+    for(let k=0;k<3;k++){m[12+k]+=m[4+k]*up;m[k]*=s;m[4+k]*=s;m[8+k]*=s}
+  }
   return m;
 }
 addEventListener('keydown',e=>{
-  if(!e.repeat && e.code==='KeyV' && !e.ctrlKey && !e.metaKey)chooseActor(choice==='f'?'m':'f');
+  if(!e.repeat && e.code==='KeyV' && !e.ctrlKey && !e.metaKey){
+    if(asHero){asHero=false;if(!actor)chooseActor('f')}
+    else if(hero&&choice==='m')asHero=true,chooseActor('f');
+    else chooseActor(choice==='f'?'m':'f');
+    who();
+  }
 });
 const swing=new Float32Array(3),vel=new Float32Array(3),breeze=new Float32Array(3);
 let prev=null, prevTime=0,stride=0,walk=0;
 function moveActor(f,now){
-  if(!actor)return;
+  if(!actor&&!asHero)return;
   const i=HEADER+16*(entities.length-3), p=f.slice(i+12,i+15);
   const dt=Math.min(.05,Math.max(.001,(now-prevTime)/1000));
   prevTime=now;
@@ -536,7 +577,7 @@ function moveActor(f,now){
     let local=0;
     for(let k=0;k<3;k++)local+=speed[k]*f[i+j*4+k];
     breeze[j]+=(local-breeze[j])*Math.min(1,dt*10);
-    const target=(actor.id==='f'?.038:.009)*Math.tanh(-local*.27+.13*Math.sin(now*.002+j));
+    const target=(asHero?.030:actor.id==='f'?.038:.009)*Math.tanh(-local*.27+.13*Math.sin(now*.002+j));
     for(let n=0;n<4;n++){
       vel[j]+=((target-swing[j])*155-vel[j]*13)*dt*.25;
       swing[j]+=vel[j]*dt*.25;
@@ -549,7 +590,8 @@ function drawAll(f, u, full) {
     const m = f.subarray(HEADER + i * 16, HEADER + i * 16 + 16);
     if (m[0] === 0 && m[1] === 0 && m[2] === 0) return;
     // course.blood creates body, visor and cape last. Keep cape in the physics stream.
-    if(actor && i>=entities.length-2)return;
+    if((actor||asHero) && i>=entities.length-2)return;
+    if(asHero && i===entities.length-3)return; // Drawn by drawHero() with its own shaders.
     const player=!!actor && i===entities.length-3;
     gl.uniform1f(u.avatar,player?1+dressed():0);
     gl.uniformMatrix4fv(u.model, false, player?bodyMatrix(f):m);
@@ -572,8 +614,14 @@ function drawAll(f, u, full) {
     gl.bindVertexArray(meshes[e.mesh].vao); gl.drawElements(gl.TRIANGLES, meshes[e.mesh].count, gl.UNSIGNED_INT, 0);
   });
 }
+function drawHero(f,vp,eye,light,shadow){
+  // look.js expects depth in 0..1 for the picture; the light matrix here is already in -1..1.
+  if(shadow){vp=light.slice();for(let c=0;c<4;c++)vp[c*4+2]=(light[c*4+2]+light[c*4+3])/2}
+  hero.draw({vp,model:bodyMatrix(f),eye,lightVp:light,drift:swing},shadow);
+}
 function render(f, now, dt) {
   moveActor(f,now);if(dt>0)ripTights(f,dt);moveOutfit(dt);
+  if(asHero)hero.step(dt,walk*Math.sin(stride),breeze.map(x=>-x));
   let at = HEADER + entities.length * 16;
   for (const m of cloths) { gl.bindBuffer(gl.ARRAY_BUFFER, m.stream); gl.bufferSubData(gl.ARRAY_BUFFER, 0, f, at, m.verts * 6); at += m.verts * 6; }
   const vp = f.subarray(0, 16), eye = f.subarray(16, 19), light = lightMatrix(f.subarray(19, 22));
@@ -581,14 +629,17 @@ function render(f, now, dt) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFb); gl.viewport(0, 0, SHADOW, SHADOW); gl.clear(gl.DEPTH_BUFFER_BIT);
   gl.disable(gl.CULL_FACE); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 2);
   gl.useProgram(depth.p); gl.uniformMatrix4fv(depth.u.lightVp, false, light); drawAll(f, depth.u, false);
+  if(asHero)drawHero(f,null,eye,light,true);
   gl.disable(gl.POLYGON_OFFSET_FILL);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height); gl.clear(gl.DEPTH_BUFFER_BIT);
   gl.useProgram(scene.p); gl.uniformMatrix4fv(scene.u.vp, false, vp); gl.uniformMatrix4fv(scene.u.lightVp, false, light);
   gl.uniform3fv(scene.u.eye, eye); gl.bindTexture(gl.TEXTURE_2D, shadowTex); drawAll(f, scene.u, true);
+  if(asHero)drawHero(f,vp,eye,light,false);
   gl.disable(gl.CULL_FACE); gl.depthFunc(gl.LEQUAL);
   gl.useProgram(sky.p); gl.uniformMatrix4fv(sky.u.inv, false, invert(vp)); gl.uniform3fv(sky.u.eye, eye); gl.uniform1f(sky.u.t, now / 1000);
   gl.bindVertexArray(empty); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.depthFunc(gl.LESS);
   if(dressed())drawTights(f,vp,eye,light);
+  if(asHero)hero.drawSheer({vp,model:bodyMatrix(f),eye,lightVp:light});
 }
 function react(f) {
   const [speed, , got, total, clock, bits, impact] = f.subarray(22, 29);
@@ -626,7 +677,11 @@ document.addEventListener('pointerlockchange', () => {
   if (!res.ok) throw Error('play.wasm did not load');
   wasm = (await WebAssembly.instantiate(await res.arrayBuffer(), {})).instance.exports;
   wasm.__wasm_call_ctors?.();
-  game = wasm.play_new(); readScene(); chooseActor('f'); await dress();
+  game = wasm.play_new(); readScene();
+  const mine = DaspLook.fromLink(location.hash.slice(1)) ?? DaspLook.Roster.playing();
+  if (mine) await callHero(mine);
+  if (!asHero) chooseActor('f');
+  await dress(); who();
   $('go').disabled = false; $('go').textContent = 'Play'; requestAnimationFrame(t => { last = t; tick(t); });
 })().catch(e => { $('lead').textContent = `Could not start: ${e.message}`; $('go').hidden = true; });
 }

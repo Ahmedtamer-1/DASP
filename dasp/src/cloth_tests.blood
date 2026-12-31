@@ -176,3 +176,25 @@ test "bad meshes are refused and bad steps are ignored" {
     c.step(dasp.col.ShapeSet.empty(), DOWN, math.Vec3.ZERO, std.f32.NAN)
     assert c.position(3u32) == before
 }
+
+test "a recorded drape is worn at once and stays there" {
+    let c = banner(1.0, 1.0, 8u32, 8u32, 2.0)
+    assert pin_top(mut c, 2.0) > 0u64
+    simulate(mut c, dasp.col.ShapeSet.empty(), math.Vec3.ZERO, 400u32)
+    let drape: Vec<math.Vec3> = []
+    for i in 0u64..c.particle_count() {
+        drape.push(c.position(i.to_u32()))
+    }
+    let fresh = banner(1.0, 1.0, 8u32, 8u32, 2.0)
+    assert pin_top(mut fresh, 2.0) > 0u64
+    fresh.place(drape)
+    simulate(mut fresh, dasp.col.ShapeSet.empty(), math.Vec3.ZERO, 60u32)
+    for i in 0u64..drape.len() {
+        assert fresh.position(i.to_u32()).distance(drape[i]) < 0.02
+    }
+    let before = fresh.position(40u32)
+    fresh.place([])
+    drape[3u64] = math.Vec3.new(std.f32.NAN, 0.0, 0.0)
+    fresh.place(drape)
+    assert fresh.position(40u32) == before
+}
