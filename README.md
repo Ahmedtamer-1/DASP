@@ -77,6 +77,14 @@ python3 -m http.server -d play/web/dist
 
 `play/web/fabric.html` is built alongside the playground and shares its WebAssembly file. A 65x65 knit sheet is stretched in a frame while a ball, bar, or cube presses into it. Pull it, snag it to start runs, pour six liquids over it, swap between nylon, fishnet, lace, and cable knit, and mend it. All physics runs on the CPU in Blood; the knit itself is drawn by the page's shader.
 
+### Wardrobe
+
+![Wardrobe: fishnet tights while walking, and torn nylon under a cut skirt](docs/assets/wardrobe.jpg)
+
+`play/web/wardrobe.html` dresses the female character in simulated tights and a skirt. Pull or snag either one: threads snap, runs climb the leg, and Mend closes them. Tights come in nylon or fishnet from 10 to 80 denier. Her tank top and underwear are fixed. The panty and foot of the tights and the skirt's waistband are reinforced and do not tear.
+
+The garments are cut from the body in `play/web/f.bin` by [`wardrobe.py`](tools/characters/scripts/wardrobe.py); rerun it after rebaking her. `node play/web/verify_wardrobe.cjs` runs them through the built WebAssembly file: standing, walking, tearing, and mending.
+
 ---
 
 ## Features
@@ -84,6 +92,7 @@ python3 -m http.server -d play/web/dist
 - **Momentum movement (`dasp.loco`)** — A kinematic capsule with run, sprint, slide, variable-height jump, air jump, wall run, wall jump, dash, ledge climb, stair stepping, slope limits, coyote time, jump buffering, and moving-platform carry. It reports events and a pose (heading, lean, squash, crouch, stride) for a character model to follow, and AI can drive the same code.
 - **Real cloth (`dasp.cloth`)** — XPBD simulation of any triangle mesh: stretch, bend, tethers, wind with gusts, friction against every collider, self-collision, and pins that follow entities. Used for capes, flags, and curtains.
 - **Tearing and runs:** `ClothConfig.knit(denier)` gives stretchy fabric from sheer to dense. Threads snap under strain, runs travel along the knit, `grab` pulls a soft tent, and `mend` restores everything at once.
+- **Garments:** `Cloth.step_worn` rests cloth on a moving `Skin`, with `tighten` for hosiery tension, `reinforce` for hems and waistbands, and `mend_onto` to lead torn cloth back around a limb.
 - **Surface liquids (`dasp.fluid`):** a conservative height-field solver on the fabric's UV square. Drops bead, cling, run, soak in, stain, and drain through holes.
 - **Secondary motion (`dasp.sway`):** `Strand` for hair, tails, and straps; `Bob` for ears, pouches, and charms.
 - **Stable rigid bodies (`dasp.phys`)** — Sequential impulses with warm starting, box SAT manifolds, friction, rolling, tumbling, and stacks that come to rest.
@@ -120,6 +129,7 @@ python3 -m http.server -d play/web/dist
 | [`dasp/src/export.blood`](dasp/src/export.blood) | `dasp.export` | PNG, JPEG, BMP, GIF, PPM, world `.obj` + `.mtl`, JSON scene round-trip, `.wgsl`, self-contained HTML5/WebGL2 Studio export |
 | [`demo/src/main.blood`](demo/src/main.blood) | `dasp_demo` | Golden-hour showcase scene, CLI flags, frame-sequence capture, and full 9-file export run |
 | [`play/src/lab.blood`](play/src/lab.blood) | `dasp_play` | Fabric lab: frame, pressing forms, tools |
+| [`play/src/wardrobe.blood`](play/src/wardrobe.blood) | `dasp_play` | Tights and skirt worn by a walking character |
 | [`play/src/course.blood`](play/src/course.blood) | `dasp_play` | Playground course, orbs, checkpoints, frame blending |
 | [`play/src/web.blood`](play/src/web.blood) | `dasp_play` | WebAssembly exports used by [`play/web/index.html`](play/web/index.html) |
 

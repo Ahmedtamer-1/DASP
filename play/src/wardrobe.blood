@@ -1,0 +1,246 @@
+/// Wardrobe: tights and a skirt simulated on a walking character. Both can be pulled, torn, and mended.
+///
+/// The tights double as the body's skin. They are cut a couple of millimetres off her legs, so
+/// posing that shape gives both garments something smooth to rest on.
+namespace dasp_play
+
+/// Hosiery is knitted smaller than the leg and held by its own tension.
+priv const FIT_TENSION: f32 = 0.90
+priv const FIT_FLOOR: f32 = -0.898
+/// The tights are reinforced above and below these heights: the panty, and the foot from the ankle.
+priv const FIT_PANTY: f32 = -0.10
+priv const FIT_FOOT: f32 = -0.80
+/// Ahead of this line is the toe cap, which stays put on the toes.
+priv const FIT_TOE: f32 = -0.10
+priv const FIT_GRAB: f32 = 0.035
+
+pub struct Fitting {
+    pub tights: dasp.cloth.Cloth
+    pub skirt: dasp.cloth.Cloth
+    pub skin: dasp.cloth.Skin
+    /// Leg swing the garments were last solved for, `-1..1`. Draw the body with the same value.
+    pub gait: f32 = 0.0
+    pub engaged: bool = false
+    pub skirt_on: bool = true
+    priv shape: Vec<math.Vec3>
+    priv tights_mesh: dasp.Mesh
+    priv skirt_mesh: dasp.Mesh
+    priv holds_skirt: bool = false
+    priv was_down: bool = false
+    priv grab_from: math.Vec3 = math.Vec3.ZERO
+    priv left_over: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct FitInput {
+    pub ray: math.Ray
+    pub down: bool = false
+    pub snag: bool = false
+    pub gait: f32 = 0.0
+}
+
+priv fn smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - lo) / (hi - lo), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Swings a leg point about the hip. `deform` in `play/web/wardrobe.html` does the same to the body.
+pub fn swing_leg(p: math.Vec3, gait: f32) -> math.Vec3 {
+    let side = std.f32.clamp(p.x / 0.03, -1.0, 1.0)
+    let a = side * gait * 0.51 * (1.0 - smooth(-0.23, 0.03, p.y))
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    let y = p.y + 0.035
+    math.Vec3.new(p.x, c * y - s * p.z - 0.035, s * y + c * p.z)
+}
+
+priv fn in_toe(p: math.Vec3) -> bool {
+    p.y < FIT_FOOT && p.z < FIT_TOE
+}
+
+priv fn make_tights(mesh: dasp.Mesh, denier: f32) -> dasp.cloth.Cloth fails { dasp.DaspError } {
+    let config = dasp.cloth.ClothConfig.knit(denier)
+    config.wale = math.Vec3.Y
+    config.thickness = 0.0012
+    config.friction = 0.5
+    config.damping = 3.0
+    config.drag = 0.0
+    config.substeps = 5u32
+    config.cling = 120.0
+    // Worn knit is already stretched, so it gives further before it tears or runs.
+    config.tear_strain *= 1.6
+    config.ladder_strain += 0.05
+    let c = dasp.cloth.Cloth.from_mesh(mesh, math.Mat4.IDENTITY, config)?
+    let top = std.f32.NEG_INFINITY
+    for i in 0u64..c.particle_count() {
+        top = std.f32.max(top, c.position(i.to_u32()).y)
+    }
+    for i in 0u64..c.particle_count() {
+        let p = c.position(i.to_u32())
+        if p.y > top - 0.004 || in_toe(p) {
+            c.pin(i.to_u32())
+        }
+        if p.y > FIT_PANTY || p.y < FIT_FOOT {
+            c.reinforce(i.to_u32())
+        }
+    }
+    c.tighten(FIT_TENSION)
+    c
+}
+
+priv fn make_skirt(mesh: dasp.Mesh) -> dasp.cloth.Cloth fails { dasp.DaspError } {
+    let config = dasp.cloth.ClothConfig {
+        density: 0.22
+        stretch_compliance: 0.0006
+        bend_compliance: 0.004
+        damping: 1.2
+        drag: 0.7
+        thickness: 0.006
+        friction: 0.15
+        substeps: 6u32
+        self_collision: false
+        tear_strain: 0.45
+        ladder_strain: 0.0
+        wale: math.Vec3.Y
+    }
+    let c = dasp.cloth.Cloth.from_mesh(mesh, math.Mat4.IDENTITY, config)?
+    let top = std.f32.NEG_INFINITY
+    for i in 0u64..c.particle_count() {
+        top = std.f32.max(top, c.position(i.to_u32()).y)
+    }
+    for i in 0u64..c.particle_count() {
+        let y = c.position(i.to_u32()).y
+        if y > top - 0.004 {
+            c.pin(i.to_u32())
+        }
+        if y > top - 0.035 {
+            c.reinforce(i.to_u32())
+        }
+    }
+    c
+}
+
+pub fn Fitting.new(move tights_mesh: dasp.Mesh, move skirt_mesh: dasp.Mesh, denier: f32) -> Fitting fails { dasp.DaspError } {
+    let tights = make_tights(tights_mesh, denier)?
+    let skirt = make_skirt(skirt_mesh)?
+    let skin = dasp.cloth.Skin.from_cloth(tights)
+    let shape: Vec<math.Vec3> = []
+    for i in 0u64..tights.particle_count() {
+        shape.push(tights.position(i.to_u32()))
+    }
+    Fitting { tights, skirt, skin, shape, tights_mesh, skirt_mesh }
+}
+
+/// Changes into fresh tights of another thickness.
+pub fn Fitting.set_denier(mut f: Fitting, denier: f32) fails { dasp.DaspError } {
+    let fresh = make_tights(f.tights_mesh, denier)?
+    f.tights = fresh
+    f.gait = 0.0
+    f.was_down = false
+    f.skin = dasp.cloth.Skin.from_cloth(f.tights)
+}
+
+/// A new skirt, or none.
+pub fn Fitting.wear_skirt(mut f: Fitting, on: bool) fails { dasp.DaspError } {
+    let fresh = make_skirt(f.skirt_mesh)?
+    f.skirt = fresh
+    f.skirt_on = on
+    f.holds_skirt = false
+}
+
+pub fn Fitting.mend(mut f: Fitting) {
+    f.tights.mend_onto(f.skin)
+    f.skirt.mend()
+}
+
+priv fn fit_tool(mut f: Fitting, input: FitInput) {
+    if !input.down {
+        f.tights.let_go()
+        f.skirt.let_go()
+        f.engaged = false
+        f.was_down = false
+        return
+    }
+    let fresh = !f.was_down
+    f.was_down = true
+    if f.tights.grabbing() || f.skirt.grabbing() {
+        let reach = f.grab_from.sub(input.ray.origin).dot(input.ray.dir)
+        let level = input.ray.at(reach)
+        let toward = std.f32.min(level.distance(f.grab_from) * 0.6 + 0.03, 0.2)
+        let to = input.ray.at(reach - toward)
+        if f.holds_skirt {
+            f.skirt.move_grab(to)
+        } else {
+            f.tights.move_grab(to)
+        }
+        return
+    }
+    if !fresh && !f.engaged {
+        return
+    }
+    // One stroke stays on the garment it started on, so cutting the skirt spares the tights below.
+    let only_skirt = !fresh && f.holds_skirt
+    let only_tights = !fresh && !f.holds_skirt
+    let near: Option<dasp.cloth.ClothHit> = if only_skirt { .None } else { f.tights.raycast(input.ray) }
+    let far = if near is .Some(h) { h.dist } else { std.f32.INFINITY }
+    f.holds_skirt = only_skirt
+    let at = if near is .Some(h) { h.point } else { math.Vec3.ZERO }
+    if f.skirt_on && !only_tights {
+        if f.skirt.raycast(input.ray) is .Some(h) {
+            if h.dist < far {
+                far = h.dist
+                at = h.point
+                f.holds_skirt = true
+            }
+        }
+    }
+    if !std.f32.is_finite(far) {
+        return
+    }
+    f.engaged = true
+    if input.snag {
+        let _ = if f.holds_skirt { f.skirt.snag(at, 0.008) } else { f.tights.snag(at, 0.005) }
+    } else if fresh {
+        f.grab_from = at
+        let _ = if f.holds_skirt { f.skirt.grab(at, FIT_GRAB) } else { f.tights.grab(at, FIT_GRAB) }
+    }
+}
+
+priv fn fit_ground(height: f32) -> dasp.col.ShapeSet {
+    dasp.col.ShapeSet { shapes: [dasp.col.Shape { entity: dasp.EntityId.INVALID, collider: .Plane { normal: math.Vec3.Y, offset: height }, pos: math.Vec3.ZERO }] }
+}
+
+priv fn fit_step(mut f: Fitting, input: FitInput, dt: f32) {
+    // The legs may not swing faster than a brisk walk, whatever the page asks for.
+    let most = 8.0 * dt
+    f.gait += std.f32.clamp(std.f32.clamp(input.gait, -1.0, 1.0) - f.gait, -most, most)
+    let pose: Vec<math.Vec3> = Vec.with_capacity(f.shape.len())
+    for p in f.shape {
+        pose.push(swing_leg(p, f.gait))
+    }
+    for i in 0u64..pose.len() {
+        if in_toe(f.shape[i]) {
+            f.tights.move_pin(i.to_u32(), pose[i])
+        }
+    }
+    f.skin.pose(pose)
+    fit_tool(mut f, input)
+    let ground = fit_ground(FIT_FLOOR)
+    let gravity = math.Vec3.new(0.0, -9.81, 0.0)
+    f.tights.step_worn(f.skin, fit_ground(FIT_FLOOR - 0.012), gravity, math.Vec3.ZERO, dt)
+    if f.skirt_on {
+        f.skirt.step_worn(f.skin, ground, gravity, math.Vec3.ZERO, dt)
+    }
+}
+
+/// Advances by one display frame.
+pub fn Fitting.update(mut f: Fitting, input: FitInput, dt: f32) {
+    f.left_over += std.f32.clamp(dt, 0.0, 0.1)
+    let steps = 0u32
+    while f.left_over >= STEP && steps < 2u32 {
+        fit_step(mut f, input, STEP)
+        f.left_over -= STEP
+        steps += 1u32
+    }
+    f.left_over = std.f32.min(f.left_over, STEP)
+}

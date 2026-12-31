@@ -4,5 +4,5 @@ set -eu
 cd "$(dirname "$0")/../.."
 mkdir -p play/web/dist
 blood build dasp_play --target wasm32-unknown-unknown --emit cdylib -o play/web/dist/play.wasm
-cp play/web/index.html play/web/fabric.html play/web/dist/
-cp play/web/f.bin play/web/m.bin play/web/dist/
+cp play/web/index.html play/web/fabric.html play/web/wardrobe.html play/web/dist/
+cp play/web/f.bin play/web/m.bin play/web/wardrobe.bin play/web/dist/

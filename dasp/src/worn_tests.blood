@@ -1,0 +1,122 @@
+/// Tests for garments: resting on moving skin, tension, reinforced threads, and runs on a leg.
+namespace dasp.cloth
+
+priv const LEG: f32 = 0.08
+priv const ROUND: u32 = 24u32
+priv const RINGS: u32 = 24u32
+
+/// Upright tube around the Y axis, a stand-in for a leg.
+priv fn tube() -> dasp.Mesh {
+    let m = dasp.Mesh { vertices: [], indices: [] }
+    for r in 0u32..(RINGS + 1u32) {
+        for k in 0u32..ROUND {
+            let a = k.to_f32() / ROUND.to_f32() * std.f32.PI * 2.0
+            let p = math.Vec3.new(std.f32.cos(a) * LEG, 0.25 - 0.5 * r.to_f32() / RINGS.to_f32(), std.f32.sin(a) * LEG)
+            m.vertices.push(dasp.Vertex.new(p, math.Vec3.Y, math.Vec2.ZERO))
+        }
+    }
+    for r in 0u32..RINGS {
+        for k in 0u32..ROUND {
+            let i = r * ROUND + k
+            let j = r * ROUND + (k + 1u32) % ROUND
+            for v in [i, j, i + ROUND, j, j + ROUND, i + ROUND] {
+                m.indices.push(v)
+            }
+        }
+    }
+    m
+}
+
+/// Stocking pinned at the top, and the leg it was cut for.
+priv fn stocking() -> (Cloth, Skin) fails { dasp.DaspError } {
+    let config = ClothConfig { wale: math.Vec3.Y, thickness: 0.001, friction: 0.5, ..ClothConfig.knit(15.0) }
+    let c = Cloth.from_mesh(tube(), math.Mat4.IDENTITY, config)?
+    let skin = Skin.from_cloth(c)
+    for i in 0u32..ROUND {
+        c.pin(i)
+    }
+    c.tighten(0.9)
+    (c, skin)
+}
+
+priv fn wear(mut c: Cloth, mut skin: Skin, steps: u32) {
+    for _i in 0u32..steps {
+        skin.pose(skin.at.clone())
+        c.step_worn(skin, dasp.col.ShapeSet.empty(), math.Vec3.new(0.0, -9.81, 0.0), math.Vec3.ZERO, 1.0 / 60.0)
+    }
+}
+
+priv fn radius(p: math.Vec3) -> f32 {
+    std.f32.sqrt(p.x * p.x + p.z * p.z)
+}
+
+test "skin points outward and a taut stocking rests on it" {
+    let (c, skin) = stocking()?
+    assert skin.normal(0u32).x > 0.9
+    wear(mut c, mut skin, 90u32)
+    for i in 0u64..c.particle_count() {
+        let r = radius(c.position(i.to_u32()))
+        assert r > LEG * 0.985 && r < LEG + 0.006
+    }
+    assert c.torn_count() == 0u64
+    assert c.max_strain() > 0.05
+}
+
+test "a moving leg carries the stocking along" {
+    let (c, skin) = stocking()?
+    wear(mut c, mut skin, 30u32)
+    let low = RINGS * ROUND + 3u32
+    let before = c.position(low)
+    for step in 1u32..31u32 {
+        let pose: Vec<math.Vec3> = []
+        for v in tube().vertices {
+            // The leg swings about its top.
+            pose.push(v.pos.add(math.Vec3.new(0.0, 0.0, (0.25 - v.pos.y) * 0.4 * step.to_f32() / 30.0)))
+        }
+        skin.pose(pose)
+        c.step_worn(skin, dasp.col.ShapeSet.empty(), math.Vec3.ZERO, math.Vec3.ZERO, 1.0 / 60.0)
+    }
+    wear(mut c, mut skin, 20u32)
+    let moved = c.position(low).z - before.z
+    assert moved > 0.17 && moved < 0.23
+}
+
+test "a snag in a taut stocking runs along the leg and mends" {
+    let (c, skin) = stocking()?
+    wear(mut c, mut skin, 40u32)
+    assert c.snag(math.Vec3.new(LEG, 0.0, 0.0), 0.012) > 0u32
+    let first = c.torn_count()
+    wear(mut c, mut skin, 90u32)
+    assert c.torn_count() > first
+    let bounds = math.Aabb.EMPTY
+    for k in c.snapped {
+        bounds = bounds.expand(rest_middle(c, k))
+    }
+    let size = bounds.max.sub(bounds.min)
+    assert size.y > size.z * 1.5
+    c.mend_onto(skin)
+    wear(mut c, mut skin, 240u32)
+    assert c.torn_count() == 0u64
+    // The open end still creeps up a little under its own tension.
+    for i in 0u32..skin.len().to_u32() {
+        assert c.position(i).distance(skin.point(i)) < 0.02
+    }
+}
+
+test "reinforced threads do not snag, snap, or let a run through" {
+    let (c, skin) = stocking()?
+    for i in 0u64..c.particle_count() {
+        if c.position(i.to_u32()).y > 0.08 {
+            c.reinforce(i.to_u32())
+        }
+    }
+    wear(mut c, mut skin, 40u32)
+    let _ = c.snag(math.Vec3.new(LEG, 0.18, 0.0), 0.012)
+    assert c.torn_count() == 0u64
+    let _ = c.snag(math.Vec3.new(LEG, 0.0, 0.0), 0.012)
+    wear(mut c, mut skin, 120u32)
+    assert c.torn_count() > 0u64
+    for k in c.snapped {
+        assert rest_middle(c, k).y < 0.1
+    }
+}

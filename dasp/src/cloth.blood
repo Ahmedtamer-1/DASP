@@ -44,6 +44,12 @@ priv const MEND_TIME: f32 = 3.0
 /// Links solved back to back should not share a particle, or each waits for the one before it.
 priv const LINK_GAP: u64 = 6u64
 priv const LINK_WINDOW: u64 = 48u64
+/// Particles per step that search the whole skin for their nearest point.
+priv const SKIN_SEEKS: u32 = 24u32
+/// Height over the contact gap at which skin no longer carries cloth along.
+priv const SKIN_REACH: f32 = 0.008
+/// Height within which `ClothConfig.cling` acts.
+priv const CLING_REACH: f32 = 0.04
 
 /// Density and both compliances are built into the sheet; the rest may be changed while it runs.
 @derive(Copy, Eq)
@@ -68,6 +74,9 @@ pub struct ClothConfig {
     pub tear_strain: f32 = 0.0
     /// Lower strain at which existing damage spreads along the wale. Zero never ladders.
     pub ladder_strain: f32 = 0.0
+    /// Acceleration in m/s^2 that draws worn cloth onto skin a few centimetres away, as hosiery hugs
+    /// a leg. It keeps cut edges lying flat, and a pull overcomes it.
+    pub cling: f32 = 0.0
     /// Direction of the knit columns in rest space, after `model` is applied in `from_mesh`.
     pub wale: math.Vec3 = math.Vec3.Z
 }
@@ -145,6 +154,20 @@ priv struct Pin {
     to: math.Vec3
 }
 
+/// A moving surface that cloth is worn on, such as skin or another garment.
+///
+/// Each cloth particle remembers the nearest skin point and walks to a neighbour when it slides, so
+/// contact costs the same however detailed the body is.
+pub struct Skin {
+    priv at: Vec<math.Vec3>
+    priv was: Vec<math.Vec3>
+    priv normals: Vec<math.Vec3>
+    priv tris: Vec<u32>
+    /// Points around point `i` are `near[near_start[i]..near_start[i + 1]]`.
+    priv near_start: Vec<u32>
+    priv near: Vec<u32>
+}
+
 pub struct Cloth {
     pub config: ClothConfig
     priv pos: Vec<math.Vec3>
@@ -191,6 +214,15 @@ pub struct Cloth {
     priv grips: Vec<Grip>
     priv hold_at: math.Vec3
     priv hold_to: math.Vec3
+    /// Skin point under each particle, once the sheet has been worn.
+    priv under: Vec<u32>
+    /// How far each particle goes along with the skin, from 1 in contact to 0 clear of it.
+    priv ride: Vec<f32>
+    /// A mended garment is being led back to the skin points it was cut from.
+    priv homing: bool
+    priv seek: u64
+    /// Reinforced particles. A thread between two of them never snaps.
+    priv tough: Vec<bool>
 }
 
 @derive(Copy, Eq, Hash)
@@ -427,7 +459,227 @@ pub fn Cloth.from_mesh(mesh: dasp.Mesh, model: math.Mat4, config: ClothConfig) -
         grips: []
         hold_at: math.Vec3.ZERO
         hold_to: math.Vec3.ZERO
+        under: []
+        ride: []
+        homing: false
+        seek: 0u64
+        tough: []
     }
+}
+
+/// Skin in the shape the sheet has now. A garment cut to fit a body doubles as that body.
+pub fn Skin.from_cloth(c: Cloth) -> Skin {
+    let near: Vec<u32> = Vec.with_capacity(c.around.len())
+    for i in 0u64..c.pos.len() {
+        for at in c.around_start[i].to_u64()..c.around_start[i + 1u64].to_u64() {
+            let l = c.links[c.around[at].to_u64()]
+            near.push(if l.a.to_u64() == i { l.b } else { l.a })
+        }
+    }
+    let skin = Skin {
+        at: c.pos.clone()
+        was: c.pos.clone()
+        normals: Vec.filled(c.pos.len(), math.Vec3.Y)
+        tris: c.tris.clone()
+        near_start: c.around_start.clone()
+        near
+    }
+    refresh_skin(mut skin)
+    skin
+}
+
+priv fn Skin.none() -> Skin {
+    Skin { at: [], was: [], normals: [], tris: [], near_start: [], near: [] }
+}
+
+/// Moves the skin to a new pose with the same points. Call once before every `Cloth.step_worn`.
+pub fn Skin.pose(mut s: Skin, points: Vec<math.Vec3>) {
+    if points.len() != s.at.len() {
+        return
+    }
+    for i in 0u64..points.len() {
+        s.was[i] = s.at[i]
+        if points[i].is_finite() {
+            s.at[i] = points[i]
+        }
+    }
+    refresh_skin(mut s)
+}
+
+pub fn Skin.point(s: Skin, i: u32) -> math.Vec3 {
+    if i.to_u64() < s.at.len() { s.at[i.to_u64()] } else { math.Vec3.ZERO }
+}
+
+pub fn Skin.normal(s: Skin, i: u32) -> math.Vec3 {
+    if i.to_u64() < s.normals.len() { s.normals[i.to_u64()] } else { math.Vec3.Y }
+}
+
+pub fn Skin.len(s: Skin) -> u64 {
+    s.at.len()
+}
+
+priv fn refresh_skin(mut s: Skin) {
+    for i in 0u64..s.normals.len() {
+        s.normals[i] = math.Vec3.ZERO
+    }
+    for t in 0u64..(s.tris.len() / 3u64) {
+        let i0 = s.tris[t * 3u64].to_u64()
+        let i1 = s.tris[t * 3u64 + 1u64].to_u64()
+        let i2 = s.tris[t * 3u64 + 2u64].to_u64()
+        let n = s.at[i1].sub(s.at[i0]).cross(s.at[i2].sub(s.at[i0]))
+        s.normals[i0] = s.normals[i0].add(n)
+        s.normals[i1] = s.normals[i1].add(n)
+        s.normals[i2] = s.normals[i2].add(n)
+    }
+    for i in 0u64..s.normals.len() {
+        s.normals[i] = s.normals[i].try_normalize() ?? math.Vec3.Y
+    }
+}
+
+/// Nearest skin point of all, for a particle that may have crossed from one limb to another.
+priv fn seek_skin(s: Skin, p: math.Vec3) -> u32 {
+    let best: u32 = 0u32
+    let best_sq = std.f32.INFINITY
+    for i in 0u64..s.at.len() {
+        let d = s.was[i].distance_sq(p)
+        if d < best_sq {
+            best_sq = d
+            best = i.to_u32()
+        }
+    }
+    best
+}
+
+/// Keeps every particle's skin point the nearest one. The sheet has not moved yet, so it is matched
+/// with the pose the skin is leaving. A few particles per step search all of them.
+priv fn track_skin(mut c: Cloth, s: Skin) {
+    let n = c.pos.len()
+    if c.homing {
+        // Scraps head for their own patch of skin and ignore whatever lies on the way.
+        c.under = []
+        for i in 0u64..n {
+            c.under.push(i.to_u32())
+        }
+        return
+    }
+    if c.under.len() != n {
+        c.under = []
+        for p in c.pos {
+            c.under.push(seek_skin(s, p))
+        }
+        return
+    }
+    for i in 0u64..n {
+        let p = c.pos[i]
+        let best = c.under[i]
+        let best_sq = s.was[best.to_u64()].distance_sq(p)
+        for _hop in 0u32..4u32 {
+            let from = best.to_u64()
+            for k in s.near_start[from].to_u64()..s.near_start[from + 1u64].to_u64() {
+                let d = s.was[s.near[k].to_u64()].distance_sq(p)
+                if d < best_sq {
+                    best_sq = d
+                    best = s.near[k]
+                }
+            }
+            if best.to_u64() == from {
+                break
+            }
+        }
+        c.under[i] = best
+    }
+    for _i in 0u32..SKIN_SEEKS {
+        c.seek = (c.seek + 1u64) % n
+        c.under[c.seek] = seek_skin(s, c.pos[c.seek])
+    }
+}
+
+/// Moves cloth that touches the skin along with it, before this substep is solved. Threads and
+/// friction alone would leave light fabric behind on a fast limb.
+priv fn ride_skin(mut c: Cloth, s: Skin, share: f32) {
+    for i in 0u64..c.pos.len() {
+        if c.inv_mass[i] > 0.0 && c.ride[i] > 0.0 {
+            let k = c.under[i].to_u64()
+            c.pos[i] = c.pos[i].add(s.at[k].sub(s.was[k]).scale(share * c.ride[i]))
+        }
+    }
+}
+
+priv fn measure_ride(mut c: Cloth, s: Skin) {
+    c.ride = []
+    for i in 0u64..c.pos.len() {
+        let k = c.under[i].to_u64()
+        let height = c.pos[i].sub(s.was[k]).dot(s.normals[k]) - c.config.thickness
+        c.ride.push(std.f32.clamp(1.0 - height / SKIN_REACH, 0.0, 1.0))
+    }
+}
+
+/// Keeps particles outside the skin and lets friction carry them along with it. `done` is how far
+/// through the step this substep ends.
+priv fn solve_skin(mut c: Cloth, s: Skin, done: f32, share: f32, h: f32) {
+    let gap = c.config.thickness
+    let cling = std.f32.max(c.config.cling, 0.0) * h * h
+    let mu = c.config.friction
+    for i in 0u64..c.pos.len() {
+        if c.inv_mass[i] <= 0.0 {
+            continue
+        }
+        let k = c.under[i].to_u64()
+        let drift = s.at[k].sub(s.was[k])
+        let base = s.was[k].add(drift.scale(done))
+        let normal = s.normals[k]
+        let p = c.pos[i]
+        let depth = gap - p.sub(base).dot(normal)
+        if depth <= 0.0 && depth > -CLING_REACH {
+            c.pos[i] = p.sub(normal.scale(std.f32.min(cling, -depth)))
+        }
+        if depth <= 0.0 {
+            continue
+        }
+        let out = p.add(normal.scale(depth))
+        let slide = out.sub(c.prev[i]).sub(drift.scale(share * (1.0 - c.ride[i])))
+        let tangent = slide.sub(normal.scale(slide.dot(normal)))
+        let len = tangent.length()
+        let grip = if len > 1e-9 { std.f32.min(mu * depth / len, 1.0) } else { 0.0 }
+        c.pos[i] = out.sub(tangent.scale(grip))
+    }
+}
+
+/// Particle that a render vertex moves with. Vertices doubled along a seam share one.
+pub fn Cloth.particle_of(c: Cloth, vertex: u32) -> u32 {
+    if vertex.to_u64() < c.vertex_particle.len() { c.vertex_particle[vertex.to_u64()] } else { 0u32 }
+}
+
+pub fn Cloth.vertex_count(c: Cloth) -> u64 {
+    c.vertex_particle.len()
+}
+
+/// Scales the rest length of every thread. Below 1 the sheet is under tension, as hosiery is when
+/// worn, so cuts gape and runs open.
+pub fn Cloth.tighten(mut c: Cloth, scale: f32) {
+    if !(scale > 0.0) || !std.f32.is_finite(scale) {
+        return
+    }
+    for k in 0u64..c.links.len() {
+        c.links[k].rest *= scale
+    }
+    c.spacing *= scale
+    c.tethers_stale = true
+}
+
+/// Marks a particle as part of a waistband, hem, or panel. Threads between two reinforced particles
+/// never snap, and runs stop there.
+pub fn Cloth.reinforce(mut c: Cloth, particle: u32) {
+    if c.tough.len() != c.pos.len() {
+        c.tough = Vec.filled(c.pos.len(), false)
+    }
+    if particle.to_u64() < c.tough.len() {
+        c.tough[particle.to_u64()] = true
+    }
+}
+
+priv fn is_tough(c: Cloth, link: u64) -> bool {
+    !c.tough.is_empty() && c.tough[c.links[link].a.to_u64()] && c.tough[c.links[link].b.to_u64()]
 }
 
 /// Lists the links at each particle, packed into one array with a start index per particle.
@@ -939,6 +1191,7 @@ priv fn update_damage(mut c: Cloth, dt: f32) {
         c.mending -= dt
         if c.mending < MEND_TIME - LEAD_TIME {
             c.strays = []
+            c.homing = false
         }
         let calm = if limit > 0.0 { limit * 0.6 } else { 0.05 }
         if c.strays.is_empty() && c.max_strain() < calm {
@@ -961,7 +1214,7 @@ priv fn update_damage(mut c: Cloth, dt: f32) {
 }
 
 priv fn snap(mut c: Cloth, link: u64) {
-    if c.links[link].compliance != SNAPPED {
+    if c.links[link].compliance != SNAPPED && !is_tough(c, link) {
         if c.snapped.is_empty() {
             c.whole = c.pos.clone()
         }
@@ -1032,7 +1285,7 @@ priv fn snap_overloaded(mut c: Cloth, limit: f32) {
         let l = c.links[k]
         let len_sq = c.pos[l.a.to_u64()].distance_sq(c.pos[l.b.to_u64()])
         let rest_sq = l.rest * l.rest
-        if len_sq <= reach * rest_sq || l.compliance == SNAPPED || rest_sq <= 0.0 {
+        if len_sq <= reach * rest_sq || l.compliance == SNAPPED || rest_sq <= 0.0 || is_tough(c, k) {
             continue
         }
         let strain = len_sq / rest_sq
@@ -1137,7 +1390,7 @@ priv fn run_ladders(mut c: Cloth, dt: f32) {
             }
             if next_in_run(c, link, tri, wale) is .Some(next) {
                 let strain = strain_ahead(c, next, tri, wale)
-                if c.links[next.to_u64()].compliance != SNAPPED && strain > c.config.ladder_strain {
+                if c.links[next.to_u64()].compliance != SNAPPED && strain > c.config.ladder_strain && !is_tough(c, next.to_u64()) {
                     tips.push((strain, next))
                 }
             }
@@ -1258,7 +1511,7 @@ pub fn Cloth.snag(mut c: Cloth, point: math.Vec3, radius: f32) -> u32 {
     let found = false
     for k in 0u64..c.stretch_links {
         let l = c.links[k]
-        if l.compliance == SNAPPED {
+        if l.compliance == SNAPPED || is_tough(c, k) {
             continue
         }
         let dist = dasp.col.closest_on_segment(point, c.pos[l.a.to_u64()], c.pos[l.b.to_u64()]).distance(point)
@@ -1299,6 +1552,20 @@ pub fn Cloth.mend(mut c: Cloth) {
     c.run_budget = 0.0
     c.mending = MEND_TIME
     refresh_damage(mut c)
+}
+
+/// `Cloth.mend` for a garment cut from this very skin, so that particle `i` belongs on point `i`.
+/// Every stitch is led home along the body, wherever the damage has let it slip to.
+pub fn Cloth.mend_onto(mut c: Cloth, skin: Skin) {
+    let torn = !c.snapped.is_empty()
+    c.mend()
+    if torn && skin.at.len() == c.pos.len() {
+        c.strays = []
+        for i in 0u64..c.pos.len() {
+            c.strays.push((i.to_u32(), skin.at[i]))
+        }
+        c.homing = true
+    }
 }
 
 /// Number of snapped threads.
@@ -1424,10 +1691,26 @@ pub fn Cloth.raycast(c: Cloth, ray: math.Ray) -> Option<ClothHit> {
 
 /// Advances the sheet by `dt` under gravity and wind, colliding with `set` and with itself.
 pub fn Cloth.step(mut c: Cloth, set: dasp.col.ShapeSet, gravity: math.Vec3, wind: math.Vec3, dt: f32) {
+    advance(mut c, set, Skin.none(), gravity, wind, dt)
+}
+
+/// `Cloth.step` for a garment: the sheet also rests on `skin` and is dragged along by it. The body
+/// holds the garment up, so there are no tethers to the pins.
+pub fn Cloth.step_worn(mut c: Cloth, skin: Skin, set: dasp.col.ShapeSet, gravity: math.Vec3, wind: math.Vec3, dt: f32) {
+    advance(mut c, set, skin, gravity, wind, dt)
+}
+
+priv fn advance(mut c: Cloth, set: dasp.col.ShapeSet, skin: Skin, gravity: math.Vec3, wind: math.Vec3, dt: f32) {
     if !(dt > 0.0) || !std.f32.is_finite(dt) || !wind.is_finite() || !gravity.is_finite() {
         return
     }
-    if c.tethers_stale {
+    let worn = !skin.at.is_empty()
+    if worn {
+        c.tethers = []
+        c.tethers_stale = true
+        track_skin(mut c, skin)
+        measure_ride(mut c, skin)
+    } else if c.tethers_stale {
         rebuild_tethers(mut c)
     }
     c.time += dt
@@ -1450,6 +1733,9 @@ pub fn Cloth.step(mut c: Cloth, set: dasp.col.ShapeSet, gravity: math.Vec3, wind
     for step in 0u32..substeps {
         let done = (step + 1u32).to_f32() / substeps.to_f32()
         apply_air(mut c, h)
+        if worn {
+            ride_skin(mut c, skin, 1.0 / substeps.to_f32())
+        }
         for i in 0u64..n {
             c.prev[i] = c.pos[i]
             if c.inv_mass[i] > 0.0 {
@@ -1462,12 +1748,20 @@ pub fn Cloth.step(mut c: Cloth, set: dasp.col.ShapeSet, gravity: math.Vec3, wind
             c.pos[p.particle.to_u64()] = p.from.lerp(p.to, done)
         }
         if !c.strays.is_empty() {
+            if worn && c.homing {
+                for i in 0u64..n {
+                    c.strays[i] = (i.to_u32(), skin.was[i].lerp(skin.at[i], done).add(skin.normals[i].scale(c.config.thickness)))
+                }
+            }
             lead_strays(mut c, h)
         }
         solve_grips(mut c, pull, h, done)
         solve_links(mut c, h, gravity.length() * TETHER_LIFT * h * h)
         solve_self(mut c, pairs, keep_apart)
         solve_colliders(mut c, shapes, touching, h, dt * (1.0 - done))
+        if worn {
+            solve_skin(mut c, skin, done, 1.0 / substeps.to_f32(), h)
+        }
         for i in 0u64..n {
             let v = c.pos[i].sub(c.prev[i]).scale(1.0 / h)
             let speed_sq = v.length_sq()
