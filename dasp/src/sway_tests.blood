@@ -1,0 +1,262 @@
+/// Tests for secondary motion: settling, lag, stretch, length, collision, wind and meshes.
+namespace dasp.sway
+
+priv const DT: f32 = 0.016_666_668
+priv const DOWN: math.Vec3 = math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+
+priv fn at(p: math.Vec3) -> math.Mat4 {
+    math.Mat4.from_translation(p)
+}
+
+priv fn weightless(damping: f32) -> Bob {
+    let b = Bob.new(math.Mat4.IDENTITY, BobConfig { damping, gravity: 0.0 })
+    b.step(math.Mat4.IDENTITY, DOWN, DT)
+    b
+}
+
+priv fn run_bob(mut b: Bob, anchor: math.Mat4, steps: u32) {
+    for _i in 0u32..steps {
+        b.step(anchor, DOWN, DT)
+    }
+}
+
+priv fn run(mut s: Strand, anchor: math.Mat4, set: dasp.col.ShapeSet, wind: math.Vec3, steps: u32) {
+    for _i in 0u32..steps {
+        s.step(anchor, set, dasp.EntityId.INVALID, DOWN, wind, DT)
+    }
+}
+
+priv fn tip(s: Strand) -> math.Vec3 {
+    s.point(s.count() - 1u32)
+}
+
+priv fn length_error(s: Strand) -> f32 {
+    let seg = s.config.length / (s.count() - 1u32).to_f32()
+    let worst: f32 = 0.0
+    for i in 1u32..s.count() {
+        worst = std.f32.max(worst, std.f32.abs(s.point(i).distance(s.point(i - 1u32)) / seg - 1.0))
+    }
+    worst
+}
+
+test "a bob settles at its gravity sag and keeps its shape there" {
+    let b = Bob.new(math.Mat4.IDENTITY, BobConfig {})
+    run_bob(mut b, math.Mat4.IDENTITY, 1u32)
+    run_bob(mut b, at(math.Vec3.new(0.1, 0.0, 0.0)), 300u32)
+    let o = b.offset()
+    let omega = std.f32.TAU * 3.0
+    assert std.f32.abs(o.x) < 0.001
+    assert std.f32.abs(o.y + 9.81 / (omega * omega)) < 0.001
+    assert b.transform().scale.distance(math.Vec3.ONE) < 0.001
+}
+
+test "a bob lags behind a moved anchor then overshoots" {
+    let b = weightless(0.35)
+    let to = at(math.Vec3.new(0.05, 0.0, 0.0))
+    b.step(to, DOWN, DT)
+    assert b.offset().x < -0.02
+    let most: f32 = 0.0
+    for _i in 0u32..60u32 {
+        b.step(to, DOWN, DT)
+        most = std.f32.max(most, b.offset().x)
+    }
+    assert most > 0.005
+}
+
+test "a bob swings at its set frequency" {
+    let b = weightless(0.02)
+    let to = at(math.Vec3.new(0.05, 0.0, 0.0))
+    let last: f32 = 0.0
+    let crossings: u32 = 0u32
+    for _i in 0u32..600u32 {
+        b.step(to, DOWN, 1.0 / 120.0)
+        let x = b.offset().x
+        if x * last < 0.0 {
+            crossings += 1u32
+        }
+        last = x
+    }
+    // 3 Hz for 5 s crosses zero 30 times.
+    assert crossings >= 28u32 && crossings <= 31u32
+}
+
+test "a bob never passes its limit and stays stable on long steps" {
+    let b = weightless(0.0)
+    for i in 0u32..100u32 {
+        let x = if i % 2u32 == 0u32 { 1.0 } else { -1.0 }
+        b.step(at(math.Vec3.new(x, 0.0, 0.0)), DOWN, 0.1)
+        assert b.offset().length() <= 0.120_1
+    }
+    for _i in 0u32..100u32 {
+        b.step(at(math.Vec3.ZERO), DOWN, 0.1)
+        assert b.offset().is_finite()
+    }
+}
+
+priv fn swing_at(hz: u32) -> math.Vec3 {
+    let b = Bob.new(math.Mat4.IDENTITY, BobConfig {})
+    let dt = 1.0 / hz.to_f32()
+    b.step(math.Mat4.IDENTITY, DOWN, dt)
+    let last = math.Vec3.ZERO
+    for i in 1u32..(hz / 2u32 + 1u32) {
+        let t = i.to_f32() * dt
+        last = math.Vec3.new(0.1 * std.f32.sin(t * 8.0), 0.0, 0.0)
+        b.step(at(last), DOWN, dt)
+    }
+    b.offset()
+}
+
+test "a bob moves alike at 30 and 120 frames per second" {
+    let slow = swing_at(30u32)
+    let fast = swing_at(120u32)
+    assert slow.length() > 0.02
+    assert slow.distance(fast) < 0.008
+}
+
+test "squash and stretch keeps volume and follows the offset" {
+    let b = weightless(0.35)
+    b.step(at(math.Vec3.new(0.0, 0.08, 0.0)), DOWN, DT)
+    let s = b.transform().scale
+    assert s.y > 1.1 && s.x < 0.97
+    assert std.f32.abs(s.x * s.y * s.z - 1.0) < 0.001
+    b.step(at(math.Vec3.new(0.07, 0.1, -0.05)), DOWN, DT)
+    let d = b.transform().scale
+    assert std.f32.abs(d.x * d.y * d.z - 1.0) < 0.001
+}
+
+test "a bob offset is reported in the anchor's axes and reset clears it" {
+    let turned = math.Mat4.from_rotation_y(std.f32.HALF_PI)
+    let b = Bob.new(turned, BobConfig { gravity: 0.0 })
+    b.step(turned, DOWN, DT)
+    let moved = math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(std.f32.HALF_PI), math.Vec3.new(0.05, 0.0, 0.0))
+    b.step(moved, DOWN, DT)
+    // World +X is the turned anchor's +Z.
+    assert b.offset().z < -0.02
+    assert std.f32.abs(b.offset().x) < 0.001
+    b.reset()
+    b.step(moved, DOWN, DT)
+    assert b.offset().length() < 0.000_1
+}
+
+test "teleports and bad input leave a bob calm" {
+    let b = Bob.new(math.Mat4.IDENTITY, BobConfig {})
+    run_bob(mut b, math.Mat4.IDENTITY, 10u32)
+    let before = b.offset()
+    b.step(at(math.Vec3.new(50.0, 0.0, 0.0)), DOWN, DT)
+    assert b.offset().distance(before) < 0.001
+    b.step(at(math.Vec3.new(std.f32.NAN, 0.0, 0.0)), DOWN, DT)
+    b.step(math.Mat4.IDENTITY, DOWN, std.f32.NAN)
+    b.step(math.Mat4.IDENTITY, math.Vec3.new(std.f32.INFINITY, 0.0, 0.0), DT)
+    b.step(math.Mat4.IDENTITY, DOWN, 0.0)
+    assert b.offset().distance(before) < 0.001
+}
+
+test "a rope strand falls to hang below its anchor" {
+    let s = Strand.new(math.Mat4.IDENTITY, math.Vec3.X, StrandConfig { stiffness: 0.0 })
+    assert s.count() == 7u32
+    run(mut s, math.Mat4.IDENTITY, dasp.col.ShapeSet.empty(), math.Vec3.ZERO, 600u32)
+    assert tip(s).distance(math.Vec3.new(0.0, -0.5, 0.0)) < 0.03
+    assert length_error(s) < 0.02
+}
+
+test "a stiff strand holds its rest pose" {
+    let s = Strand.new(math.Mat4.IDENTITY, math.Vec3.X, StrandConfig { stiffness: 0.95 })
+    run(mut s, math.Mat4.IDENTITY, dasp.col.ShapeSet.empty(), math.Vec3.ZERO, 300u32)
+    assert tip(s).distance(math.Vec3.new(0.5, 0.0, 0.0)) < 0.02
+}
+
+test "a strand keeps its length while its anchor is shaken" {
+    let s = Strand.new(math.Mat4.IDENTITY, math.Vec3.NEG_Y, StrandConfig {})
+    let lagged: f32 = 0.0
+    for i in 0u32..240u32 {
+        let t = i.to_f32() * DT
+        let root = math.Vec3.new(0.3 * std.f32.sin(t * 9.0), 0.1 * std.f32.sin(t * 17.0), 0.0)
+        s.step(at(root), dasp.col.ShapeSet.empty(), dasp.EntityId.INVALID, DOWN, math.Vec3.ZERO, DT)
+        assert s.point(0u32).distance(root) < 0.000_1
+        assert length_error(s) < 0.02
+        lagged = std.f32.max(lagged, std.f32.abs(tip(s).x - root.x))
+    }
+    assert lagged > 0.05
+}
+
+priv fn tail_at(hz: u32) -> math.Vec3 {
+    let s = Strand.new(math.Mat4.IDENTITY, math.Vec3.NEG_Y, StrandConfig {})
+    let dt = 1.0 / hz.to_f32()
+    for i in 1u32..(hz + 1u32) {
+        let x = std.f32.min(i.to_f32() * dt * 2.0, 1.0)
+        s.step(at(math.Vec3.new(x, 0.0, 0.0)), dasp.col.ShapeSet.empty(), dasp.EntityId.INVALID, DOWN, math.Vec3.ZERO, dt)
+    }
+    tip(s)
+}
+
+test "a strand moves alike at 30 and 120 frames per second" {
+    assert tail_at(30u32).distance(tail_at(120u32)) < 0.05
+}
+
+test "a strand stays out of a sphere and ignores the skipped entity" {
+    let owner = dasp.EntityId { index: 3u32, gen: 1u32 }
+    let centre = math.Vec3.new(0.02, -0.25, 0.0)
+    let set = dasp.col.ShapeSet { shapes: [dasp.col.Shape { entity: owner, collider: .Sphere { radius: 0.12 }, pos: centre }] }
+    let s = Strand.new(math.Mat4.IDENTITY, math.Vec3.X, StrandConfig { stiffness: 0.0 })
+    for _i in 0u32..400u32 {
+        s.step(math.Mat4.IDENTITY, set, dasp.EntityId.INVALID, DOWN, math.Vec3.ZERO, DT)
+        for k in 1u32..s.count() {
+            let radius = 0.03 * (1.0 - 0.5 * k.to_f32() / 6.0)
+            assert s.point(k).distance(centre) > 0.12 + radius - 0.005
+        }
+        assert length_error(s) < 0.02
+    }
+    let free = Strand.new(math.Mat4.IDENTITY, math.Vec3.NEG_Y, StrandConfig { stiffness: 0.0 })
+    for _i in 0u32..60u32 {
+        free.step(math.Mat4.IDENTITY, set, owner, DOWN, math.Vec3.ZERO, DT)
+    }
+    assert tip(free).distance(math.Vec3.new(0.0, -0.5, 0.0)) < 0.001
+}
+
+test "wind pushes a strand downwind" {
+    let s = Strand.new(math.Mat4.IDENTITY, math.Vec3.NEG_Y, StrandConfig { stiffness: 0.0 })
+    run(mut s, math.Mat4.IDENTITY, dasp.col.ShapeSet.empty(), math.Vec3.new(12.0, 0.0, 0.0), 480u32)
+    assert tip(s).x > 0.2
+    assert tip(s).y > -0.45
+}
+
+test "teleports and bad input leave a strand calm" {
+    let s = Strand.new(math.Mat4.IDENTITY, math.Vec3.NEG_Y, StrandConfig {})
+    let none = dasp.col.ShapeSet.empty()
+    run(mut s, math.Mat4.IDENTITY, none, math.Vec3.ZERO, 30u32)
+    let before = tip(s)
+    let far = math.Vec3.new(40.0, 5.0, 0.0)
+    s.step(at(far), none, dasp.EntityId.INVALID, DOWN, math.Vec3.ZERO, DT)
+    assert tip(s).distance(before.add(far)) < 0.01
+    let held = tip(s)
+    s.step(at(far), none, dasp.EntityId.INVALID, DOWN, math.Vec3.ZERO, std.f32.NAN)
+    s.step(at(far), none, dasp.EntityId.INVALID, DOWN, math.Vec3.new(std.f32.NAN, 0.0, 0.0), DT)
+    s.step(at(math.Vec3.new(std.f32.INFINITY, 0.0, 0.0)), none, dasp.EntityId.INVALID, DOWN, math.Vec3.ZERO, DT)
+    assert tip(s) == held
+}
+
+test "tube faces and normals point outward" {
+    let s = Strand.new(math.Mat4.IDENTITY, math.Vec3.NEG_Y, StrandConfig {})
+    for i in 0u32..20u32 {
+        let x = i.to_f32() * 0.02
+        s.step(at(math.Vec3.new(x, 0.0, x * 0.5)), dasp.col.ShapeSet.empty(), dasp.EntityId.INVALID, DOWN, math.Vec3.ZERO, DT)
+    }
+    let m = s.write_tube(8u32)
+    assert m.vertices.len() == 7u64 * 9u64 + 2u64 * 10u64
+    assert m.triangle_count() == 6u64 * 16u64 + 16u64
+    for t in 0u64..m.triangle_count() {
+        let a = m.vertices[m.indices[t * 3u64].to_u64()]
+        let b = m.vertices[m.indices[t * 3u64 + 1u64].to_u64()]
+        let c = m.vertices[m.indices[t * 3u64 + 2u64].to_u64()]
+        let face = b.pos.sub(a.pos).cross(c.pos.sub(a.pos))
+        assert face.dot(a.normal.add(b.normal).add(c.normal)) > 0.0
+    }
+    for i in 0u64..63u64 {
+        let v = m.vertices[i]
+        assert v.pos.sub(s.point((i / 9u64).to_u32())).dot(v.normal) > 0.0
+    }
+    let drawn = s.segment_transform(2u32)
+    let along = s.point(3u32).sub(s.point(2u32)).normalize_or_zero()
+    assert drawn.rot.mul_vec3(math.Vec3.Y).distance(along) < 0.001
+    assert drawn.pos.distance(s.point(2u32).lerp(s.point(3u32), 0.5)) < 0.000_1
+}

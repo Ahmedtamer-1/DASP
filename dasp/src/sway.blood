@@ -1,0 +1,484 @@
+/// Secondary motion for things that hang off a character: ears, pouches and charms (`Bob`),
+/// ponytails, tails and straps (`Strand`).
+///
+/// Both are simulated in world space and driven only by where their anchor is, so running,
+/// stopping and turning produce lag and overshoot without the game reporting accelerations.
+namespace dasp.sway
+
+priv const MAX_DT: f32 = 0.1
+priv const MAX_SPEED: f32 = 40.0
+/// An anchor that moves farther than this in one step was teleported, not moved.
+priv const TELEPORT: f32 = 3.0
+/// Fraction of the limit inside which an offset is left untouched.
+priv const KNEE: f32 = 0.6
+/// How far past the limit the hidden spring may wind up before it is held.
+priv const WINDUP: f32 = 2.5
+/// Share of each length correction handed back to the parent, which keeps chains from going dead.
+priv const FOLLOW_DAMP: f32 = 0.9
+priv const PASSES: u32 = 8u32
+
+priv fn finite_or(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+/// Anchor placement without scale, so limits and offsets stay in metres.
+@derive(Copy, Eq)
+priv struct Frame {
+    pos: math.Vec3
+    x: math.Vec3
+    y: math.Vec3
+    z: math.Vec3
+}
+
+priv fn frame_of(m: math.Mat4) -> Option<Frame> {
+    if !m.is_finite() {
+        return .None
+    }
+    let .Some(x) = m.transform_vector3(math.Vec3.X).try_normalize() else {
+        return .None
+    }
+    let raw_y = m.transform_vector3(math.Vec3.Y)
+    let .Some(y) = raw_y.sub(x.scale(raw_y.dot(x))).try_normalize() else {
+        return .None
+    }
+    let z = x.cross(y)
+    // Mirrored anchors (a left ear made from a right one) keep their handedness.
+    if z.dot(m.transform_vector3(math.Vec3.Z)) < 0.0 {
+        z = z.neg()
+    }
+    .Some(Frame { pos: m.transform_point3(math.Vec3.ZERO), x, y, z })
+}
+
+priv fn to_local(f: Frame, v: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(v.dot(f.x), v.dot(f.y), v.dot(f.z))
+}
+
+priv fn to_world(f: Frame, v: math.Vec3) -> math.Vec3 {
+    f.x.scale(v.x).add(f.y.scale(v.y)).add(f.z.scale(v.z))
+}
+
+@derive(Copy, Eq)
+pub struct BobConfig {
+    /// Swings per second.
+    pub frequency: f32 = 3.0
+    /// Damping ratio: below 1 it overshoots, 1 and above it creeps back.
+    pub damping: f32 = 0.35
+    /// Largest offset from the anchor in metres.
+    pub limit: f32 = 0.12
+    pub gravity: f32 = 1.0
+    /// How much the shape stretches along its motion.
+    pub squash: f32 = 0.3
+}
+
+priv struct BobState {
+    frame: Frame
+    anchor_vel: math.Vec3
+    /// World offset from the anchor, before the soft limit.
+    offset: math.Vec3
+    vel: math.Vec3
+    gravity: math.Vec3
+    fresh: bool
+}
+
+/// One soft attachment. Place its anchor where the mass is, not at the pivot it hangs from.
+pub struct Bob {
+    pub config: BobConfig
+    priv state: BobState
+}
+
+priv fn rest_state(frame: Frame) -> BobState {
+    BobState {
+        frame
+        anchor_vel: math.Vec3.ZERO
+        offset: math.Vec3.ZERO
+        vel: math.Vec3.ZERO
+        gravity: math.Vec3.ZERO
+        fresh: true
+    }
+}
+
+pub fn Bob.new(anchor: math.Mat4, config: BobConfig) -> Bob {
+    let frame = frame_of(anchor) ?? Frame { pos: math.Vec3.ZERO, x: math.Vec3.X, y: math.Vec3.Y, z: math.Vec3.Z }
+    Bob { config, state: rest_state(frame) }
+}
+
+/// Forgets all motion; the next step starts settled wherever the anchor then is.
+pub fn Bob.reset(mut b: Bob) {
+    let frame = b.state.frame
+    b.state = rest_state(frame)
+}
+
+priv fn omega_of(config: BobConfig) -> f32 {
+    std.f32.TAU * std.f32.clamp(finite_or(config.frequency, 3.0), 0.05, 60.0)
+}
+
+/// Exact solution of the damped spring over `dt` as `(x, v) -> (xx*x + xv*v, vx*x + vv*v)`.
+priv fn spring(omega: f32, zeta: f32, dt: f32) -> (f32, f32, f32, f32) {
+    if zeta < 0.999 {
+        let wd = omega * std.f32.sqrt(1.0 - zeta * zeta)
+        let e = std.f32.exp(-zeta * omega * dt)
+        let (s, c) = std.f32.sin_cos(wd * dt)
+        let k = zeta * omega / wd
+        (e * (c + k * s), e * s / wd, -e * s * omega * omega / wd, e * (c - k * s))
+    } else if zeta <= 1.001 {
+        let e = std.f32.exp(-omega * dt)
+        (e * (1.0 + omega * dt), e * dt, -e * omega * omega * dt, e * (1.0 - omega * dt))
+    } else {
+        let root = std.f32.sqrt(zeta * zeta - 1.0)
+        let r1 = -omega / (zeta + root)
+        let r2 = -omega * (zeta + root)
+        let e1 = std.f32.exp(r1 * dt)
+        let e2 = std.f32.exp(r2 * dt)
+        let inv = 1.0 / (r1 - r2)
+        ((r1 * e2 - r2 * e1) * inv, (e1 - e2) * inv, r1 * r2 * (e2 - e1) * inv, (r1 * e1 - r2 * e2) * inv)
+    }
+}
+
+/// Follows the anchor to its new placement. Non-finite input leaves the bob unchanged.
+pub fn Bob.step(mut b: Bob, anchor: math.Mat4, gravity: math.Vec3, dt: f32) {
+    if !(dt > 0.0) || !std.f32.is_finite(dt) || !gravity.is_finite() {
+        return
+    }
+    let .Some(frame) = frame_of(anchor) else {
+        return
+    }
+    let s = b.state.clone()
+    let omega = omega_of(b.config)
+    let g = gravity.scale(finite_or(b.config.gravity, 1.0))
+    let sag = g.scale(1.0 / (omega * omega))
+    if s.fresh {
+        s.offset = sag
+        s.fresh = false
+    } else {
+        let moved = frame.pos.sub(s.frame.pos)
+        // The anchor is taken to move evenly across the step, so only its velocity is ever
+        // differenced; a second difference would amplify animation jitter.
+        let anchor_vel = if moved.length_sq() > TELEPORT * TELEPORT { s.anchor_vel } else { moved.scale(1.0 / dt) }
+        let zeta = std.f32.max(finite_or(b.config.damping, 0.35), 0.0)
+        let (xx, xv, vx, vv) = spring(omega, zeta, std.f32.min(dt, MAX_DT))
+        let x = s.offset.sub(sag)
+        let v = s.vel.sub(anchor_vel)
+        s.offset = sag.add(x.scale(xx)).add(v.scale(xv))
+        let rel = x.scale(vx).add(v.scale(vv))
+        let limit = std.f32.max(finite_or(b.config.limit, 0.12), 0.0)
+        let len = s.offset.length()
+        if len > limit * WINDUP {
+            let out = s.offset.scale(1.0 / len)
+            s.offset = out.scale(limit * WINDUP)
+            rel = rel.sub(out.scale(std.f32.max(rel.dot(out), 0.0)))
+        }
+        s.vel = rel.add(anchor_vel)
+        s.anchor_vel = anchor_vel
+    }
+    s.frame = frame
+    s.gravity = g
+    b.state = s
+}
+
+/// Shortens `v` so it approaches `limit` smoothly and never passes it.
+priv fn soft_clip(v: math.Vec3, limit: f32) -> math.Vec3 {
+    let len = v.length()
+    let knee = limit * KNEE
+    if len <= knee || len <= 0.0 {
+        return v
+    }
+    let room = limit - knee
+    if room <= 0.0 {
+        return math.Vec3.ZERO
+    }
+    v.scale((knee + room * std.f32.tanh((len - knee) / room)) / len)
+}
+
+/// Current offset from the anchor, in the anchor's own axes.
+pub fn Bob.offset(b: Bob) -> math.Vec3 {
+    let limit = std.f32.max(finite_or(b.config.limit, 0.12), 0.0)
+    to_local(b.state.frame, soft_clip(b.state.offset, limit))
+}
+
+/// Local transform to apply under the anchor. The scale always multiplies to one, so the shape
+/// keeps its volume. It is stretched most when swinging along a local axis, since a transform
+/// cannot stretch along a diagonal without also turning the mesh.
+pub fn Bob.transform(b: Bob) -> dasp.Transform3D {
+    let pos = b.offset()
+    let limit = std.f32.max(finite_or(b.config.limit, 0.12), 0.000_1)
+    let omega = omega_of(b.config)
+    // Only motion beyond the resting sag deforms, so a still charm keeps its modelled shape.
+    let moving = to_local(b.state.frame, b.state.offset.sub(b.state.gravity.scale(1.0 / (omega * omega))))
+    let dyn = soft_clip(moving, limit)
+    let len = dyn.length()
+    if len <= 1e-6 {
+        return dasp.Transform3D.from_pos(pos)
+    }
+    let stretch = 1.0 + std.f32.clamp(finite_or(b.config.squash, 0.0), 0.0, 2.0) * len / limit
+    let d = dyn.scale(1.0 / len)
+    let ln = std.f32.ln(stretch)
+    // Exponents sum to zero because `d` is a unit vector.
+    let scale = math.Vec3.new(
+        std.f32.exp(ln * (1.5 * d.x * d.x - 0.5)),
+        std.f32.exp(ln * (1.5 * d.y * d.y - 0.5)),
+        std.f32.exp(ln * (1.5 * d.z * d.z - 0.5)),
+    )
+    dasp.Transform3D { pos, rot: math.Quat.IDENTITY, scale }
+}
+
+@derive(Copy, Eq)
+pub struct StrandConfig {
+    pub segments: u32 = 6u32
+    pub length: f32 = 0.5
+    pub radius: f32 = 0.03
+    /// 0 is a rope, 1 holds the rest pose rigidly.
+    pub stiffness: f32 = 0.3
+    /// How much thinner the tip is than the root.
+    pub taper: f32 = 0.5
+    /// How quickly swinging dies out, per second.
+    pub damping: f32 = 1.0
+    /// How strongly the air and wind drag the strand, per second.
+    pub drag: f32 = 0.5
+    /// Solver steps per 60th of a second. Longer frames take more and shorter frames fewer, so the
+    /// step size, and with it the motion, stays the same at any frame rate.
+    pub substeps: u32 = 4u32
+}
+
+/// A chain whose first point is fixed to the anchor.
+pub struct Strand {
+    pub config: StrandConfig
+    priv pos: Vec<math.Vec3>
+    priv vel: Vec<math.Vec3>
+    priv direction: math.Vec3
+    priv frame: Frame
+    priv anchor_vel: math.Vec3
+}
+
+priv fn segment_count(config: StrandConfig) -> u64 {
+    std.num.clamp(config.segments, 1u32, 256u32).to_u64()
+}
+
+priv fn segment_length(s: Strand) -> f32 {
+    std.f32.max(finite_or(s.config.length, 0.5), 0.001) / (s.pos.len() - 1u64).to_f32()
+}
+
+priv fn radius_at(config: StrandConfig, t: f32) -> f32 {
+    let taper = std.f32.clamp(finite_or(config.taper, 0.0), 0.0, 0.95)
+    std.f32.max(finite_or(config.radius, 0.03), 0.001) * (1.0 - taper * t)
+}
+
+/// `direction_local` is the rest direction in the anchor's axes, for example down and back.
+pub fn Strand.new(anchor: math.Mat4, direction_local: math.Vec3, config: StrandConfig) -> Strand {
+    let frame = frame_of(anchor) ?? Frame { pos: math.Vec3.ZERO, x: math.Vec3.X, y: math.Vec3.Y, z: math.Vec3.Z }
+    let direction = if direction_local.is_finite() { direction_local.try_normalize() ?? math.Vec3.NEG_Y } else { math.Vec3.NEG_Y }
+    let n = segment_count(config)
+    let s = Strand {
+        config
+        pos: Vec.filled(n + 1u64, frame.pos)
+        vel: Vec.filled(n + 1u64, math.Vec3.ZERO)
+        direction
+        frame
+        anchor_vel: math.Vec3.ZERO
+    }
+    let along = to_world(frame, direction).scale(segment_length(s))
+    for i in 0u64..(n + 1u64) {
+        s.pos[i] = frame.pos.add(along.scale(i.to_f32()))
+    }
+    s
+}
+
+/// Number of joints, one more than the number of segments.
+pub fn Strand.count(s: Strand) -> u32 {
+    s.pos.len().to_u32()
+}
+
+/// World position of joint `i`; 0 is the root. Out-of-range indices give the tip.
+pub fn Strand.point(s: Strand, i: u32) -> math.Vec3 {
+    s.pos[std.num.min(i.to_u64(), s.pos.len() - 1u64)]
+}
+
+priv fn push_out(set: dasp.col.ShapeSet, p: math.Vec3, radius: f32) -> (math.Vec3, bool) {
+    let out = p
+    let hit = false
+    for k in 0u64..set.shapes.len() {
+        let surf = set.shapes[k].surface(out)
+        if surf.dist < radius {
+            out = out.add(surf.normal.scale(radius - surf.dist))
+            hit = true
+        }
+    }
+    (out, hit)
+}
+
+priv fn at_length(from: math.Vec3, p: math.Vec3, len: f32, fallback: math.Vec3) -> math.Vec3 {
+    from.add((p.sub(from).try_normalize() ?? fallback).scale(len))
+}
+
+/// One substep of follow-the-leader: each joint is solved once from the root outwards, which
+/// keeps segment lengths exact however fast the anchor moves.
+priv fn substep(mut s: Strand, set: dasp.col.ShapeSet, root: math.Vec3, rest: math.Vec3, gravity: math.Vec3, wind: math.Vec3, h: f32) {
+    let n = s.pos.len()
+    let seg = segment_length(s)
+    // Damping is measured against the anchor so a running character's tail does not trail forever.
+    let keep = std.f32.exp(-std.f32.max(finite_or(s.config.damping, 1.0), 0.0) * h)
+    let air = std.f32.exp(-std.f32.max(finite_or(s.config.drag, 0.5), 0.0) * h)
+    let stiffness = std.f32.clamp(finite_or(s.config.stiffness, 0.3), 0.0, 1.0)
+    // Implicit-spring blend, so stiffness means the same thing at any frame rate.
+    let hold: f32 = 1.0
+    if stiffness < 1.0 {
+        let hw = std.f32.TAU * 12.0 * stiffness / (1.0 - stiffness) * h
+        hold = hw * hw / (1.0 + hw * hw)
+    }
+    s.pos[0u64] = root
+    s.vel[0u64] = s.anchor_vel
+    let before: Vec<math.Vec3> = s.pos.clone()
+    for i in 1u64..n {
+        let v = s.anchor_vel.add(s.vel[i].add(gravity.scale(h)).sub(s.anchor_vel).scale(keep))
+        v = wind.add(v.sub(wind).scale(air))
+        let p = s.pos[i].add(v.scale(h))
+        let parent = s.pos[i - 1u64]
+        p = p.lerp(parent.add(rest.scale(seg)), hold)
+        let radius = radius_at(s.config, i.to_f32() / (n - 1u64).to_f32())
+        let moved = at_length(parent, p, seg, rest)
+        let correction = moved.sub(p)
+        for _pass in 0u32..PASSES {
+            let (out, hit) = push_out(set, moved, radius)
+            if !hit {
+                break
+            }
+            moved = at_length(parent, out, seg, rest)
+        }
+        s.pos[i] = moved
+        let vel = moved.sub(before[i]).scale(1.0 / h)
+        s.vel[i] = vel
+        if i > 1u64 {
+            s.vel[i - 1u64] = s.vel[i - 1u64].sub(correction.scale(FOLLOW_DAMP / h))
+        }
+    }
+    for i in 1u64..n {
+        let speed_sq = s.vel[i].length_sq()
+        if speed_sq > MAX_SPEED * MAX_SPEED {
+            s.vel[i] = s.vel[i].scale(MAX_SPEED / std.f32.sqrt(speed_sq))
+        }
+    }
+}
+
+/// Moves the strand by `dt`, keeping it out of `set` apart from `skip` (usually the wearer).
+/// Non-finite input leaves it unchanged.
+pub fn Strand.step(mut s: Strand, anchor: math.Mat4, set: dasp.col.ShapeSet, skip: dasp.EntityId, gravity: math.Vec3, wind: math.Vec3, dt: f32) {
+    if !(dt > 0.0) || !std.f32.is_finite(dt) || !gravity.is_finite() || !wind.is_finite() {
+        return
+    }
+    let .Some(frame) = frame_of(anchor) else {
+        return
+    }
+    let step = std.f32.min(dt, MAX_DT)
+    let from = s.frame
+    let moved = frame.pos.sub(from.pos)
+    if moved.length_sq() > TELEPORT * TELEPORT {
+        for i in 0u64..s.pos.len() {
+            s.pos[i] = s.pos[i].add(moved)
+        }
+        from.pos = frame.pos
+    } else {
+        s.anchor_vel = moved.scale(1.0 / dt)
+    }
+    let length = std.f32.max(finite_or(s.config.length, 0.5), 0.001)
+    let reach = length + std.f32.max(finite_or(s.config.radius, 0.03), 0.0) + moved.length()
+    let near = set.near(from.pos, std.f32.min(reach, length + TELEPORT + 1.0), skip)
+    let per_frame = std.num.clamp(s.config.substeps, 1u32, 64u32).to_f32()
+    let substeps = std.num.max(std.f32.ceil(step * 60.0 * per_frame - 0.01).to_u32(), 1u32)
+    let h = step / substeps.to_f32()
+    let rest_from = to_world(from, s.direction)
+    let rest_to = to_world(frame, s.direction)
+    for k in 0u32..substeps {
+        let t = (k + 1u32).to_f32() / substeps.to_f32()
+        let rest = rest_from.lerp(rest_to, t).try_normalize() ?? rest_to
+        substep(mut s, near, from.pos.lerp(frame.pos, t), rest, gravity, wind, h)
+    }
+    s.frame = frame
+}
+
+priv fn segment_direction(s: Strand, i: u64) -> math.Vec3 {
+    s.pos[i + 1u64].sub(s.pos[i]).try_normalize() ?? to_world(s.frame, s.direction)
+}
+
+/// Placement for drawing segment `i`: centred on it with +Y running towards the tip.
+pub fn Strand.segment_transform(s: Strand, i: u32) -> dasp.Transform3D {
+    let at = std.num.min(i.to_u64(), s.pos.len() - 2u64)
+    let mid = s.pos[at].lerp(s.pos[at + 1u64], 0.5)
+    dasp.Transform3D.from_pos_rot(mid, math.Quat.from_rotation_arc(math.Vec3.Y, segment_direction(s, at)))
+}
+
+priv fn tube_vertex(mut vertices: Vec<dasp.Vertex>, pos: math.Vec3, normal: math.Vec3, u: f32, v: f32) {
+    vertices.push(dasp.Vertex { pos, normal, uv: math.Vec2.new(u, v) })
+}
+
+/// Closed tapered tube along the strand, in world space, with `sides` faces around (at least 3).
+/// The vertex and index counts never change, so the result can replace a mesh every frame.
+pub fn Strand.write_tube(s: Strand, sides: u32) -> dasp.Mesh {
+    let around = std.num.clamp(sides, 3u32, 64u32)
+    let joints = s.pos.len()
+    let last = joints - 1u64
+    let vertices: Vec<dasp.Vertex> = []
+    let indices: Vec<u32> = []
+
+    // A side axis fixed in the anchor's space, carried along the chain, keeps the seam from
+    // spinning between frames.
+    let rest = to_world(s.frame, s.direction)
+    let axis = if std.f32.abs(s.direction.x) < 0.9 { s.frame.x } else { s.frame.z }
+    let side = axis.sub(rest.scale(axis.dot(rest))).try_normalize() ?? math.Vec3.X
+    let heading = rest
+    let tangents: Vec<math.Vec3> = []
+    let sides_at: Vec<math.Vec3> = []
+    for i in 0u64..joints {
+        let into = segment_direction(s, if i == 0u64 { 0u64 } else { i - 1u64 })
+        let onward = segment_direction(s, std.num.min(i, last - 1u64))
+        let tangent = into.add(onward).try_normalize() ?? onward
+        side = math.Quat.from_rotation_arc(heading, tangent).mul_vec3(side)
+        side = side.sub(tangent.scale(side.dot(tangent))).try_normalize() ?? side
+        heading = tangent
+        tangents.push(tangent)
+        sides_at.push(side)
+    }
+
+    let ring = around + 1u32
+    for i in 0u64..joints {
+        let t = i.to_f32() / last.to_f32()
+        let other = tangents[i].cross(sides_at[i])
+        for k in 0u32..ring {
+            let u = k.to_f32() / around.to_f32()
+            let (sin, cos) = std.f32.sin_cos((k % around).to_f32() / around.to_f32() * std.f32.TAU)
+            let out = sides_at[i].scale(cos).add(other.scale(sin))
+            tube_vertex(mut vertices, s.pos[i].add(out.scale(radius_at(s.config, t))), out, u, t)
+        }
+    }
+    for i in 0u32..last.to_u32() {
+        for k in 0u32..around {
+            let a = i * ring + k
+            let c = a + ring
+            indices.push(a)
+            indices.push(a + 1u32)
+            indices.push(c)
+            indices.push(a + 1u32)
+            indices.push(c + 1u32)
+            indices.push(c)
+        }
+    }
+
+    // Caps get their own vertices so their flat normals do not bend the sides' shading.
+    for end in [0u64, last] {
+        let tip = end == last
+        let normal = if tip { tangents[end] } else { tangents[end].neg() }
+        let centre = vertices.len().to_u32()
+        tube_vertex(mut vertices, s.pos[end], normal, 0.5, if tip { 1.0 } else { 0.0 })
+        for k in 0u32..ring {
+            let rim = vertices[end * ring.to_u64() + k.to_u64()]
+            tube_vertex(mut vertices, rim.pos, normal, rim.uv.x, rim.uv.y)
+        }
+        for k in 0u32..around {
+            let a = centre + 1u32 + k
+            indices.push(centre)
+            indices.push(if tip { a } else { a + 1u32 })
+            indices.push(if tip { a + 1u32 } else { a })
+        }
+    }
+
+    let bounds = dasp.geom.compute_aabb(vertices.view_of())
+    dasp.Mesh { vertices, indices, bounds }
+}
