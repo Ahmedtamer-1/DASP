@@ -86,7 +86,7 @@ priv fn write_scene(g: Game, mut out: [f32]) -> u64 {
 priv fn event_bits(g: Game) -> u32 {
     let e = g.events
     let bits = 0u32
-    let flags = [e.jumped, e.air_jumped, e.wall_jumped, e.dashed, e.slide_started, e.mantled, e.landed, g.respawned]
+    let flags = [e.jumped, false, e.wall_jumped, e.dashed, e.slide_started, e.mantled, e.landed, g.respawned]
     for i in 0u64..8u64 {
         if flags[i] {
             bits |= 1u32 << i.to_u32()

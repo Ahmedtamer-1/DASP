@@ -81,6 +81,8 @@ test "a bot finishes the route with ordinary moves" {
     while platform(b, 1u64).y < 1.9 {
         toward(mut b, 17.2, -87.2, false, false)
     }
+    // A standing hop is short, so it takes a second one to cross over.
+    hop(mut b, 22.5, -87.2)
     hop(mut b, 22.5, -87.2)
     assert feet(b).x > 19.0
     assert feet(b).y > 2.3

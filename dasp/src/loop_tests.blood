@@ -531,7 +531,7 @@ test "the player runs where the chase camera looks and the camera keeps up" {
     eng.chase = .Some(dasp.cam.ChaseCamera.facing(std.f32.PI * 0.5))
     play(mut eng, dasp.InputState { move_z: 1.0, sprint: true }, 120u32)
     let m = eng.characters[who].mover.feet
-    assert m.x > 14.0
+    assert m.x > 11.0
     assert std.f32.abs(m.z) < 0.1
     let .Some(t) = eng.world.local_transform(eng.characters[who].entity) else {
         assert false

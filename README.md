@@ -68,7 +68,7 @@ This builds what is missing (with [Blood](#quickstart)), serves it on this compu
 | --- | --- |
 | `WASD` / left stick / touch drag | Move |
 | Mouse / right stick / touch drag | Look |
-| `Space` | Jump, air jump, wall jump, climb ledges |
+| `Space` | Jump, wall jump, climb ledges |
 | `Shift` | Sprint |
 | `C` or `Ctrl` | Slide, crouch |
 | `E` or click | Dash |
@@ -121,7 +121,7 @@ She wears the same outfit in the playground. There the skirt catches the wind as
 
 ## Features
 
-- **Momentum movement (`dasp.loco`)** — A kinematic capsule with run, sprint, slide, variable-height jump, air jump, wall run, wall jump, dash, ledge climb, stair stepping, slope limits, coyote time, jump buffering, and moving-platform carry. It reports events and a pose (heading, lean, squash, crouch, stride) for a character model to follow, and AI can drive the same code.
+- **Weighted movement (`dasp.loco`)** — A kinematic capsule with run, sprint, slide, variable-height jump, wall run, wall jump, dash, ledge climb, stair stepping, slope limits, coyote time, jump buffering, and moving-platform carry. It reports events and a pose (heading, lean, squash, crouch, stride) for a character model to follow, and AI can drive the same code.
 - **Real cloth (`dasp.cloth`)** — XPBD simulation of any triangle mesh: stretch, bend, tethers, wind with gusts, friction against every collider, self-collision, and pins that follow entities. Used for capes, flags, and curtains.
 - **Tearing and runs:** `ClothConfig.knit(denier)` gives stretchy fabric from sheer to dense. Threads snap under strain, runs travel along the knit, `grab` pulls a soft tent, and `mend` restores everything at once.
 - **Garments:** `Cloth.step_worn` rests cloth on a moving `Skin`, with `tighten` for hosiery tension, `reinforce` for hems and waistbands, `mend_onto` to lead torn cloth back around a limb, and `place` to put on a drape recorded earlier.

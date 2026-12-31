@@ -42,17 +42,56 @@ priv fn jump_apex(mut m: Mover, set: dasp.col.ShapeSet, hold: u32) -> f32 {
     top - start
 }
 
-test "runs, sprints, and stops quickly" {
+test "takes a few strides to reach speed and to stop" {
     let set = course([])
     let m = at(0.0, 0.0, 0.0)
-    drive(mut m, set, dasp.InputState { move_z: 1.0 }, 30u32)
+    drive(mut m, set, dasp.InputState { move_z: 1.0 }, 12u32)
+    assert m.speed() > 1.2 && m.speed() < 2.6
+    drive(mut m, set, dasp.InputState { move_z: 1.0 }, 50u32)
     assert m.state == MoveState.Ground
-    assert std.f32.abs(m.velocity.z + 6.0) < 0.05
+    assert std.f32.abs(m.velocity.z + 3.9) < 0.05
     assert std.f32.abs(m.feet.y) < 0.01
-    drive(mut m, set, dasp.InputState { move_z: 1.0, sprint: true }, 30u32)
-    assert std.f32.abs(m.speed() - 9.5) < 0.05
-    drive(mut m, set, dasp.InputState {}, 20u32)
+    drive(mut m, set, dasp.InputState { move_z: 1.0, sprint: true }, 20u32)
+    assert m.speed() < 6.9
+    drive(mut m, set, dasp.InputState { move_z: 1.0, sprint: true }, 60u32)
+    assert std.f32.abs(m.speed() - 7.0) < 0.05
+    // Two metres or so to stop from a sprint, not a dead halt.
+    let from = m.feet.z
+    drive(mut m, set, dasp.InputState {}, 60u32)
     assert m.speed() < 0.01
+    assert from - m.feet.z > 1.5 && from - m.feet.z < 2.8
+}
+
+test "a jump cannot be turned around in the air" {
+    let set = course([])
+    let m = at(0.0, 0.0, 0.0)
+    drive(mut m, set, dasp.InputState { move_z: 1.0, sprint: true }, 90u32)
+    drive(mut m, set, dasp.InputState { move_z: 1.0, sprint: true, jump: true }, 2u32)
+    drive(mut m, set, dasp.InputState { move_z: -1.0, jump: true }, 20u32)
+    assert !m.grounded()
+    assert m.velocity.z < -4.0
+}
+
+test "a hard landing costs speed and strength, a small hop does not" {
+    let set = course([])
+    let hop = at(0.0, 0.0, 0.0)
+    let run = dasp.InputState { move_z: 1.0 }
+    drive(mut hop, set, run, 60u32)
+    drive(mut hop, set, dasp.InputState { move_z: 1.0, jump: true }, 70u32)
+    assert hop.grounded()
+    assert hop.recovering < 0.01
+    assert hop.speed() > 3.8
+
+    let fall = at(0.0, 5.0, 0.0)
+    fall.velocity = math.Vec3.new(0.0, 0.0, -6.0)
+    while !fall.grounded() {
+        fall.step(set, dasp.EntityId.INVALID, run, NORTH, DT)
+    }
+    assert fall.recovering > 0.8
+    assert fall.speed() < 3.2
+    drive(mut fall, set, run, 80u32)
+    assert fall.recovering == 0.0
+    assert fall.speed() > 3.8
 }
 
 test "holding jump goes higher than tapping it" {
@@ -61,15 +100,14 @@ test "holding jump goes higher than tapping it" {
     drive(mut m, set, dasp.InputState {}, 5u32)
     let tap = jump_apex(mut m, set, 3u32)
     let held = jump_apex(mut m, set, 60u32)
-    assert held > 1.6 && held < 2.0
-    assert tap < held * 0.65
+    assert held > 0.8 && held < 1.05
+    assert tap < held * 0.8
     assert m.grounded()
 }
 
 test "coyote time and jump buffering forgive bad timing" {
     let set = course([slab(math.Vec3.new(0.0, 1.0, 0.0), math.Vec3.new(2.0, 1.0, 2.0))])
     let m = at(0.0, 2.0, -1.0)
-    m.config.air_jumps = 0u32
     let run = dasp.InputState { move_z: 1.0 }
     while !(m.state is .Air) || m.feet.z > -1.5 {
         m.step(set, dasp.EntityId.INVALID, run, NORTH, DT)
@@ -78,24 +116,24 @@ test "coyote time and jump buffering forgive bad timing" {
     drive(mut m, set, run, 3u32)
     assert drive(mut m, set, dasp.InputState { move_z: 1.0, jump: true }, 1u32).jumped
 
-    let late = at(8.0, 0.35, 0.0)
-    late.config.air_jumps = 0u32
+    let late = at(8.0, 0.22, 0.0)
     drive(mut late, set, dasp.InputState {}, 4u32)
     assert !late.grounded()
     drive(mut late, set, dasp.InputState { jump: true }, 1u32)
     assert drive(mut late, set, dasp.InputState { jump: true }, 8u32).jumped
 }
 
-test "one air jump per flight" {
+test "there is no second jump in the air" {
     let set = course([])
     let m = at(0.0, 0.0, 0.0)
     drive(mut m, set, dasp.InputState {}, 3u32)
     let jump = dasp.InputState { jump: true }
-    assert drive(mut m, set, jump, 10u32).jumped
+    assert drive(mut m, set, jump, 8u32).jumped
     drive(mut m, set, dasp.InputState {}, 2u32)
-    assert drive(mut m, set, jump, 5u32).air_jumped
-    drive(mut m, set, dasp.InputState {}, 2u32)
-    assert !drive(mut m, set, jump, 1u32).air_jumped
+    let rising = m.velocity.y
+    let e = drive(mut m, set, jump, 3u32)
+    assert !e.jumped && !e.wall_jumped
+    assert m.velocity.y < rising
 }
 
 test "climbs stairs smoothly but stops at a wall" {
@@ -110,7 +148,7 @@ test "climbs stairs smoothly but stops at a wall" {
     let m = at(0.0, 0.0, 0.0)
     let run = dasp.InputState { move_z: 1.0 }
     drive(mut m, set, run, 4u32)
-    for _i in 0u32..100u32 {
+    for _i in 0u32..170u32 {
         m.step(set, dasp.EntityId.INVALID, run, NORTH, DT)
         assert m.grounded()
     }
@@ -118,7 +156,7 @@ test "climbs stairs smoothly but stops at a wall" {
     assert m.feet.z > -7.8 && m.feet.z < -7.3
     assert m.speed() < 0.5
     // And back down, without leaving the floor.
-    for _i in 0u32..100u32 {
+    for _i in 0u32..170u32 {
         m.step(set, dasp.EntityId.INVALID, dasp.InputState { move_z: -1.0 }, NORTH, DT)
         assert m.grounded()
     }
@@ -131,13 +169,13 @@ priv fn ramp(deg: f32) -> dasp.col.Shape {
     r
 }
 
-test "walks up gentle slopes at full speed and slips off steep ones" {
+test "walks up gentle slopes a little slower and slips off steep ones" {
     let run = dasp.InputState { move_z: 1.0 }
     let gentle = course([ramp(25.0)])
     let m = at(0.0, 0.0, 2.0)
-    drive(mut m, gentle, run, 90u32)
+    drive(mut m, gentle, run, 180u32)
     assert m.feet.y > 0.85
-    assert m.speed() > 5.9
+    assert m.speed() > 2.6 && m.speed() < 3.4
     assert m.grounded()
     let held = m.feet
     drive(mut m, gentle, dasp.InputState {}, 60u32)
@@ -155,18 +193,18 @@ test "walks up gentle slopes at full speed and slips off steep ones" {
 test "a slide boosts, ducks under a beam, and stays low until there is room" {
     let set = course([slab(math.Vec3.new(0.0, 2.2, -9.0), math.Vec3.new(3.0, 1.0, 2.0))])
     let m = at(0.0, 0.0, 0.0)
-    drive(mut m, set, dasp.InputState { move_z: 1.0, sprint: true }, 35u32)
+    drive(mut m, set, dasp.InputState { move_z: 1.0, sprint: true }, 45u32)
     let before = m.speed()
     let duck = dasp.InputState { move_z: 1.0, sprint: true, crouch: true }
     assert drive(mut m, set, duck, 1u32).slide_started
-    assert m.speed() > before + 2.0
+    assert m.speed() > before + 0.5
     while m.feet.z > -9.0 {
         m.step(set, dasp.EntityId.INVALID, duck, NORTH, DT)
         assert m.speed() > 0.5
     }
     drive(mut m, set, dasp.InputState {}, 30u32)
     assert m.height() < 1.1
-    drive(mut m, set, dasp.InputState { move_z: 1.0 }, 60u32)
+    drive(mut m, set, dasp.InputState { move_z: 1.0 }, 140u32)
     assert m.feet.z < -11.4
     assert m.height() > 1.7
 }
@@ -197,7 +235,7 @@ test "wall run carries along a wall and wall jump leaves it" {
     let set = course([slab(math.Vec3.new(1.0, 5.0, -20.0), math.Vec3.new(0.5, 5.0, 25.0))])
     let m = at(0.05, 0.0, 0.0)
     let run = dasp.InputState { move_z: 1.0, move_x: 0.2, sprint: true }
-    drive(mut m, set, run, 30u32)
+    drive(mut m, set, run, 60u32)
     let hop = run
     hop.jump = true
     drive(mut m, set, hop, 20u32)
@@ -205,11 +243,11 @@ test "wall run carries along a wall and wall jump leaves it" {
     let z = m.feet.z
     drive(mut m, set, run, 25u32)
     assert m.state == MoveState.WallRun
-    assert z - m.feet.z > 3.0
+    assert z - m.feet.z > 2.5
     assert m.pose.lean.x < -0.1
     assert drive(mut m, set, hop, 1u32).wall_jumped
     assert m.velocity.x < -5.0
-    assert m.velocity.z < -5.0
+    assert m.velocity.z < -4.5
     // It ends by itself: no endless wall running.
     drive(mut m, set, dasp.InputState { move_x: 1.0, move_z: 1.0 }, 200u32)
     assert m.grounded()
@@ -220,10 +258,29 @@ test "mantles onto a ledge that is too high to step on" {
     let m = at(0.0, 0.0, -1.0)
     drive(mut m, set, dasp.InputState { move_z: 1.0 }, 20u32)
     assert m.feet.y < 0.01
-    let e = drive(mut m, set, dasp.InputState { move_z: 1.0, jump: true }, 40u32)
+    let e = drive(mut m, set, dasp.InputState { move_z: 1.0, jump: true }, 30u32)
     assert e.mantled
+    // Pulling up two metres takes a moment.
+    assert m.climb().is_some()
+    drive(mut m, set, dasp.InputState { move_z: 1.0 }, 50u32)
+    assert m.climb().is_none()
     assert std.f32.abs(m.feet.y - 2.0) < 0.02
     assert m.grounded()
+}
+
+test "climbs onto a platform that is moving away" {
+    let lift = slab(math.Vec3.new(0.0, 0.5, -3.0), math.Vec3.new(2.0, 1.0, 1.5))
+    lift.velocity = math.Vec3.new(0.4, 0.9, 0.0)
+    let m = at(0.0, 0.0, -0.6)
+    let climbed = false
+    for i in 0u32..100u32 {
+        lift.pos = lift.pos.add(lift.velocity.scale(DT))
+        m.step(course([lift.clone()]), dasp.EntityId.INVALID, dasp.InputState { move_z: if i < 40u32 { 1.0 } else { 0.0 }, jump: i > 2u32 }, NORTH, DT)
+        climbed = climbed || m.events.mantled
+    }
+    assert climbed
+    assert m.grounded()
+    assert std.f32.abs(m.feet.y - lift.pos.y - 1.0) < 0.05
 }
 
 test "rides moving platforms and keeps their speed when jumping" {
@@ -235,7 +292,8 @@ test "rides moving platforms and keeps their speed when jumping" {
         m.step(course([lift.clone()]), dasp.EntityId.INVALID, dasp.InputState {}, NORTH, DT)
     }
     assert m.grounded()
-    assert std.f32.abs(m.feet.x - lift.pos.x) < 0.15
+    // The platform started at full speed, so the feet slipped a little before catching up.
+    assert std.f32.abs(m.feet.x - lift.pos.x) < 0.45
     assert std.f32.abs(m.feet.y - lift.pos.y - 0.5) < 0.04
     assert m.speed() < 0.05
     m.step(course([lift.clone()]), dasp.EntityId.INVALID, dasp.InputState { jump: true }, NORTH, DT)
@@ -260,6 +318,6 @@ test "pushes dynamic bodies and reports hard landings" {
     let fall = at(5.0, 6.0, 0.0)
     let e = drive(mut fall, course([]), dasp.InputState {}, 80u32)
     assert e.landed
-    assert e.landing_speed > 15.0
+    assert e.landing_speed > 12.0
     assert std.f32.abs(fall.pose.squash - 1.0) < 0.2
 }
