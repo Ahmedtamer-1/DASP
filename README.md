@@ -85,7 +85,7 @@ python3 -m http.server -d play/web/dist
 
 The garments are cut from the body in `play/web/f.bin` by [`wardrobe.py`](tools/characters/scripts/wardrobe.py); rerun it after rebaking her. `node play/web/verify_wardrobe.cjs` runs them through the built WebAssembly file: standing, walking, tearing, and mending.
 
-She wears the same outfit in the playground. There the skirt is simulated and catches the wind as she runs, while the tights follow her legs without being solved, since nothing in the game pulls at them. `node play/web/verify_outfit.cjs` checks it at running, falling, and dashing speeds.
+She wears the same outfit in the playground. There the skirt catches the wind as she runs, sliding scrapes holes in the tights, and a hard landing splits a knee. Runs then travel from the damage, and `R` starts over in whole tights. Tights are simulated only once they are torn. `node play/web/verify_outfit.cjs` checks it all at running, falling, and dashing speeds.
 
 ---
 

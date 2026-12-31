@@ -1568,6 +1568,30 @@ pub fn Cloth.mend_onto(mut c: Cloth, skin: Skin) {
     }
 }
 
+/// Lays a garment cut from this very skin straight onto its pose, at rest: particle `i` goes to
+/// point `i`. Snapped threads stay snapped. Use it when the body has moved on without the cloth.
+pub fn Cloth.settle_onto(mut c: Cloth, skin: Skin) {
+    if skin.at.len() != c.pos.len() {
+        return
+    }
+    for i in 0u64..c.pos.len() {
+        c.pos[i] = skin.at[i].add(skin.normals[i].scale(c.config.thickness))
+        c.prev[i] = c.pos[i]
+        c.vel[i] = math.Vec3.ZERO
+        c.air[i] = math.Vec3.ZERO
+    }
+    for k in 0u64..c.pins.len() {
+        let at = c.pos[c.pins[k].particle.to_u64()]
+        c.pins[k].from = at
+        c.pins[k].to = at
+    }
+    c.under = []
+    c.strays = []
+    c.grips = []
+    c.mending = 0.0
+    c.homing = false
+}
+
 /// Number of snapped threads.
 pub fn Cloth.torn_count(c: Cloth) -> u64 {
     c.snapped.len()
@@ -1629,14 +1653,25 @@ pub fn Cloth.live_indices(c: Cloth) -> Vec<u32> {
 /// Two stubs per snapped thread: where each hangs on, and the direction it points in, about a
 /// third of the thread long.
 pub fn Cloth.loose_ends(c: Cloth) -> Vec<(math.Vec3, math.Vec3)> {
+    c.loose_ends_on(Skin.none(), 0.0)
+}
+
+/// `Cloth.loose_ends` for a garment cut from this very skin, without those that have come off and
+/// are farther than `reach` from where they belong.
+pub fn Cloth.loose_ends_on(c: Cloth, skin: Skin, reach: f32) -> Vec<(math.Vec3, math.Vec3)> {
+    let all = skin.at.len() != c.pos.len()
     let out: Vec<(math.Vec3, math.Vec3)> = Vec.with_capacity(c.snapped.len() * 2u64)
     for k in c.snapped {
         let l = c.links[k.to_u64()]
         let a = c.pos[l.a.to_u64()]
         let b = c.pos[l.b.to_u64()]
         let stub = (b.sub(a).try_normalize() ?? c.normals[l.a.to_u64()]).scale(l.rest / 3.0)
-        out.push((a, stub))
-        out.push((b, stub.neg()))
+        if all || a.distance(skin.at[l.a.to_u64()]) <= reach {
+            out.push((a, stub))
+        }
+        if all || b.distance(skin.at[l.b.to_u64()]) <= reach {
+            out.push((b, stub.neg()))
+        }
     }
     out
 }

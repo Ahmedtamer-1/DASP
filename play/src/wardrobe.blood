@@ -15,6 +15,8 @@ priv const FIT_TOE: f32 = -0.10
 priv const FIT_GRAB: f32 = 0.035
 /// Leg swing in radians at a gait of 1, and the joints it turns about.
 priv const FIT_SWING: f32 = 0.51
+/// Knit this far from where it belongs has come off.
+pub const FIT_SCRAP: f32 = 0.08
 priv const HIP_Y: f32 = -0.035
 priv const HIP_Z: f32 = 0.035
 priv const ANKLE_Y: f32 = -0.80
@@ -37,6 +39,8 @@ pub struct Fitting {
     /// Where the skirt and the legs were one step ago, for `wear`.
     priv skirt_was: Vec<math.Vec3> = []
     priv gait_was: f32 = 0.0
+    priv tights_was: Vec<math.Vec3> = []
+    priv dice: u32 = 7u32
 }
 
 @derive(Copy)
@@ -239,13 +243,17 @@ priv fn pose_legs(mut f: Fitting, gait: f32, rate: f32, dt: f32) -> Vec<math.Vec
     pose
 }
 
-priv fn fit_step(mut f: Fitting, input: FitInput, dt: f32) {
-    let pose = pose_legs(mut f, input.gait, 8.0, dt)
+priv fn pin_toes(mut f: Fitting, pose: Vec<math.Vec3>) {
     for i in 0u64..pose.len() {
         if in_toe(f.shape[i]) {
             f.tights.move_pin(i.to_u32(), pose[i])
         }
     }
+}
+
+priv fn fit_step(mut f: Fitting, input: FitInput, dt: f32) {
+    let pose = pose_legs(mut f, input.gait, 8.0, dt)
+    pin_toes(mut f, pose)
     f.skin.pose(pose)
     fit_tool(mut f, input)
     let height = FIT_FLOOR + floor_rise(f.gait)
@@ -269,16 +277,16 @@ pub fn Fitting.update(mut f: Fitting, input: FitInput, dt: f32) {
     f.left_over = std.f32.min(f.left_over, STEP)
 }
 
-priv fn skirt_points(f: Fitting) -> Vec<math.Vec3> {
-    let at: Vec<math.Vec3> = Vec.with_capacity(f.skirt.particle_count())
-    for i in 0u64..f.skirt.particle_count() {
-        at.push(f.skirt.position(i.to_u32()))
+priv fn points_of(c: dasp.cloth.Cloth) -> Vec<math.Vec3> {
+    let at: Vec<math.Vec3> = Vec.with_capacity(c.particle_count())
+    for i in 0u64..c.particle_count() {
+        at.push(c.position(i.to_u32()))
     }
     at
 }
 
-/// Advances the outfit by one display frame during play. Nothing pulls at it there, so the tights
-/// simply follow the legs and only the skirt is simulated. `wind` is the air passing the body, in
+/// Advances the outfit by one display frame during play. Whole tights simply follow the legs, and are
+/// simulated from the first `rip` on. The skirt always is. `wind` is the air passing the body, in
 /// its own axes. It is capped so that falling or dashing does not turn the skirt inside out, and
 /// running never tears it.
 pub fn Fitting.wear(mut f: Fitting, gait: f32, wind: math.Vec3, dt: f32) {
@@ -288,12 +296,23 @@ pub fn Fitting.wear(mut f: Fitting, gait: f32, wind: math.Vec3, dt: f32) {
     f.left_over += std.f32.clamp(dt, 0.0, 0.1)
     let steps = 0u32
     while f.left_over >= STEP && steps < 2u32 {
-        f.skirt_was = skirt_points(f)
+        f.skirt_was = points_of(f.skirt)
+        let torn = f.is_ripped()
+        if torn {
+            f.tights_was = points_of(f.tights)
+        }
         f.gait_was = f.gait
         let pose = pose_legs(mut f, gait, 12.0, STEP)
+        if torn {
+            pin_toes(mut f, pose)
+        }
         f.skin.pose(pose)
-        let ground = fit_ground(FIT_FLOOR + floor_rise(f.gait))
-        f.skirt.step_worn(f.skin, ground, math.Vec3.new(0.0, -9.81, 0.0), air, STEP)
+        let height = FIT_FLOOR + floor_rise(f.gait)
+        let gravity = math.Vec3.new(0.0, -9.81, 0.0)
+        if torn {
+            f.tights.step_worn(f.skin, fit_ground(height - 0.012), gravity, math.Vec3.ZERO, STEP)
+        }
+        f.skirt.step_worn(f.skin, fit_ground(height), gravity, air, STEP)
         f.left_over -= STEP
         steps += 1u32
     }
@@ -309,4 +328,51 @@ pub fn Fitting.worn_gait(f: Fitting) -> f32 {
 pub fn Fitting.worn_skirt(f: Fitting, i: u32) -> math.Vec3 {
     let now = f.skirt.position(i)
     if i.to_u64() < f.skirt_was.len() { f.skirt_was[i.to_u64()].lerp(now, f.left_over / STEP) } else { now }
+}
+
+/// Where to draw a point of ripped tights, between the last two steps of `wear`.
+pub fn Fitting.worn_tights(f: Fitting, i: u32) -> math.Vec3 {
+    let now = f.tights.position(i)
+    if i.to_u64() < f.tights_was.len() { f.tights_was[i.to_u64()].lerp(now, f.left_over / STEP) } else { now }
+}
+
+/// Whether a point of the tights has come off the leg. The game does not draw such scraps, because
+/// they would travel along with the body.
+pub fn Fitting.is_scrap(f: Fitting, i: u32) -> bool {
+    f.tights.position(i).distance(f.skin.point(i)) > FIT_SCRAP
+}
+
+pub fn Fitting.is_ripped(f: Fitting) -> bool {
+    f.tights.torn_count() > 0u64
+}
+
+/// Tears the tights in play and returns how many threads that snapped. A slide scrapes the side and
+/// back of a leg; a hard landing splits a knee. `size` is the radius of the hole.
+pub fn Fitting.rip(mut f: Fitting, slide: bool, size: f32) -> u32 {
+    if !f.is_ripped() {
+        f.tights.settle_onto(f.skin)
+        f.tights_was = []
+    }
+    // One of the points on that part of a leg, picked by a small random generator.
+    let spots: Vec<u32> = []
+    for i in 0u64..f.shape.len() {
+        let p = f.shape[i]
+        let fits = if slide { p.y > -0.70 && p.y < -0.34 && p.z > 0.06 } else { p.y > -0.46 && p.y < -0.36 && p.z < 0.015 }
+        if fits {
+            spots.push(i.to_u32())
+        }
+    }
+    if spots.is_empty() {
+        return 0u32
+    }
+    f.dice = (f.dice * 4005u32 + 2531u32) % 65521u32
+    let at = spots[f.dice.to_u64() % spots.len()]
+    f.tights.snag(f.tights.position(at), std.f32.clamp(size, 0.004, 0.03))
+}
+
+/// Back into whole tights at once, for a new run.
+pub fn Fitting.freshen(mut f: Fitting) {
+    f.tights.mend()
+    f.tights.settle_onto(f.skin)
+    f.tights_was = []
 }

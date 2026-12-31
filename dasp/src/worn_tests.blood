@@ -120,3 +120,25 @@ test "reinforced threads do not snag, snap, or let a run through" {
         assert rest_middle(c, k).y < 0.1
     }
 }
+
+test "a torn stocking settles onto a leg that moved on without it" {
+    let (c, skin) = stocking()?
+    wear(mut c, mut skin, 40u32)
+    assert c.snag(math.Vec3.new(LEG, 0.0, 0.0), 0.012) > 0u32
+    let torn = c.torn_count()
+    let pose: Vec<math.Vec3> = []
+    for v in tube().vertices {
+        pose.push(v.pos.add(math.Vec3.new(0.0, 0.0, 0.6)))
+    }
+    skin.pose(pose)
+    c.settle_onto(skin)
+    assert c.torn_count() == torn
+    for i in 0u32..skin.len().to_u32() {
+        assert c.position(i).distance(skin.point(i)) < 0.002
+    }
+    // It was moved, not thrown: it stays on the leg instead of flying off.
+    wear(mut c, mut skin, 30u32)
+    for i in 0u32..ROUND {
+        assert c.position(i).distance(skin.point(i)) < 0.002
+    }
+}

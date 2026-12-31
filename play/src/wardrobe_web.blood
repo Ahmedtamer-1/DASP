@@ -3,6 +3,7 @@ namespace dasp_play
 
 priv const FIT_HEADER: u64 = 32u64
 priv const FIT_MAX_ENDS: u64 = 1500u64
+priv const WEAR_HEADER: u64 = 8u64
 
 /// Reads vertices of 8 floats (position, normal, knit coordinate) as packed by `wardrobe.py`.
 priv fn read_mesh(verts: [f32], indices: [u32]) -> dasp.Mesh {
@@ -157,9 +158,16 @@ pub fn fit_free(fit: u64) {
     let _ = std.hot.try_box_drop<Fitting>(fit)
 }
 
-/// Runs one display frame of the outfit in the game, `play/web/index.html`. Writes the leg swing to
-/// draw, how far that lowers the hips, the skirt's snapped threads, then position and normal per
-/// vertex of the skirt.
+/// Floats needed by `fit_wear`.
+@export("fit_wear_size")
+pub fn fit_wear_size(fit: u64) -> u32 {
+    std.hot.try_with_box<Fitting, u32>(fit) { f => (WEAR_HEADER + f.skirt.vertex_count() * 6u64 + f.tights.vertex_count() * 8u64 + FIT_MAX_ENDS * 6u64).to_u32() } ?? 0u32
+}
+
+/// Runs one display frame of the outfit in the game, `play/web/index.html`. Header: the leg swing to
+/// draw, how far that lowers the hips, snapped threads in the skirt and in the tights, damage version
+/// of the tights, loose end count. Then position and normal per vertex of the skirt. Once the tights
+/// are ripped, 8 floats per vertex of them as in `fit_frame`, and 6 per loose end.
 @export("fit_wear")
 pub fn fit_wear(fit: u64, dt: f32, gait: f32, wind_x: f32, wind_y: f32, wind_z: f32, mut out: [f32]) -> u32 {
     let .Some(f) = std.hot.try_box_take<Fitting>(fit) else {
@@ -167,14 +175,51 @@ pub fn fit_wear(fit: u64, dt: f32, gait: f32, wind_x: f32, wind_y: f32, wind_z: 
     }
     f.wear(gait, math.Vec3.new(wind_x, wind_y, wind_z), dt)
     let p = Pen { at: 0u64 }
+    let ripped = f.is_ripped()
+    let ends = if ripped { f.tights.loose_ends_on(f.skin, FIT_SCRAP) } else { [] }
+    let count = if ends.len() > FIT_MAX_ENDS { FIT_MAX_ENDS } else { ends.len() }
     put(mut p, mut out, f.worn_gait())
     put(mut p, mut out, floor_rise(f.worn_gait()))
     put(mut p, mut out, f.skirt.torn_count().to_f32())
+    put(mut p, mut out, f.tights.torn_count().to_f32())
+    put(mut p, mut out, f.tights.damage_version().to_f32())
+    put(mut p, mut out, count.to_f32())
+    p.at = WEAR_HEADER
     for v in 0u64..f.skirt.vertex_count() {
         let i = f.skirt.particle_of(v.to_u32())
         put3(mut p, mut out, f.worn_skirt(i))
         put3(mut p, mut out, f.skirt.normal(i))
     }
+    if ripped {
+        for v in 0u64..f.tights.vertex_count() {
+            let i = f.tights.particle_of(v.to_u32())
+            put3(mut p, mut out, f.worn_tights(i))
+            put3(mut p, mut out, f.tights.normal(i))
+            put(mut p, mut out, f.tights.strain_at(v.to_u32()))
+            // Scraps are marked with more damage than there can be.
+            put(mut p, mut out, if f.is_scrap(i) { 9.0 } else { f.tights.damage_at(v.to_u32()) })
+        }
+        for i in 0u64..count {
+            let (anchor, dir) = ends[i]
+            put3(mut p, mut out, anchor)
+            put3(mut p, mut out, dir)
+        }
+    }
     let _ = std.hot.try_box_put<Fitting>(fit, f)
     p.at.to_u32()
+}
+
+/// Rips the tights during play: by a slide, or else by a hard landing. Returns the threads snapped.
+@export("fit_rip")
+pub fn fit_rip(fit: u64, slide: bool, size: f32) -> u32 {
+    std.hot.try_with_box_mut<Fitting, u32>(fit) { f => f.rip(slide, size) } ?? 0u32
+}
+
+/// Whole tights again, at once.
+@export("fit_freshen")
+pub fn fit_freshen(fit: u64) {
+    let _ = std.hot.try_with_box_mut<Fitting, bool>(fit) { f =>
+        f.freshen()
+        true
+    }
 }
