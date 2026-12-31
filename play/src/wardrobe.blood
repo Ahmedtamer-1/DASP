@@ -13,6 +13,11 @@ priv const FIT_FOOT: f32 = -0.80
 /// Ahead of this line is the toe cap, which stays put on the toes.
 priv const FIT_TOE: f32 = -0.10
 priv const FIT_GRAB: f32 = 0.035
+/// Leg swing in radians at a gait of 1, and the joints it turns about.
+priv const FIT_SWING: f32 = 0.51
+priv const HIP_Y: f32 = -0.035
+priv const HIP_Z: f32 = 0.035
+priv const ANKLE_Y: f32 = -0.80
 
 pub struct Fitting {
     pub tights: dasp.cloth.Cloth
@@ -44,14 +49,23 @@ priv fn smooth(lo: f32, hi: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Swings a leg point about the hip. `deform` in `play/web/wardrobe.html` does the same to the body.
-pub fn swing_leg(p: math.Vec3, gait: f32) -> math.Vec3 {
-    let side = std.f32.clamp(p.x / 0.03, -1.0, 1.0)
-    let a = side * gait * 0.51 * (1.0 - smooth(-0.23, 0.03, p.y))
+priv fn turn_x(p: math.Vec3, y0: f32, z0: f32, a: f32) -> math.Vec3 {
     let c = std.f32.cos(a)
     let s = std.f32.sin(a)
-    let y = p.y + 0.035
-    math.Vec3.new(p.x, c * y - s * p.z - 0.035, s * y + c * p.z)
+    math.Vec3.new(p.x, c * (p.y - y0) - s * (p.z - z0) + y0, s * (p.y - y0) + c * (p.z - z0) + z0)
+}
+
+/// Swings a leg point about the hip and turns the foot back at the ankle, so the sole stays level.
+/// The vertex shader in `play/web/wardrobe.html` does the same to the body.
+pub fn swing_leg(p: math.Vec3, gait: f32) -> math.Vec3 {
+    let a = std.f32.clamp(p.x / 0.03, -1.0, 1.0) * gait * FIT_SWING
+    let foot = 1.0 - smooth(-0.85, -0.76, p.y + 0.6 * std.f32.min(p.z, 0.0))
+    turn_x(turn_x(p, ANKLE_Y, HIP_Z, -a * foot), HIP_Y, HIP_Z, a * (1.0 - smooth(-0.23, 0.03, p.y)))
+}
+
+/// How much closer to the hips the floor is while the legs are apart.
+pub fn floor_rise(gait: f32) -> f32 {
+    (HIP_Y - ANKLE_Y) * (1.0 - std.f32.cos(gait * FIT_SWING))
 }
 
 priv fn in_toe(p: math.Vec3) -> bool {
@@ -61,7 +75,7 @@ priv fn in_toe(p: math.Vec3) -> bool {
 priv fn make_tights(mesh: dasp.Mesh, denier: f32) -> dasp.cloth.Cloth fails { dasp.DaspError } {
     let config = dasp.cloth.ClothConfig.knit(denier)
     config.wale = math.Vec3.Y
-    config.thickness = 0.0012
+    config.thickness = 0.0006
     config.friction = 0.5
     config.damping = 3.0
     config.drag = 0.0
@@ -225,9 +239,10 @@ priv fn fit_step(mut f: Fitting, input: FitInput, dt: f32) {
     }
     f.skin.pose(pose)
     fit_tool(mut f, input)
-    let ground = fit_ground(FIT_FLOOR)
+    let height = FIT_FLOOR + floor_rise(f.gait)
+    let ground = fit_ground(height)
     let gravity = math.Vec3.new(0.0, -9.81, 0.0)
-    f.tights.step_worn(f.skin, fit_ground(FIT_FLOOR - 0.012), gravity, math.Vec3.ZERO, dt)
+    f.tights.step_worn(f.skin, fit_ground(height - 0.012), gravity, math.Vec3.ZERO, dt)
     if f.skirt_on {
         f.skirt.step_worn(f.skin, ground, gravity, math.Vec3.ZERO, dt)
     }

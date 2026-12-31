@@ -28,7 +28,7 @@ priv fn put_cloth(mut p: Pen, mut out: [f32], c: dasp.cloth.Cloth) {
 }
 
 /// Header: view-projection * 16, eye * 3, gait, tights and skirt damage versions, snapped threads in
-/// each, engaged, loose end count. Then 8 floats per vertex of the tights and of the skirt
+/// each, engaged, loose end count, floor rise. Then 8 floats per vertex of the tights and of the skirt
 /// (position, normal, strain, damage), then 6 per loose end of the tights.
 priv fn write_fit(f: Fitting, cam: dasp.cam.Camera, mut out: [f32]) -> u64 {
     let p = Pen { at: 0u64 }
@@ -43,6 +43,7 @@ priv fn write_fit(f: Fitting, cam: dasp.cam.Camera, mut out: [f32]) -> u64 {
     put(mut p, mut out, f.skirt.torn_count().to_f32())
     put(mut p, mut out, if f.engaged { 1.0 } else { 0.0 })
     put(mut p, mut out, count.to_f32())
+    put(mut p, mut out, floor_rise(f.gait))
     p.at = FIT_HEADER
     put_cloth(mut p, mut out, f.tights)
     put_cloth(mut p, mut out, f.skirt)
@@ -80,6 +81,12 @@ pub fn fit_frame_size(fit: u64) -> u32 {
     std.hot.try_with_box<Fitting, u32>(fit) { f => (FIT_HEADER + (f.tights.vertex_count() + f.skirt.vertex_count()) * 8u64 + FIT_MAX_ENDS * 6u64).to_u32() } ?? 0u32
 }
 
+/// The simulation stays with the hips, so the camera rides on the floor and the body seems to dip.
+priv fn fit_camera(f: Fitting, aspect: f32, yaw: f32, pitch: f32, distance: f32, height: f32) -> dasp.cam.Camera {
+    let orbit = dasp.cam.OrbitController { target: math.Vec3.new(0.0, height + floor_rise(f.gait), 0.02), yaw, pitch, distance }
+    orbit.to_camera(30.0, aspect, 0.05, 30.0)
+}
+
 /// Runs one display frame. The camera orbits a point `height` above the origin; `x` and `y` are the
 /// pointer in `-1..1`, and `gait` is the wanted leg swing in `-1..1`.
 @export("fit_frame")
@@ -87,10 +94,8 @@ pub fn fit_frame(fit: u64, dt: f32, aspect: f32, yaw: f32, pitch: f32, distance:
     let .Some(f) = std.hot.try_box_take<Fitting>(fit) else {
         return 0u32
     }
-    let orbit = dasp.cam.OrbitController { target: math.Vec3.new(0.0, height, 0.02), yaw, pitch, distance }
-    let cam = orbit.to_camera(30.0, aspect, 0.05, 30.0)
-    f.update(FitInput { ray: cam.screen_ray(x, y), down, snag, gait }, dt)
-    let n = write_fit(f, cam, mut out)
+    f.update(FitInput { ray: fit_camera(f, aspect, yaw, pitch, distance, height).screen_ray(x, y), down, snag, gait }, dt)
+    let n = write_fit(f, fit_camera(f, aspect, yaw, pitch, distance, height), mut out)
     let _ = std.hot.try_box_put<Fitting>(fit, f)
     n.to_u32()
 }

@@ -20,8 +20,8 @@ COLS = OUTER + INNER
 JOIN, LEG_TOP = -.030, -.115      # Heights where the legs meet, and where they are plain tubes.
 WAIST = .095
 ANKLE = -.775
-PIVOT = np.array([-.800, -.040])  # (y, z) in front of the ankle; sections swing around it at the heel.
-GAP = .0022
+PIVOT = np.array([-.765, -.075])  # (y, z) in front of the ankle; sections swing around it at the heel.
+GAP = .0012                       # From skin to knit. The simulation adds its own thickness.
 
 
 def load(path):
@@ -62,11 +62,10 @@ def hull(points):
     return np.stack([np.interp(at, s, q[:, k]) for k in (0, 1)], 1)
 
 
-def ring(points, side, count=COLS, grow=0):
+def ring(points, side, count=COLS):
     """Even samples around a section given as (x, back). They run outward from the inner front."""
     q = hull(points * [side, 1])
     c = q.mean(0)
-    q = q + grow * (q - c) / np.linalg.norm(q - c, axis=1, keepdims=True)
     # The gusset columns are centred on the inside of the leg.
     a = np.arctan2(q[:, 1] - c[1], q[:, 0] - c[0])
     first = np.argmin(np.abs(np.exp(1j * a) - np.exp(-1j * np.pi * OUTER / count)))
@@ -100,6 +99,56 @@ class Body:
         return q + self.n[i[:, 0]] * np.maximum(gap - d, 0)[:, None]
 
 
+def closest(q, p, t, n):
+    """Closest points of a mesh to `q`, with the vertex normals `n` blended across each triangle."""
+    a, b, c = p[t].transpose(1, 0, 2)
+    _, near = cKDTree((a + b + c) / 3).query(q, min(24, len(t)))
+    best = np.full(len(q), np.inf)
+    at, out = np.zeros_like(q), np.zeros_like(q)
+    for k in near.T:
+        A, u, v = a[k], b[k] - a[k], c[k] - a[k]
+        w = q - A
+        dot = lambda x, y: np.einsum('ij,ij->i', x, y)
+        uu, uv, vv, wu, wv = dot(u, u), dot(u, v), dot(v, v), dot(w, u), dot(w, v)
+        det = np.maximum(uu * vv - uv * uv, 1e-18)
+        s, r = (vv * wu - uv * wv) / det, (uu * wv - uv * wu) / det
+        inside = (s >= 0) & (r >= 0) & (s + r <= 1)
+        # Inside the triangle, or on the nearest of its three edges.
+        e1, e2 = np.clip(wu / np.maximum(uu, 1e-18), 0, 1), np.clip(wv / np.maximum(vv, 1e-18), 0, 1)
+        g = v - u
+        e3 = np.clip(dot(w - u, g) / np.maximum(dot(g, g), 1e-18), 0, 1)
+        for S, R, ok in ((s, r, inside), (e1, 0 * e1, ~inside), (0 * e2, e2, ~inside), (1 - e3, e3, ~inside)):
+            x = A + u * S[:, None] + v * R[:, None]
+            d = np.where(ok, np.linalg.norm(q - x, axis=1), np.inf)
+            m = d < best
+            best[m], at[m] = d[m], x[m]
+            f = n[t[k]]
+            out[m] = (f[:, 0] * (1 - S - R)[:, None] + f[:, 1] * S[:, None] + f[:, 2] * R[:, None])[m]
+    return at, out / np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-12)
+
+
+class Sock:
+    """Convex cover of the front of a foot, so knit spans the toes instead of going between them."""
+    def __init__(self, foot):
+        q = foot[foot[:, 2] < PIVOT[1] + .03]
+        h = ConvexHull(q)
+        t = h.simplices.copy()
+        flip = np.einsum('ij,ij->i', np.cross(q[t[:, 1]] - q[t[:, 0]], q[t[:, 2]] - q[t[:, 0]]), h.equations[:, :3]) < 0
+        t[flip] = t[flip, ::-1]
+        # Split the large flat facets so blended normals stay close to them.
+        for _ in range(3):
+            e, i = np.unique(np.sort(np.r_[t[:, :2], t[:, 1:], t[:, ::2]], axis=1), axis=0, return_inverse=True)
+            x, y, z = i.reshape(3, -1) + len(q)
+            q = np.r_[q, q[e].mean(1)]
+            t = np.r_[np.c_[t[:, 0], x, z], np.c_[t[:, 1], y, x], np.c_[t[:, 2], z, y], np.c_[x, y, z]]
+        self.p, self.t, self.n = q, t, normals(q, t)
+
+
+def fade(lo, hi, x):
+    x = np.clip((x - lo) / (hi - lo), 0, 1)
+    return (x * x * (3 - 2 * x))[:, None]
+
+
 def leg_rings(body, side):
     """Sections of one leg from thigh to toe."""
     t = body.t[(body.p[body.t][:, :, 0] * side).min(1) > 0]
@@ -112,7 +161,7 @@ def leg_rings(body, side):
     low = t[p[t][:, :, 1].max(1) < -.6]
     y0, z0 = PIVOT
     # Ease from the plane at the ankle to the one through the pivot while turning to the instep.
-    for a in np.linspace(0, np.pi / 2, 12)[1:]:
+    for a in np.linspace(0, np.pi / 2, 24)[1:]:
         up, back = np.cos(a), np.sin(a)
         drop = (ANKLE - y0) * (1 - a / (np.pi / 2))
         field = (p[:, 1] - y0 - drop) * up + (p[:, 2] - z0) * back
@@ -121,17 +170,14 @@ def leg_rings(body, side):
         s, r = s[r > 0], r[r > 0]
         q = ring(np.c_[s[:, 0], r], side)
         rings.append(np.c_[q[:, 0], y0 + drop - q[:, 1] * back, z0 + q[:, 1] * up])
-    foot = p[np.unique(low)]
-    tip = foot[:, 2].min()
-    for z in np.linspace(z0, tip - .001, 11)[1:]:
-        # Everything ahead of the section counts, so the toe closes smoothly over the toes.
-        near = max(z, tip + .012)
-        ahead = np.r_[section(p, low, p[:, 2] - near), foot[foot[:, 2] < near]]
-        q = ring(np.c_[ahead[:, 0], -ahead[:, 1]], side, grow=.0042 * min((z0 - z) / .05, 1))
+    sock = Sock(p[np.unique(low)])
+    tip = sock.p[:, 2].min()
+    # Sections crowd towards the tip, where the sock curves inwards fastest.
+    for k in np.linspace(0, 1, 12)[1:]:
+        z = z0 + (tip + .0035 - z0) * np.sin(k * np.pi / 2)
+        h = section(sock.p, sock.t, sock.p[:, 2] - z)
+        q = ring(np.c_[h[:, 0], -h[:, 1]], side)
         rings.append(np.c_[q[:, 0], -q[:, 1], np.full(COLS, z)])
-    last = rings[-1]
-    c = last.mean(0)
-    rings.append(c + (last - c) * .6 + [0, 0, -.004])
     return rings
 
 
@@ -175,7 +221,7 @@ def tights(body):
         for r, q in enumerate(rings):
             for c in range(COLS):
                 add((side, r, c), q[c])
-        add((side, 'toe'), rings[-1].mean(0) + [0, 0, -.004])
+        add((side, 'toe'), rings[-1].mean(0) + [0, 0, -.0035])
 
         def key(r, c):
             return top(side, c % COLS) if r < 0 else (side, r, c % COLS)
@@ -216,16 +262,59 @@ def tights(body):
     i, j = np.r_[e, e[:, ::-1]].T
     count = np.bincount(i, minlength=len(p))[:, None]
     fixed = p[:, 1] > WAIST - 1e-6
-    # Tension evens out the mesh where the legs join; elsewhere it only takes off the corners.
-    soft = np.clip(1 - np.abs(p[:, 1] + .07) / .08, 0, 1)[:, None] * .35 + .25
-    for step in range(60):
+    # The panty spans the body like a taut sheet. Below it the knit lies right on the skin.
+    hug = 1 - fade(-.16, -.10, p[:, 1])
+    leg_t = body.t[body.p[body.t][:, :, 1].min(1) < -.05]
+    socks = {side: Sock(body.p[(body.p[:, 1] < -.8) & (body.p[:, 0] * side > 0)]) for side in (1, -1)}
+    # The toe rings were cut from the sock itself, so they are lifted off it once and then held.
+    # Projecting them again and again would gather every point beyond a corner into that corner.
+    toe = np.zeros(len(p), bool)
+    for side, sock in socks.items():
+        m = (p[:, 1] < -.8) & (p[:, 2] < -.150) & (p[:, 0] * side > 0)
+        at, n = closest(p[m], sock.p, sock.t, sock.n)
+        p[m] = at + n * (GAP + .0012)
+        toe |= m
+    for _ in range(4):
         near = np.zeros_like(p)
         np.add.at(near, i, p[j])
-        q = p + (near / count - p) * soft
+        p[toe] += ((near / count - p) * .35)[toe]
+    held = p[toe]
+    even = np.where(hug > .5, .3, .45)
+    for step in range(70):
+        near = np.zeros_like(p)
+        np.add.at(near, i, p[j])
+        q = p + (near / count - p) * even
         q[fixed] = p[fixed]
-        # The toe rings are already convex; pushing them would press the knit between the toes.
-        toe = (np.clip((PIVOT[1] - q[:, 2]) / .05, 0, 1) * (q[:, 1] < -.8))[:, None]
-        p = toe * p + (1 - toe) * body.push(q, np.where(q[:, 1] > -.06, GAP + .0014, GAP))
+        at, n = closest(q, body.p, leg_t, body.n)
+        on_leg = at + n * GAP
+        for side, sock in socks.items():
+            m = (q[:, 1] < -.78) & (q[:, 2] < PIVOT[1] + .025) & (q[:, 0] * side > 0)
+            at, n = closest(q[m], sock.p, sock.t, sock.n)
+            k = 1 - fade(PIVOT[1] - .02, PIVOT[1] + .02, q[m, 2])
+            on_leg[m] += (at + n * GAP - on_leg[m]) * k
+        p = hug * on_leg + (1 - hug) * body.push(q, .0036)
+        p[toe] = held
+    # A flat triangle can cut under a sharply curved spot such as the heel, so lift it over the skin.
+    skin = np.unique(leg_t)
+    skin = skin[body.p[skin, 1] < -.12]
+    for step in range(12):
+        n = normals(p, t)
+        at, out = closest(body.p[skin], p, t, n)
+        short = .0006 - np.einsum('ij,ij->i', at - body.p[skin], out)
+        # Skin between the toes and in the fold of the thigh faces other skin, not the knit.
+        short[np.einsum('ij,ij->i', out, body.n[skin]) < .3] = 0
+        if step == 11 or short.max() <= 1e-5:
+            break
+        _, k = cKDTree(p).query(at, 3)
+        lift = np.zeros(len(p))
+        np.maximum.at(lift, k.ravel(), np.repeat(np.maximum(short, 0), 3))
+        for _ in range(8):   # Take the neighbours along, or single points stand up as bumps.
+            near = np.zeros(len(p))
+            np.add.at(near, i, lift[j])
+            lift = np.maximum(lift, near / count[:, 0])
+        p = p + n * lift[:, None]
+    assert short.max() < .0006, 'skin shows through the knit'
+    assert np.linalg.norm(p[e[:, 0]] - p[e[:, 1]], axis=1).min() > 1e-4, 'the knit collapsed somewhere'
     return p[vert], tri, np.array(uv, float)
 
 
@@ -250,7 +339,7 @@ def skirt(body):
         mix = mix * mix * (3 - 2 * mix)
         out = q + (wide - q) * mix
         d = (out - c) / np.linalg.norm(out - c, axis=1, keepdims=True)
-        out = out + d * (.009 + .055 * k)
+        out = out + d * (.012 + .052 * k)
         grid.append(np.c_[out[:, 0], np.full(cols, top - k * length), out[:, 1]])
     p = np.array(grid)
     p = np.concatenate((p, p[:, :1]), 1).reshape(-1, 3)
@@ -296,7 +385,7 @@ def clip(p, t, d):
 def tank(body_p, body_t, obstacle):
     """Fitted tank top, stretched between the outermost points of each cross-section of the torso."""
     x, y = np.abs(body_p[:, 0]), body_p[:, 1]
-    keep = (y > .04) & (y < .64) & (x < np.interp(y, [.10, .20, .36, .40], [.2, .165, .165, .175]))
+    keep = (y > -.01) & (y < .64) & (x < np.interp(y, [.10, .20, .36, .40], [.2, .165, .165, .175]))
     t = body_t[keep[body_t].all(1)]
     lab = components(t, len(body_p))
     t = t[lab[t[:, 0]] == np.bincount(lab[t[:, 0]]).argmax()]
@@ -319,6 +408,7 @@ def tank(body_p, body_t, obstacle):
     d = p[:, [0, 2]] - axis
     a = np.arctan2(d[:, 0], d[:, 1])
     out = RegularGridInterpolator((levels, turns), reach)(np.c_[np.clip(p[:, 1], levels[0], levels[-1]), a]) + .0060
+    out += .0008 * (1 - fade(.085, .15, p[:, 1]))[:, 0]   # Room for the waistband of the tights under the hem.
     shell = p.copy()
     shell[:, [0, 2]] = axis + out[:, None] * np.stack([np.sin(a), np.cos(a)], 1)
     k = np.clip((p[:, 1] - .43) / .07, 0, 1)[:, None]
@@ -340,8 +430,24 @@ def tank(body_p, body_t, obstacle):
     return p, t
 
 
-def pack(out, meshes):
-    """Per mesh: vertex and index counts, then position, normal, and knit coordinate, then indices."""
+def arm_weights(p, t):
+    """How far each skin vertex follows the arm, 0..1. Hands hang beside the hips, so position alone
+    cannot tell them apart; below the armpit the arms are separate pieces of the mesh instead."""
+    low = p[:, 1] < .30
+    lab = components(t[low[t].all(1)], len(p))
+    arm = low & np.isin(lab, [lab[i] for i in (p[:, 0].argmax(), p[:, 0].argmin())])
+    w = arm.astype(float)
+    fixed = low | (np.abs(p[:, 0]) < .11) | (p[:, 1] > .60)
+    i, j = np.r_[edges(t), edges(t)[:, ::-1]].T
+    count = np.maximum(np.bincount(i, minlength=len(p)), 1)
+    for _ in range(400):
+        w = np.where(fixed, w, np.bincount(i, w[j], minlength=len(p)) / count)
+    return w
+
+
+def pack(out, meshes, arms):
+    """Per mesh: vertex and index counts, then position, normal, and knit coordinate, then indices.
+    Last comes the vertex count of the skin and one arm weight for each."""
     with out.open('wb') as f:
         for p, t, uv in meshes:
             np.array([len(p), t.size], '<u4').tofile(f)
@@ -350,6 +456,8 @@ def pack(out, meshes):
             n = normals(p[first], same.reshape(-1)[t])[same.reshape(-1)]
             np.c_[p, n, uv].astype('<f4').tofile(f)
             t.astype('<u4').tofile(f)
+        np.array([len(arms)], '<u4').tofile(f)
+        arms.astype('<f4').tofile(f)
 
 
 def main(src, out):
@@ -375,7 +483,7 @@ def main(src, out):
         assert (np.einsum('ij,ij->i', normals(q, t), body.n[i]) > 0).mean() > .9, name + ' is inside out'
         depth = np.einsum('ij,ij->i', q - body.p[i], body.n[i])
         print(f'{name}: {len(np.unique(q.round(6), axis=0))} points, {len(t)} triangles, edges {length.min()*1000:.1f}..{length.max()*1000:.1f} mm, closest {depth.min()*1000:.1f} mm')
-    pack(out, meshes)
+    pack(out, meshes, arm_weights(p[:count], skin))
 
 
 if __name__ == '__main__':

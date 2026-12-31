@@ -79,7 +79,7 @@ python3 -m http.server -d play/web/dist
 
 ### Wardrobe
 
-![Wardrobe: fishnet tights while walking, and torn nylon under a cut skirt](docs/assets/wardrobe.jpg)
+![Wardrobe: fishnet tights while walking, and torn nylon](docs/assets/wardrobe.jpg)
 
 `play/web/wardrobe.html` dresses the female character in simulated tights and a skirt. Pull or snag either one: threads snap, runs climb the leg, and Mend closes them. Tights come in nylon or fishnet from 10 to 80 denier. Her tank top and underwear are fixed. The panty and foot of the tights and the skirt's waistband are reinforced and do not tear.
 
