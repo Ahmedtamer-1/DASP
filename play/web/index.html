@@ -75,17 +75,29 @@ vec3 sky(vec3 d) {
 vec3 tone(vec3 x) { x *= .74; return pow(clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14), 0., 1.), vec3(1./2.2)); }`;
 const SCENE_VS = COMMON + `
 layout(location=0) in vec3 pos; layout(location=1) in vec3 nrm; layout(location=2) in vec2 uv;
-uniform mat4 vp, model, lightVp;
+layout(location=3) in vec4 pigment;
+uniform float avatar, gait;
+uniform vec3 drift;
+vec3 deform(vec3 p){
+  if(avatar<.5)return p;
+  float limb=sign(p.x)*gait;
+  float a=limb*(.51*(1.-smoothstep(-.23,.03,p.y))-.32*smoothstep(.176,.24,abs(p.x))*smoothstep(-.075,.18,p.y));
+  float pivot=mix(-.035,.48,smoothstep(.176,.24,abs(p.x)));
+  p.yz=mat2(cos(a),sin(a),-sin(a),cos(a))*(p.yz-vec2(pivot,0.))+vec2(pivot,0.);
+  return p+drift*pigment.w;
+}
+
+out vec3 dye; uniform mat4 vp, model, lightVp;
 out vec3 world, n, local, localN; out vec4 lit; out vec2 st;
 void main() {
   vec3 size2 = vec3(dot(model[0],model[0]), dot(model[1],model[1]), dot(model[2],model[2]));
-  vec4 w = model * vec4(pos, 1.);
+  dye=pigment.rgb*pigment.rgb; vec4 w = model * vec4(deform(pos), 1.);
   world = w.xyz; n = mat3(model) * (nrm / size2); local = pos * sqrt(size2); localN = nrm; st = uv;
   lit = lightVp * vec4(w.xyz + normalize(n) * .04, 1.);
   gl_Position = vp * w; gl_Position.z = 2. * gl_Position.z - gl_Position.w;
 }`;
 const SCENE_FS = COMMON + `
-in vec3 world, n, local, localN; in vec4 lit; in vec2 st;
+in vec3 dye; uniform float avatar; in vec3 world, n, local, localN; in vec4 lit; in vec2 st;
 uniform vec3 eye, albedo, emissive; uniform float metallic, roughness; uniform int cloth;
 uniform sampler2DShadow shadow; out vec4 color;
 float shade() {
@@ -97,7 +109,7 @@ float shade() {
 float grid(vec2 p) { vec2 f = max(fwidth(p), 1e-4), g = abs(fract(p - .5) - .5) / f; return (1. - min(min(g.x, g.y), 1.)) * (1. - smoothstep(.1, .5, max(f.x, f.y))); }
 void main() {
   vec3 N = normalize(n), V = normalize(eye - world), base = albedo;
-  if (cloth == 1) {
+  if(avatar>.5){ base=dye; if(dot(N,V)<0.)N=-N; }else if (cloth == 1) {
     if (dot(N, V) < 0.) N = -N;
     vec2 e = min(st, 1. - st); base *= mix(.55, 1., smoothstep(.025, .035, min(e.x, e.y)));
     base *= .94 + .06 * sin(st.x * 260.) * sin(st.y * 260.);
@@ -138,7 +150,19 @@ void main() {
   color = vec4(tone(c), 1.);
 }`;
 const SHADOW_VS = `#version 300 es
-layout(location=0) in vec3 pos; uniform mat4 lightVp, model; void main() { gl_Position = lightVp * model * vec4(pos, 1.); }`;
+layout(location=0) in vec3 pos; layout(location=3) in vec4 pigment;
+uniform float avatar, gait;
+uniform vec3 drift;
+vec3 deform(vec3 p){
+  if(avatar<.5)return p;
+  float limb=sign(p.x)*gait;
+  float a=limb*(.51*(1.-smoothstep(-.23,.03,p.y))-.32*smoothstep(.176,.24,abs(p.x))*smoothstep(-.075,.18,p.y));
+  float pivot=mix(-.035,.48,smoothstep(.176,.24,abs(p.x)));
+  p.yz=mat2(cos(a),sin(a),-sin(a),cos(a))*(p.yz-vec2(pivot,0.))+vec2(pivot,0.);
+  return p+drift*pigment.w;
+}
+
+uniform mat4 lightVp, model; void main() { gl_Position = lightVp * model * vec4(deform(pos), 1.); }`;
 const SHADOW_FS = `#version 300 es
 void main() {}`;
 
@@ -300,11 +324,78 @@ gl.bindTexture(gl.TEXTURE_2D, shadowTex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.D
 for (const [k, v] of [['MIN_FILTER', gl.LINEAR], ['MAG_FILTER', gl.LINEAR], ['WRAP_S', gl.CLAMP_TO_EDGE], ['WRAP_T', gl.CLAMP_TO_EDGE], ['COMPARE_MODE', gl.COMPARE_REF_TO_TEXTURE]]) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], v);
 gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
 
+/* Stream only the selected groom. The original capsule stays active until upload succeeds. */
+let actor=null, requestId=0, choice='f';
+async function chooseActor(id){
+  choice=id;
+  const version=++requestId;
+  if(!id){ actor=null; return; }
+  try{
+    const res=await fetch(id+'.bin');
+    if(!res.ok) throw Error(res.status);
+    const bytes=await res.arrayBuffer();
+    if(version!==requestId)return;
+    const [nv,count]=new Uint32Array(bytes,0,2);
+    if(!nv || !count || 8+28*nv+4*count!==bytes.byteLength)throw Error('Invalid avatar');
+    const vao=gl.createVertexArray(), vb=gl.createBuffer(), ib=gl.createBuffer();
+    gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,vb);
+    gl.bufferData(gl.ARRAY_BUFFER,new Uint8Array(bytes,8,nv*28),gl.STATIC_DRAW);
+    for(const k of [0,1,3])gl.enableVertexAttribArray(k);
+    gl.vertexAttribPointer(0,3,gl.FLOAT,false,28,0);
+    gl.vertexAttribPointer(1,3,gl.FLOAT,false,28,12);
+    gl.vertexAttribPointer(3,4,gl.UNSIGNED_BYTE,true,28,24);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(bytes,8+28*nv,count),gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    if(actor){gl.deleteVertexArray(actor.vao);gl.deleteBuffer(actor.vb);gl.deleteBuffer(actor.ib)}
+    actor={vao,vb,ib,count,id};
+  }catch(err){console.warn('DASP avatar unavailable',err)}
+}
+addEventListener('keydown',e=>{
+  if(!e.repeat && e.code==='KeyV' && !e.ctrlKey && !e.metaKey)chooseActor(choice==='f'?'m':'f');
+});
+const swing=new Float32Array(3),vel=new Float32Array(3);
+let prev=null, prevTime=0,stride=0,walk=0;
+function moveActor(f,now){
+  if(!actor)return;
+  const i=HEADER+16*(entities.length-3), p=f.slice(i+12,i+15);
+  const dt=Math.min(.05,Math.max(.001,(now-prevTime)/1000));
+  prevTime=now;
+  const speed=p.map((x,j)=>(x-(prev||p)[j])/dt);
+  prev=p;
+  const amount=Math.min(1,Math.hypot(speed[0],speed[2])/3.5);
+  stride+=dt*amount*10;
+  walk+=(amount-walk)*Math.min(1,dt*12);
+  for(let j=0;j<3;j++){
+    let local=0;
+    for(let k=0;k<3;k++)local+=speed[k]*f[i+j*4+k];
+    const target=(actor.id==='f'?.038:.009)*Math.tanh(-local*.27+.13*Math.sin(now*.002+j));
+    for(let n=0;n<4;n++){
+      vel[j]+=((target-swing[j])*155-vel[j]*13)*dt*.25;
+      swing[j]+=vel[j]*dt*.25;
+    }
+  }
+}
+
 function drawAll(f, u, full) {
   entities.forEach((e, i) => {
     const m = f.subarray(HEADER + i * 16, HEADER + i * 16 + 16);
     if (m[0] === 0 && m[1] === 0 && m[2] === 0) return;
+    // course.blood creates body, visor and cape last. Keep cape in the physics stream.
+    if(actor && i>=entities.length-2)return;
+    const player=!!actor && i===entities.length-3;
+    gl.uniform1f(u.avatar,+player);
     gl.uniformMatrix4fv(u.model, false, m);
+    if(player){
+      gl.uniform3fv(u.drift,swing);gl.uniform1f(u.gait,walk*Math.sin(stride));
+      if(full){
+        gl.uniform3f(u.emissive,0,0,0);gl.uniform1f(u.metallic,0);
+        gl.uniform1f(u.roughness,.57);gl.uniform1i(u.cloth,0);
+      }
+      gl.disable(gl.CULL_FACE);gl.bindVertexArray(actor.vao);
+      gl.drawElements(gl.TRIANGLES,actor.count,gl.UNSIGNED_INT,0);
+      return;
+    }
     if (full) {
       gl.uniform3fv(u.albedo, e.albedo); gl.uniform3fv(u.emissive, e.emissive);
       gl.uniform1f(u.metallic, e.metallic); gl.uniform1f(u.roughness, e.roughness); gl.uniform1i(u.cloth, +(e.cloth >= 0));
@@ -314,6 +405,7 @@ function drawAll(f, u, full) {
   });
 }
 function render(f, now) {
+  moveActor(f,now);
   let at = HEADER + entities.length * 16;
   for (const m of cloths) { gl.bindBuffer(gl.ARRAY_BUFFER, m.stream); gl.bufferSubData(gl.ARRAY_BUFFER, 0, f, at, m.verts * 6); at += m.verts * 6; }
   const vp = f.subarray(0, 16), eye = f.subarray(16, 19), light = lightMatrix(f.subarray(19, 22));
@@ -365,7 +457,7 @@ document.addEventListener('pointerlockchange', () => {
   if (!res.ok) throw Error('play.wasm did not load');
   wasm = (await WebAssembly.instantiate(await res.arrayBuffer(), {})).instance.exports;
   wasm.__wasm_call_ctors?.();
-  game = wasm.play_new(); readScene();
+  game = wasm.play_new(); readScene(); chooseActor('f');
   $('go').disabled = false; $('go').textContent = 'Play'; requestAnimationFrame(t => { last = t; tick(t); });
 })().catch(e => { $('lead').textContent = `Could not start: ${e.message}`; $('go').hidden = true; });
 }

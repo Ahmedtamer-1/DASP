@@ -1,0 +1,30 @@
+{
+  "Gender_Male": 1,
+  "Race_White": 0.7,
+  "BodyType_Muscular": 0.6,
+  "BodyType_Lean": 0.4,
+  "Shoulders_ShoulderWidth": 0.3,
+  "Jaw_Definition": 0.66,
+  "Eyes_UpperLidOpenness": -0.4,
+  "Eyes_EyelidsAngle": 0.15,
+  "Cheeks_BoneDefinition": 0.53,
+  "Cheeks_UpperCheek_Bone": 0.37,
+  "Cheeks_BuccalFat": -0.47,
+  "Jaw_Width": 0.25,
+  "Chin_Width": 0.14,
+  "Mouth_Lips_Height": 0.27,
+  "Mouth_Lips_UpperLipDepth": 0.15,
+  "Mouth_Lips_BottomLipDepth": 0.25,
+  "L3": {
+    "Pupil_Dilation_Left": 0.18,
+    "Eyes_Closed_Left": 0.12,
+    "Lower_Eyelid_Up_Left": 0.24,
+    "Eyebrows_InnerBrow_Lower_Left": 0.46,
+    "Eyebrows_OuterBrow_Raised_Left": 0.19,
+    "Pupil_Dilation_Right": 0.18,
+    "Eyes_Closed_Right": 0.12,
+    "Lower_Eyelid_Up_Right": 0.24,
+    "Eyebrows_InnerBrow_Lower_Right": 0.46,
+    "Eyebrows_OuterBrow_Raised_Right": 0.19
+  }
+}
