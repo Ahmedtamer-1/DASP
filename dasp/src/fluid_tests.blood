@@ -212,3 +212,17 @@ test "huge pulls and long steps stay stable" {
     }
     assert std.f32.abs(accounted(f) - 500.0) < 0.5
 }
+
+test "a vanishing trickle does not poison a cell" {
+    let f = Film.new(16u32, 16u32)
+    let t = Liquid.VioletInk.traits()
+    let i = 5u64 * f.w + 5u64
+    let trickle = Cell { h: 1.0, vx: 0.0, vy: 0.0, r: t.tint.r, g: t.tint.g, b: t.tint.b, viscosity: t.viscosity, cling: t.cling, soak: t.soak, opacity: t.opacity }
+    give(mut f, i, 0u64, 1e-40, trickle)
+    let _ = settle_cell(mut f, i, 0.0, 1.0 / 120.0, 0u64)
+    let c = f.cells[i]
+    for x in [c.h, c.vx, c.vy, c.r, c.g, c.b, c.viscosity, c.cling, c.soak, c.opacity, f.wet[i], f.stain[i].r] {
+        assert std.f32.is_finite(x)
+    }
+    assert c.viscosity > 0.0
+}

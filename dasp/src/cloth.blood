@@ -468,6 +468,10 @@ pub fn Cloth.position(c: Cloth, particle: u32) -> math.Vec3 {
     if particle.to_u64() < c.pos.len() { c.pos[particle.to_u64()] } else { math.Vec3.ZERO }
 }
 
+pub fn Cloth.normal(c: Cloth, particle: u32) -> math.Vec3 {
+    if particle.to_u64() < c.normals.len() { c.normals[particle.to_u64()] } else { math.Vec3.Y }
+}
+
 /// Particle closest to a world point, for choosing what to pin.
 pub fn Cloth.nearest_particle(c: Cloth, p: math.Vec3) -> u32 {
     let best: u32 = 0u32

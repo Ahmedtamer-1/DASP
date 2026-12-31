@@ -99,6 +99,9 @@ priv struct Cell {
     opacity: f32
 }
 
+/// Heights below this are rounding residue rather than liquid.
+priv const DUST: f32 = 1e-12
+
 priv const DRY_CELL: Cell = Cell { h: 0.0, vx: 0.0, vy: 0.0, r: 1.0, g: 1.0, b: 1.0, viscosity: 1.0, cling: 0.24, soak: 0.85, opacity: 0.0 }
 priv const NOTHING: Cell = Cell { h: 0.0, vx: 0.0, vy: 0.0, r: 0.0, g: 0.0, b: 0.0, viscosity: 0.0, cling: 0.0, soak: 0.0, opacity: 0.0 }
 
@@ -485,6 +488,15 @@ priv fn settle_cell(mut f: Film, i: u64, hole: f32, dt: f32, tile: u64) -> bool 
             f.cells[i] = Cell { h: 0.0, vx: 0.0, vy: 0.0, ..c }
             f.outflow[i] = 0.0
         }
+        return false
+    }
+    if height < DUST {
+        // Too thin to carry averages: dividing by it would overflow. The fabric takes it.
+        f.inflow[i] = NOTHING
+        f.outflow[i] = 0.0
+        f.cells[i] = Cell { h: 0.0, vx: 0.0, vy: 0.0, ..c }
+        f.wet[i] += height
+        f.damp[tile] = true
         return false
     }
     let next = c

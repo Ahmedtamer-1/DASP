@@ -1,0 +1,186 @@
+/// WebAssembly exports for the fabric lab page, `play/web/fabric.html`.
+namespace dasp_play
+
+priv const LAB_HEADER: u64 = 64u64
+priv const LAB_MAX_ENDS: u64 = 1500u64
+
+/// Header: view-projection * 16, frame matrix * 16, form matrix * 16, eye * 3, snapped threads,
+/// damage version, engaged, loose end count, liquid on surface, absorbed.
+/// Then 8 floats per vertex (position, normal, strain, damage), then 6 per loose end.
+priv fn write_lab(l: Lab, cam: dasp.cam.Camera, mut out: [f32]) -> u64 {
+    let p = Pen { at: 0u64 }
+    // Scraps that dropped out of the frame need no loose threads.
+    let floor = l.frame().pos.y - LAB_SIZE * 0.5
+    let ends: Vec<(math.Vec3, math.Vec3)> = []
+    for e in l.cloth.loose_ends() {
+        if e.0.y > floor {
+            ends.push(e)
+        }
+    }
+    let count = if ends.len() > LAB_MAX_ENDS { LAB_MAX_ENDS } else { ends.len() }
+    put_mat(mut p, mut out, cam.view_proj())
+    put_mat(mut p, mut out, l.frame().to_mat4())
+    put_mat(mut p, mut out, l.form_transform().to_mat4())
+    put3(mut p, mut out, cam.eye)
+    put(mut p, mut out, l.cloth.torn_count().to_f32())
+    put(mut p, mut out, l.cloth.damage_version().to_f32())
+    put(mut p, mut out, if l.engaged { 1.0 } else { 0.0 })
+    put(mut p, mut out, count.to_f32())
+    put(mut p, mut out, l.film.volume())
+    put(mut p, mut out, l.film.absorbed())
+    p.at = LAB_HEADER
+    for i in 0u32..(LAB_SIDE * LAB_SIDE) {
+        put3(mut p, mut out, l.cloth.position(i))
+        put3(mut p, mut out, l.cloth.normal(i))
+        put(mut p, mut out, l.cloth.strain_at(i))
+        put(mut p, mut out, l.cloth.damage_at(i))
+    }
+    for i in 0u64..count {
+        let (anchor, dir) = ends[i]
+        put3(mut p, mut out, anchor)
+        put3(mut p, mut out, dir)
+    }
+    p.at
+}
+
+/// Creates a lab and returns its handle, or 0 on failure.
+@export("lab_new")
+pub fn lab_new(denier: f32) -> u64 {
+    let made: Option<Lab> = try { .Some(Lab.new(denier)?) } catch {
+        dasp.DaspError.InvalidEntity => .None
+        dasp.DaspError.CycleDetected => .None
+        dasp.DaspError.InvalidMesh => .None
+        dasp.DaspError.InvalidObj { .. } => .None
+        dasp.DaspError.InvalidTexture => .None
+        dasp.DaspError.InvalidDimensions => .None
+    }
+    let .Some(l) = made else {
+        return 0u64
+    }
+    match std.hot.try_box_new(l) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+/// Floats needed by `lab_frame`.
+@export("lab_frame_size")
+pub fn lab_frame_size() -> u32 {
+    LAB_HEADER.to_u32() + LAB_SIDE * LAB_SIDE * 8u32 + LAB_MAX_ENDS.to_u32() * 6u32
+}
+
+/// Runs one display frame. The camera orbits the frame; `x` and `y` are the pointer in `-1..1`.
+/// Tools: 0 pull, 1 snag, 2 pour.
+@export("lab_frame")
+pub fn lab_frame(lab: u64, dt: f32, aspect: f32, yaw: f32, pitch: f32, distance: f32, tool: u32, down: bool, x: f32, y: f32, liquid: u32, form: u32, press: f32, tilt: f32, mut out: [f32]) -> u32 {
+    let .Some(l) = std.hot.try_box_take<Lab>(lab) else {
+        return 0u32
+    }
+    let orbit = dasp.cam.OrbitController { target: math.Vec3.new(0.0, LAB_CENTER_Y, 0.0), yaw, pitch, distance }
+    let cam = orbit.to_camera(36.0, aspect, 0.05, 30.0)
+    let input = LabInput {
+        tool: match tool {
+            1u32 => .Snag
+            2u32 => .Pour
+            _ => .Pull
+        }
+        ray: cam.screen_ray(x, y)
+        down
+        liquid: dasp.fluid.Liquid.from_index(liquid)
+        form: LabForm.from_index(form)
+        press
+        tilt
+    }
+    l.update(input, dt)
+    let n = write_lab(l, cam, mut out)
+    let _ = std.hot.try_box_put<Lab>(lab, l)
+    n.to_u32()
+}
+
+/// Writes the triangles that are still whole and returns how many indices there are.
+@export("lab_indices")
+pub fn lab_indices(lab: u64, mut out: [u32]) -> u32 {
+    let n = std.hot.try_with_box<Lab, Vec<u32>>(lab) { l => l.cloth.live_indices() } ?? []
+    if n.len() > out.len {
+        return 0u32
+    }
+    for i in 0u64..n.len() {
+        out[i] = n[i]
+    }
+    n.len().to_u32()
+}
+
+/// Writes liquid color and height, and stain color and wetness, as two RGBA images.
+@export("lab_film")
+pub fn lab_film(lab: u64, mut surface: [u8], mut soaked: [u8]) {
+    let .Some(l) = std.hot.try_box_take<Lab>(lab) else {
+        return
+    }
+    l.film.write_pixels(mut surface, mut soaked)
+    let _ = std.hot.try_box_put<Lab>(lab, l)
+}
+
+@export("lab_mend")
+pub fn lab_mend(lab: u64) {
+    let _ = std.hot.try_with_box_mut<Lab, bool>(lab) { l =>
+        l.cloth.mend()
+        true
+    }
+}
+
+@export("lab_wipe")
+pub fn lab_wipe(lab: u64) {
+    let _ = std.hot.try_with_box_mut<Lab, bool>(lab) { l =>
+        l.film.clear()
+        true
+    }
+}
+
+@export("lab_denier")
+pub fn lab_denier(lab: u64, denier: f32) -> bool {
+    std.hot.try_with_box_mut<Lab, bool>(lab) { l =>
+        try {
+            l.set_denier(denier)?
+            true
+        } catch {
+            dasp.DaspError.InvalidEntity => false
+            dasp.DaspError.CycleDetected => false
+            dasp.DaspError.InvalidMesh => false
+            dasp.DaspError.InvalidObj { .. } => false
+            dasp.DaspError.InvalidTexture => false
+            dasp.DaspError.InvalidDimensions => false
+        }
+    } ?? false
+}
+
+/// Pours without a pointer, at fabric coordinates `0..1`.
+@export("lab_pour")
+pub fn lab_pour(lab: u64, u: f32, v: f32, radius: f32, amount: f32, liquid: u32) {
+    let _ = std.hot.try_with_box_mut<Lab, bool>(lab) { l =>
+        l.film.pour(u, v, radius, amount, dasp.fluid.Liquid.from_index(liquid))
+        true
+    }
+}
+
+/// Writes a pressing form as `vertex_count, index_count, {position, normal}, indices` and returns
+/// the length in floats. Form 4 is a unit cube, for drawing the frame.
+@export("lab_mesh")
+pub fn lab_mesh(form: u32, mut out: [f32]) -> u32 {
+    let m = if form == 4u32 { dasp.geom.cube(1.0) } else { lab_form_mesh(LabForm.from_index(form)) }
+    let p = Pen { at: 0u64 }
+    put(mut p, mut out, m.vertices.len().to_f32())
+    put(mut p, mut out, m.indices.len().to_f32())
+    for vert in m.vertices {
+        put3(mut p, mut out, vert.pos)
+        put3(mut p, mut out, vert.normal)
+    }
+    for k in m.indices {
+        put(mut p, mut out, k.to_f32())
+    }
+    p.at.to_u32()
+}
+
+@export("lab_free")
+pub fn lab_free(lab: u64) {
+    let _ = std.hot.try_box_drop<Lab>(lab)
+}

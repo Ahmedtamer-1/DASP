@@ -1,0 +1,250 @@
+/// Fabric lab: a knit sheet stretched in a test frame, with a form pressing into it from behind.
+/// Pull it, snag it, pour liquids on it, and mend it.
+namespace dasp_play
+
+priv const LAB_CELLS: u32 = 64u32
+priv const LAB_SIDE: u32 = 65u32
+priv const LAB_SIZE: f32 = 1.6
+priv const LAB_FILM: u32 = 192u32
+priv const LAB_CENTER_Y: f32 = 1.1
+/// The sheet is cut slightly small so the frame holds it taut.
+priv const LAB_TENSION: f32 = 1.03
+
+@derive(Copy, Eq)
+pub enum LabForm {
+    None
+    Ball
+    Bar
+    Cube
+}
+
+pub fn LabForm.from_index(i: u32) -> LabForm {
+    match i {
+        1u32 => .Ball
+        2u32 => .Bar
+        3u32 => .Cube
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LabTool {
+    Pull
+    Snag
+    Pour
+}
+
+/// What the person is doing this frame.
+@derive(Copy)
+pub struct LabInput {
+    pub tool: LabTool = .Pull
+    pub ray: math.Ray
+    pub down: bool = false
+    pub liquid: dasp.fluid.Liquid = .Water
+    pub form: LabForm = .Ball
+    /// How far the form is pushed through the frame, `0..1`.
+    pub press: f32 = 0.5
+    /// Frame angle from upright, in radians. Positive leans the top away.
+    pub tilt: f32 = 0.0
+}
+
+pub struct Lab {
+    pub cloth: dasp.cloth.Cloth
+    pub film: dasp.fluid.Film
+    pub tilt: f32 = 0.0
+    pub form: LabForm = .None
+    /// The pointer is acting on the fabric, not on empty space.
+    pub engaged: bool = false
+    priv rim: Vec<(u32, math.Vec3)> = []
+    priv press: f32 = 0.0
+    priv was_down: bool = false
+    priv grab_from: math.Vec3 = math.Vec3.ZERO
+    priv form_at: math.Vec3 = math.Vec3.ZERO
+    priv spin: f32 = 0.0
+    priv left_over: f32 = 0.0
+}
+
+/// Placement of the frame: local X across, local Y up the sheet, local Z toward the viewer.
+pub fn Lab.frame(l: Lab) -> dasp.Transform3D {
+    dasp.Transform3D.from_pos_rot(math.Vec3.new(0.0, LAB_CENTER_Y, 0.0), math.Quat.from_rotation_x(-l.tilt))
+}
+
+priv fn lab_cloth(denier: f32, tilt: f32) -> (dasp.cloth.Cloth, Vec<(u32, math.Vec3)>) fails { dasp.DaspError } {
+    let config = dasp.cloth.ClothConfig.knit(denier)
+    config.wale = math.Vec3.Y
+    config.thickness = 0.012
+    config.friction = 0.12
+    config.drag = 0.5
+    config.damping = 1.2
+    config.substeps = 8u32
+    config.self_collision = false
+    let half = LAB_SIZE * 0.5
+    let at = dasp.Transform3D.from_pos_rot(math.Vec3.new(0.0, LAB_CENTER_Y, 0.0), math.Quat.from_rotation_x(std.f32.PI * 0.5))
+    let c = dasp.cloth.Cloth.sheet(LAB_SIZE, LAB_SIZE, LAB_CELLS, LAB_CELLS, at, config)?
+    let turn = math.Quat.from_rotation_x(-tilt)
+    let center = math.Vec3.new(0.0, LAB_CENTER_Y, 0.0)
+    let rim: Vec<(u32, math.Vec3)> = []
+    for i in 0u32..(LAB_SIDE * LAB_SIDE) {
+        let p = c.position(i).sub(center)
+        if std.f32.max(std.f32.abs(p.x), std.f32.abs(p.y)) > half - 0.001 {
+            let local = p.scale(LAB_TENSION)
+            c.pin(i)
+            c.move_pin(i, center.add(turn.mul_vec3(local)))
+            rim.push((i, local))
+        }
+    }
+    (c, rim)
+}
+
+pub fn Lab.new(denier: f32) -> Lab fails { dasp.DaspError } {
+    let (cloth, rim) = lab_cloth(denier, 0.0)?
+    let film = dasp.fluid.Film.new(LAB_FILM, LAB_FILM)
+    Lab { cloth, rim, film }
+}
+
+/// Swaps in fresh fabric of another weight. Liquid on the old piece goes with it.
+pub fn Lab.set_denier(mut l: Lab, denier: f32) fails { dasp.DaspError } {
+    let (cloth, rim) = lab_cloth(denier, l.tilt)?
+    l.cloth = cloth
+    l.rim = rim
+    l.film.clear()
+    l.was_down = false
+}
+
+pub fn lab_form_mesh(form: LabForm) -> dasp.Mesh {
+    match form {
+        .Ball => dasp.geom.uv_sphere(0.3, 28u32, 40u32)
+        .Bar => dasp.geom.capsule(0.13, 0.42, 17u32, 32u32)
+        .Cube => dasp.geom.cube(0.42)
+        .None => dasp.Mesh { vertices: [], indices: [] }
+    }
+}
+
+/// Placement of the pressing form in the world.
+pub fn Lab.form_transform(l: Lab) -> dasp.Transform3D {
+    let local = match l.form {
+        .Bar => math.Quat.from_rotation_z(0.55 + l.spin * 0.3)
+        .Cube => math.Quat.from_rotation_y(0.785 + l.spin * 0.2).mul(math.Quat.from_rotation_x(0.615))
+        .Ball | .None => math.Quat.IDENTITY
+    }
+    dasp.Transform3D.from_pos_rot(l.form_at, l.frame().rot.mul(local))
+}
+
+priv fn form_shapes(l: Lab, velocity: math.Vec3) -> dasp.col.ShapeSet {
+    let t = l.form_transform()
+    let collider: dasp.Collider = match l.form {
+        .Ball => .Sphere { radius: 0.3 }
+        .Bar => .Capsule { radius: 0.13, half_height: 0.42 }
+        .Cube => .Box { half_extents: math.Vec3.splat(0.21) }
+        .None => return dasp.col.ShapeSet.empty()
+    }
+    dasp.col.ShapeSet { shapes: [dasp.col.Shape { entity: dasp.EntityId.INVALID, collider, pos: t.pos, rot: t.rot, velocity }] }
+}
+
+/// Gravity along the fabric's own U and V directions, so liquid follows folds and tents, and how
+/// open each spot is, so it drains through holes.
+priv fn surface_slopes(l: Lab, gravity: math.Vec3) -> (Vec<math.Vec2>, Vec<f32>) {
+    let pull: Vec<math.Vec2> = Vec.with_capacity((LAB_SIDE * LAB_SIDE).to_u64())
+    let open: Vec<f32> = Vec.with_capacity((LAB_SIDE * LAB_SIDE).to_u64())
+    let last = LAB_SIDE - 1u32
+    for row in 0u32..LAB_SIDE {
+        for col in 0u32..LAB_SIDE {
+            let left = if col > 0u32 { col - 1u32 } else { col }
+            let right = if col < last { col + 1u32 } else { col }
+            let low = if row > 0u32 { row - 1u32 } else { row }
+            let high = if row < last { row + 1u32 } else { row }
+            let du = l.cloth.position(row * LAB_SIDE + right).sub(l.cloth.position(row * LAB_SIDE + left)).normalize_or_zero()
+            let dv = l.cloth.position(high * LAB_SIDE + col).sub(l.cloth.position(low * LAB_SIDE + col)).normalize_or_zero()
+            pull.push(math.Vec2.new(gravity.dot(du), gravity.dot(dv)))
+            let damage = l.cloth.damage_at(row * LAB_SIDE + col)
+            open.push(std.f32.clamp(damage * 2.0 - 0.6, 0.0, 1.0))
+        }
+    }
+    (pull, open)
+}
+
+priv fn use_tool(mut l: Lab, input: LabInput, dt: f32) {
+    if !input.down {
+        l.cloth.let_go()
+        l.engaged = false
+        l.was_down = false
+        return
+    }
+    let fresh = !l.was_down
+    l.was_down = true
+    if l.cloth.grabbing() {
+        // Follow the pointer across the view, coming toward the viewer the farther it is dragged.
+        let reach = l.grab_from.sub(input.ray.origin).dot(input.ray.dir)
+        let level = input.ray.at(reach)
+        let toward = std.f32.min(level.distance(l.grab_from) * 0.7 + 0.12, 0.45)
+        l.cloth.move_grab(input.ray.at(reach - toward))
+        return
+    }
+    if !fresh && !l.engaged {
+        return
+    }
+    let .Some(hit) = l.cloth.raycast(input.ray) else {
+        return
+    }
+    l.engaged = true
+    match input.tool {
+        .Pull => {
+            if fresh {
+                l.grab_from = hit.point
+                let _ = l.cloth.grab(hit.point, 0.16)
+            }
+        }
+        .Snag => {
+            let _ = l.cloth.snag(hit.point, 0.016)
+        }
+        .Pour => {
+            let u: f32 = 0.0
+            let w: f32 = 0.0
+            let parts = [hit.weights.x, hit.weights.y, hit.weights.z]
+            for k in 0u64..3u64 {
+                u += (hit.vertices[k] % LAB_SIDE).to_f32() * parts[k]
+                w += (hit.vertices[k] / LAB_SIDE).to_f32() * parts[k]
+            }
+            let cells = LAB_CELLS.to_f32()
+            l.film.pour(u / cells, w / cells, 0.03, 3.5 * dt, input.liquid)
+        }
+    }
+}
+
+priv fn lab_step(mut l: Lab, input: LabInput, dt: f32) {
+    let ease = 1.0 - std.f32.exp(-5.0 * dt)
+    l.tilt += (std.f32.clamp(input.tilt, -1.5, 1.5) - l.tilt) * ease
+    if l.form != input.form {
+        l.form = input.form
+        l.press = 0.0
+        l.form_at = l.frame().pos.add(l.frame().rot.mul_vec3(math.Vec3.new(0.0, 0.0, -0.75)))
+    }
+    l.press += (std.f32.clamp(input.press, 0.0, 1.0) - l.press) * ease
+    l.spin += dt * 0.25
+    let f = l.frame()
+    for r in l.rim {
+        let (particle, local) = r
+        l.cloth.move_pin(particle, f.pos.add(f.rot.mul_vec3(local)))
+    }
+    let depth = -0.36 + 0.62 * l.press
+    let goal = f.pos.add(f.rot.mul_vec3(math.Vec3.new(std.f32.sin(l.spin) * 0.1, std.f32.cos(l.spin * 0.8) * 0.06, depth)))
+    let velocity = goal.sub(l.form_at).scale(1.0 / dt)
+    l.form_at = goal
+    use_tool(mut l, input, dt)
+    let gravity = math.Vec3.new(0.0, -9.81, 0.0)
+    l.cloth.step(form_shapes(l, velocity), gravity.scale(0.5), math.Vec3.ZERO, dt)
+    let (pull, open) = surface_slopes(l, gravity)
+    l.film.step(pull.view_of(), open.view_of(), LAB_SIDE, LAB_SIDE, dt)
+}
+
+/// Advances the lab by one display frame.
+pub fn Lab.update(mut l: Lab, input: LabInput, dt: f32) {
+    l.left_over += std.f32.clamp(dt, 0.0, 0.1)
+    let steps = 0u32
+    while l.left_over >= STEP && steps < 2u32 {
+        lab_step(mut l, input, STEP)
+        l.left_over -= STEP
+        steps += 1u32
+    }
+    l.left_over = std.f32.min(l.left_over, STEP)
+}

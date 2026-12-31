@@ -1,4 +1,4 @@
-/// WebAssembly exports for the browser shell in `play/web/shell.html`.
+/// WebAssembly exports for the browser shell in `play/web/index.html`.
 ///
 /// The page owns the window, input devices, and WebGL. Everything else happens here, and results
 /// cross over as flat `f32` buffers that upload straight to the GPU.

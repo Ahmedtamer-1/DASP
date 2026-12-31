@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DASP fabric lab</title>
+<meta name="claude:search" content="An interactive 3D fabric simulator in the browser. A sheer knit sheet is stretched in a test frame while a ball, bar or cube presses into it. Pull it, snag it to start runs, pour ink, gel or honey over it, switch between nylon, fishnet, lace and cable knit, and mend it. Cloth and liquid physics toy.">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75,500;75,700;100,500&display=swap">
+<style>
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;overflow:hidden;color-scheme:light;background:#f0ab2e;color:#1d1420;font:500 16px/1.35 Archivo,"Arial Narrow",Arial,sans-serif;font-stretch:75%;user-select:none;-webkit-user-select:none;display:flex}
+#stage{position:relative;flex:1;height:100%}
+canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+h1{position:absolute;left:24px;top:max(18px,env(safe-area-inset-top));margin:0;font-size:36px;line-height:1.05;font-weight:700;pointer-events:none}
+#read{position:absolute;left:24px;bottom:max(16px,env(safe-area-inset-bottom));font-size:17px;font-variant-numeric:tabular-nums;pointer-events:none}
+#panel{width:290px;height:100%;overflow-y:auto;background:#1d1420;color:#fff;color-scheme:dark;padding:20px max(20px,env(safe-area-inset-right)) max(20px,env(safe-area-inset-bottom)) 20px;display:flex;flex-direction:column;gap:18px}
+fieldset{border:0;margin:0;padding:0}
+legend,label.row{padding:0;margin:0 0 7px;font-size:15px;color:#d8c9d6;display:flex;justify-content:space-between;width:100%}
+.opts{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+#tool,#liquids{grid-template-columns:repeat(3,1fr)}
+.opts label{position:relative;display:grid;place-items:center;min-height:44px;padding:4px 3px;line-height:1.15;border-radius:5px;background:#37283b;cursor:pointer;text-align:center;font-size:15px}
+.opts input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+.opts label:has(:checked){background:#f0ab2e;color:#1d1420;font-weight:700}
+.opts label:has(:focus-visible),button:focus-visible{outline:3px solid #fff;outline-offset:2px}
+#liquids label{grid-template-rows:18px auto;gap:3px;padding-top:7px;font-size:14px}
+#liquids i{width:18px;height:18px;border-radius:50%;border:1px solid #ffffff66}
+input[type=range]{width:100%;height:32px;margin:0;accent-color:#f0ab2e;display:block}
+#acts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:auto;position:sticky;bottom:-20px;margin-bottom:-20px;background:#1d1420;padding:8px 0 20px}
+button{font:inherit;font-weight:700;font-size:17px;min-height:48px;border:0;border-radius:5px;background:#fff;color:#1d1420;cursor:pointer}
+@media(max-width:700px){body{flex-direction:column}#stage{min-height:46%}h1{font-size:28px;left:16px}#read{left:16px;font-size:15px}#liquids{grid-template-columns:repeat(6,1fr)}#liquids label{font-size:12px}#acts{bottom:-14px;margin-bottom:-14px;padding-bottom:14px}#panel{width:100%;height:auto;max-height:54%;gap:12px;padding:14px 16px max(14px,env(safe-area-inset-bottom))}}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="view" aria-label="Fabric stretched in a frame"></canvas>
+  <h1>Fabric lab</h1>
+  <div id="read">Loading</div>
+</div>
+<form id="panel">
+  <fieldset><legend>Tool <span id="hint">drag on the fabric</span></legend><div class="opts" id="tool"></div></fieldset>
+  <fieldset><legend>Liquid</legend><div class="opts" id="liquids"></div></fieldset>
+  <fieldset><legend>Weave</legend><div class="opts" id="weave"></div></fieldset>
+  <fieldset><legend>Color</legend><div class="opts" id="dye"></div></fieldset>
+  <fieldset><legend>Form behind the fabric</legend><div class="opts" id="form"></div></fieldset>
+  <div><label class="row" for="denier">Thickness <span id="denierOut"></span></label><input type="range" id="denier" min="10" max="80" step="5" value="20"></div>
+  <div><label class="row" for="press">Press</label><input type="range" id="press" min="0" max="1" step=".01" value=".62"></div>
+  <div><label class="row" for="tilt">Tilt</label><input type="range" id="tilt" min="-1.4" max="1.4" step=".01" value=".25"></div>
+  <div id="acts"><button type="button" id="mend">Mend</button><button type="button" id="wipe">Wipe clean</button></div>
+</form>
+<script>
+{
+const $ = id => document.getElementById(id);
+const SIDE = 65, FILM = 192, HEADER = 64;
+const TOOLS = ['Pull', 'Snag', 'Pour'], HINTS = ['drag on the fabric', 'click or drag to cut', 'hold on the fabric'];
+const LIQUIDS = [['Water', '#cfe9f2'], ['Violet ink', '#5a1fb8'], ['Turquoise', '#12b5b0'], ['Carmine', '#c3123a'], ['White gel', '#ffffff'], ['Honey', '#d98a12']];
+const WEAVES = ['Nylon', 'Fishnet', 'Lace', 'Cable knit'], FORMS = ['None', 'Ball', 'Bar', 'Cube'];
+const DYES = [['Black', [.022, .018, .028]], ['Ivory', [.80, .74, .64]], ['Cobalt', [.03, .09, .52]], ['Plum', [.22, .02, .13]]];
+function options(id, names, picked, paint) {
+  $(id).innerHTML = names.map((n, i) => `<label>${paint ? `<i style="background:${paint[i]}"></i>` : ''}<input type="radio" id="${id}${i}" name="${id}" value="${i}"${i === picked ? ' checked' : ''}>${n}</label>`).join('');
+}
+options('tool', TOOLS, 0); options('liquids', LIQUIDS.map(l => l[0]), 1, LIQUIDS.map(l => l[1])); options('weave', WEAVES, 0); options('dye', DYES.map(d => d[0]), 0); options('form', FORMS, 1);
+const pick = id => +document.querySelector(`#${id} :checked`).value;
+
+const gl = $('view').getContext('webgl2', { antialias: true, powerPreference: 'high-performance' });
+const KEY = [.42, .72, .55].map((x, _, a) => x / Math.hypot(...a)); // Direction toward the key light.
+
+const COMMON = `#version 300 es
+precision highp float;
+const vec3 KEY = vec3(${KEY.map(x => x.toFixed(4))});
+vec3 room(vec3 d) { // Warm studio with a softbox above and to the right.
+  vec3 c = mix(vec3(.50,.26,.05), vec3(1.0,.66,.24), smoothstep(-.5, .7, d.y));
+  return c + vec3(2.4,2.2,2.0) * smoothstep(.80, .93, dot(d, KEY));
+}
+vec3 tone(vec3 x) { x *= .8; return pow(clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14), 0., 1.), vec3(1./2.2)); }`;
+const SOLID_VS = COMMON + `
+layout(location=0) in vec3 pos; layout(location=1) in vec3 nrm; uniform mat4 vp, model; out vec3 world, n;
+void main() { vec4 w = model * vec4(pos, 1.); world = w.xyz;
+  vec3 s = vec3(dot(model[0],model[0]), dot(model[1],model[1]), dot(model[2],model[2])); n = mat3(model) * (nrm / s);
+  gl_Position = vp * w; gl_Position.z = 2.*gl_Position.z - gl_Position.w; }`;
+const SOLID_FS = COMMON + `
+in vec3 world, n; uniform vec3 eye, albedo; uniform float gloss; out vec4 color;
+void main() { vec3 N = normalize(n), V = normalize(eye - world);
+  float d = max(dot(N, KEY), 0.), f = .04 + .96 * pow(1. - clamp(dot(N, V), 0., 1.), 5.);
+  vec3 c = albedo * (mix(vec3(.38,.22,.10), vec3(.62,.50,.42), N.y*.5+.5) + vec3(1.25,1.15,1.0) * d);
+  color = vec4(tone(c + room(reflect(-V, N)) * f * gloss), 1.); }`;
+const CLOTH_VS = COMMON + `
+layout(location=0) in vec3 pos; layout(location=1) in vec3 nrm; layout(location=2) in vec2 state; layout(location=3) in vec2 uv;
+uniform mat4 vp; out vec3 world, n; out vec2 st, wear;
+void main() { world = pos; n = nrm; st = uv; wear = state; gl_Position = vp * vec4(pos, 1.); gl_Position.z = 2.*gl_Position.z - gl_Position.w; }`;
+const CLOTH_FS = COMMON + `
+in vec3 world, n; in vec2 st, wear;
+uniform vec3 eye, dye; uniform float denier; uniform int weave; uniform sampler2D film, soaked; out vec4 color;
+float line(float d, float w, float a) { return 1. - smoothstep(w - a, w + a, d); }
+float hash(vec2 p) { return fract(sin(dot(p, vec2(41.3, 289.1))) * 45758.5); }
+// Yarn cover in x (0 hole, 1 solid) and yarn height in y. Patterns fade to their average when too fine to draw.
+vec2 yarn(vec2 p, float w, float stretch) {
+  if (weave == 0) { // Fine knit: columns of loops with a small gap between them.
+    vec2 q = p * vec2(190., 150.); float a = max(fwidth(q.x), fwidth(q.y));
+    float loop = abs(fract(q.x + .16 * sin(6.283 * q.y)) - .5) * 2., rib = .5 + .5 * cos(6.283 * q.y);
+    float c = clamp(1. - smoothstep(.42 * w + .25, .42 * w + .65, loop) + .22 * rib, 0., 1.), far = smoothstep(.28, .75, a);
+    return vec2(mix(c, .56 + .30 * w, far), mix((1. - loop) * .7 + rib * .3, .5, far));
+  }
+  if (weave == 1) { // Fishnet: crossing diagonals that thicken at the knots.
+    vec2 q = vec2(p.x + p.y, p.x - p.y) * 21., g = abs(fract(q) - .5); float a = max(fwidth(q.x), fwidth(q.y));
+    float d = .5 - max(g.x, g.y), knot = length(vec2(.5) - g), t = .045 + .055 * w;
+    return vec2(max(line(d, t, a), line(knot, t * 2.1, a)), max(1. - d / t, 0.));
+  }
+  if (weave == 2) { // Lace: fine hexagonal net carrying rows of petalled flowers.
+    vec2 q = p * vec2(7., 7.); q.x += .5 * mod(floor(q.y), 2.); vec2 c = fract(q) - .5; float r = length(c), th = atan(c.y, c.x), a = fwidth(q.y) * 1.2;
+    float petal = .27 + .15 * cos(6. * th), fill = line(r, petal, a), edge = line(abs(r - petal), .022, a), eye2 = line(abs(r - .085), .022, a);
+    float vein = .55 + .45 * step(.5, fract(r * 26. + sin(th * 6.) * .4)) * fill;
+    vec2 m = p * 62.; m = vec2(m.x + .577 * m.y, 1.155 * m.y); vec2 g = abs(fract(m) - .5); float b = max(fwidth(m.x), fwidth(m.y));
+    float net = mix(max(line(.5 - g.x, .10 + .05 * w, b), line(.5 - g.y, .10 + .05 * w, b)), .38, smoothstep(.35, .8, b));
+    return vec2(max(max(net, fill * vein * .92), max(edge, eye2)), max(edge, eye2) * .9 + fill * .5);
+  }
+  // Cable knit: braided ropes between columns of V stitches.
+  float lane = p.x * 7., x = fract(lane) - .5, y = p.y * 9.; vec2 s = vec2(x * 13., p.y * 58. + abs(fract(x * 13.) - .5) * 1.5);
+  float a = max(fwidth(s.x), fwidth(s.y)), v = mix(1. - abs(fract(s.y) - .5) * 1.3, .65, smoothstep(.4, 1., a));
+  float s1 = .15 * sin(6.283 * y * .5), r1 = max(1. - abs(x - s1) / .13, 0.), r2 = max(1. - abs(x + s1) / .13, 0.);
+  float front = smoothstep(-.45, .45, cos(6.283 * y * .5)), rope = max(sqrt(r1) * mix(.72, 1., front), sqrt(r2) * mix(1., .72, front));
+  return vec2(min(.90 + .10 * v + rope, 1.), max(rope * 1.7, .38) * (.72 + .28 * v));
+}
+void main() {
+  vec3 N = normalize(n + vec3(0, 0, 1e-6)), V = normalize(eye - world); float side = dot(N, V) < 0. ? -1. : 1.; N *= side;
+  float ndv = clamp(dot(N, V), .06, 1.), strain = max(wear.x, 0.), w = clamp((denier - 10.) / 70., 0., 1.);
+  vec2 k = yarn(st, w, strain);
+  vec3 T = dFdx(world) * dFdy(st.y) - dFdy(world) * dFdx(st.y); T = dot(T, T) > 1e-24 ? normalize(T) : vec3(1, 0, 0);
+  vec3 B = normalize(cross(N, T) + vec3(0, 1e-6, 0));
+  vec4 liquid = texture(film, st), stain = texture(soaked, st);
+  float px = 1. / float(${FILM}), h = liquid.a;
+  vec2 dh = vec2(texture(film, st + vec2(px, 0)).a - texture(film, st - vec2(px, 0)).a, texture(film, st + vec2(0, px)).a - texture(film, st - vec2(0, px)).a);
+  float bump = weave == 3 ? 2.2 : weave == 0 ? .10 : .5;
+  vec3 du = dFdx(world), dv = dFdy(world); float det = dot(du, cross(dv, N));
+  vec3 slope = (cross(dv, N) * dFdx(k.y) + cross(N, du) * dFdy(k.y)) * sign(det) / max(abs(det), 1e-9) * .0035 * bump;
+  vec3 F = normalize(N - clamp(slope, vec3(-.7), vec3(.7)));
+
+  // Stretch opens the knit. Looking along the sheet crosses more yarn, so edges read denser.
+  float cover = k.x, sheer = weave == 3 ? 1. : weave == 0 ? mix(.62, .97, w) : mix(.86, .99, w);
+  if (weave == 0) sheer = clamp(sheer / (1. + strain * 2.6), 0., 1.);
+  float dense = 1. - pow(1. - clamp(cover * sheer, 0., .985), 1. / mix(1., ndv, weave == 0 ? .9 : .25));
+  // A run leaves only the cross threads of its column.
+  float rungs = smoothstep(.25, .6, abs(fract(st.y * 190.) - .5) * 2.) * .5, hurt = smoothstep(.12, .5, wear.y);
+  dense *= mix(1., rungs, hurt);
+
+  float wet = stain.a; vec3 base = dye;
+  // Stain starts white and stays after drying. It tints pale fabric fully and lifts dark fabric a little.
+  float dyed = 1. - min(min(stain.r, stain.g), stain.b); base = mix(base * stain.rgb, stain.rgb * .5, dyed * .45); base *= 1. - .35 * wet;
+  float nl = dot(F, KEY), diff = max(nl, 0.) * .85 + max(-nl, 0.) * .35 * (1. - w);
+  vec3 lit = base * (vec3(.62,.46,.34) + vec3(1.5,1.4,1.25) * diff);
+  // Threads shine across their length, which gives nylon its long highlights.
+  vec3 H = normalize(KEY + V); float th = dot(B, H), sheen = pow(sqrt(max(1. - th*th, 0.)), mix(38., 70., wet)) * smoothstep(-.1, .5, dot(N, KEY));
+  float rim = pow(1. - ndv, 3.);
+  vec3 glow = (vec3(1.,.93,.84) * sheen * (weave == 0 ? .11 : .03) + room(reflect(-V, F)) * rim * .07) * mix(.55, 1., cover);
+  vec3 premul = lit * dense + glow * dense;
+  float alpha = dense;
+
+  // Liquid lies on top as a glossy lens with its own color.
+  float body = smoothstep(.03, .12, h); if (body > 0. && side > 0.) {
+    vec3 L = normalize(N - (T * dh.x + B * dh.y) * 2.4); float f = .03 + .97 * pow(1. - clamp(dot(L, V), 0., 1.), 5.), thick = 1. - exp(-h * 7.);
+    float clear = smoothstep(.55, .9, min(min(liquid.r, liquid.g), liquid.b)) * step(liquid.r + .02, liquid.b);
+    float solid = mix(mix(.62, .98, thick), .12, clear);
+    vec3 fluid = liquid.rgb * (vec3(.60,.52,.46) + vec3(1.2,1.1,1.) * max(dot(L, KEY), 0.));
+    vec3 shine = room(reflect(-V, L)) * f + vec3(1.6) * pow(max(dot(L, H), 0.), 220.);
+    float a = body * solid;
+    premul = premul * (1. - a) + fluid * a + shine * body; alpha = alpha * (1. - a) + a;
+  }
+  if (alpha < .004) discard;
+  // Tone map the color itself, then blend, so thin fabric does not wash out.
+  color = vec4(tone(premul / max(alpha, .02)) * alpha, alpha);
+}`;
+const FIBER_VS = COMMON + `
+layout(location=0) in vec3 anchor; layout(location=1) in vec3 dir; uniform mat4 vp; uniform float t;
+void main() { int seg = gl_VertexID / 2 + gl_VertexID % 2; float s = float(seg) / 5.; float id = float(gl_InstanceID);
+  vec3 side = normalize(cross(dir, vec3(.3, .2, 1.)) + 1e-5); float curl = sin(s * 5. + id * 2.1 + t * .7) * .006 * s + .012 * s * s * sin(id * 7.7);
+  gl_Position = vp * vec4(anchor + dir * s * (1.2 + .6 * sin(id * 3.3)) + side * curl + vec3(0., -.010 * s * s, .010 * s), 1.);
+  gl_Position.z = 2.*gl_Position.z - gl_Position.w; }`;
+const FIBER_FS = COMMON + `uniform vec3 dye; out vec4 color; void main() { color = vec4(tone(dye * 1.6 + .02) * .8, .8); }`;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p); const u = {};
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) { const n = gl.getActiveUniform(p, i).name; u[n] = gl.getUniformLocation(p, n); }
+  return { p, u };
+}
+const attrib = (i, size, stride, offset, divisor = 0) => { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, size, gl.FLOAT, false, stride, offset); gl.vertexAttribDivisor(i, divisor); };
+
+// --- Pointer: act on the fabric when it is under the pointer, otherwise orbit --------------------------
+const at = { x: 0, y: 0, down: false, orbit: false, asked: 0, id: null };
+const view = { yaw: .5, pitch: .08, dist: 3.5 }, touches = new Map(); let gap = 0;
+const canvas = $('view');
+const place = e => { const r = canvas.getBoundingClientRect(); at.x = (e.clientX - r.left) / r.width * 2 - 1; at.y = 1 - (e.clientY - r.top) / r.height * 2; };
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId); touches.set(e.pointerId, [e.clientX, e.clientY]); gap = 0;
+  if (touches.size > 1) { at.down = false; at.orbit = true; return; }
+  place(e); at.down = e.button === 0; at.orbit = !at.down; at.asked = at.down ? 3 : 0;
+});
+canvas.addEventListener('pointermove', e => {
+  const was = touches.get(e.pointerId); if (!was) return;
+  touches.set(e.pointerId, [e.clientX, e.clientY]);
+  if (touches.size > 1) { const [a, b] = [...touches.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]); if (gap) zoom(gap / d); gap = d; }
+  if (at.orbit) { view.yaw -= (e.clientX - was[0]) * .006 / touches.size; view.pitch = Math.max(-1.1, Math.min(1.2, view.pitch + (e.clientY - was[1]) * .006 / touches.size)); }
+  place(e);
+});
+for (const n of ['pointerup', 'pointercancel']) canvas.addEventListener(n, e => { touches.delete(e.pointerId); if (!touches.size) at.down = at.orbit = false; });
+const zoom = k => { view.dist = Math.max(1.1, Math.min(6, view.dist * k)); };
+canvas.addEventListener('wheel', e => { e.preventDefault(); zoom(Math.exp(e.deltaY * .001)); }, { passive: false });
+
+// --- Simulation bridge -----------------------------------------------------------------------------------
+let wasm, lab, out, size, idx, surf, soak, version = -1, indices = 0, forms = [], last = 0, frames = 0;
+const f32 = (p, n) => new Float32Array(wasm.memory.buffer, p, n), u8 = (p, n) => new Uint8Array(wasm.memory.buffer, p, n);
+const alloc = n => wasm.blood_alloc(n, 16) >>> 0;
+const cloth = {}, fiber = {}, tex = [];
+function setup() {
+  size = wasm.lab_frame_size(); out = alloc(size * 4); idx = alloc(64 * 64 * 6 * 4); surf = alloc(FILM * FILM * 4); soak = alloc(FILM * FILM * 4);
+  const cap = 20000, buf = alloc(cap * 4);
+  forms = [0, 1, 2, 3, 4].map(k => {
+    wasm.lab_mesh(k, buf, cap); const f = f32(buf, cap), nv = f[0], ni = f[1], vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, f.slice(2, 2 + nv * 6), gl.STATIC_DRAW); attrib(0, 3, 24, 0); attrib(1, 3, 24, 12);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, Uint32Array.from(f.subarray(2 + nv * 6, 2 + nv * 6 + ni)), gl.STATIC_DRAW);
+    return { vao, n: ni };
+  });
+  wasm.blood_free(buf, cap * 4);
+  cloth.vao = gl.createVertexArray(); gl.bindVertexArray(cloth.vao);
+  cloth.vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, cloth.vb); gl.bufferData(gl.ARRAY_BUFFER, SIDE * SIDE * 32, gl.DYNAMIC_DRAW); attrib(0, 3, 32, 0); attrib(1, 3, 32, 12); attrib(2, 2, 32, 24);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, Float32Array.from({ length: SIDE * SIDE * 2 }, (_, i) => (i % 2 ? (i >> 1) / SIDE | 0 : (i >> 1) % SIDE) / (SIDE - 1)), gl.STATIC_DRAW); attrib(3, 2, 8, 0);
+  cloth.ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cloth.ib);
+  fiber.vao = gl.createVertexArray(); gl.bindVertexArray(fiber.vao); fiber.vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, fiber.vb); gl.bufferData(gl.ARRAY_BUFFER, 1500 * 24, gl.DYNAMIC_DRAW); attrib(0, 3, 24, 0, 1); attrib(1, 3, 24, 12, 1);
+  gl.bindVertexArray(null);
+  for (let i = 0; i < 2; i++) { tex[i] = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex[i]); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.SRGB8_ALPHA8, FILM, FILM);
+    for (const [k, v] of [['MIN_FILTER', gl.LINEAR], ['MAG_FILTER', gl.LINEAR], ['WRAP_S', gl.CLAMP_TO_EDGE], ['WRAP_T', gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], v); }
+  // Opens mid-use, with a few pours already running.
+  wasm.lab_pour(lab, .34, .16, .045, 3.2, 1); wasm.lab_pour(lab, .62, .12, .04, 2.8, 2); wasm.lab_pour(lab, .80, .22, .035, 2.2, 3); wasm.lab_pour(lab, .48, .08, .035, 2.4, 4);
+}
+const solid = program(SOLID_VS, SOLID_FS), knit = program(CLOTH_VS, CLOTH_FS), thread = program(FIBER_VS, FIBER_FS);
+const boxAt = (m, x, y, z, sx, sy, sz) => { const o = new Float32Array(16); for (let i = 0; i < 3; i++) { o[i] = m[i]*sx; o[4+i] = m[4+i]*sy; o[8+i] = m[8+i]*sz; o[12+i] = m[i]*x + m[4+i]*y + m[8+i]*z + m[12+i]; } o[15] = 1; return o; };
+
+function draw(now) {
+  const f = f32(out, size), vp = f.slice(0, 16), frame = f.subarray(16, 32), body = f.slice(32, 48), eye = f.slice(48, 51), ends = f[54], form = pick('form'), dye = DYES[pick('dye')][1];
+  gl.bindBuffer(gl.ARRAY_BUFFER, cloth.vb); gl.bufferSubData(gl.ARRAY_BUFFER, 0, f, HEADER, SIDE * SIDE * 8);
+  if (ends) { gl.bindBuffer(gl.ARRAY_BUFFER, fiber.vb); gl.bufferSubData(gl.ARRAY_BUFFER, 0, f, HEADER + SIDE * SIDE * 8, ends * 6); }
+  if (f[52] !== version) { version = f[52]; indices = wasm.lab_indices(lab, idx, 64 * 64 * 6); gl.bindVertexArray(cloth.vao); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(wasm.memory.buffer, idx, indices), gl.DYNAMIC_DRAW); }
+  wasm.lab_film(lab, surf, FILM * FILM * 4, soak, FILM * FILM * 4);
+  [surf, soak].forEach((p, i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, tex[i]); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, FILM, FILM, gl.RGBA, gl.UNSIGNED_BYTE, u8(p, FILM * FILM * 4)); });
+
+  gl.viewport(0, 0, canvas.width, canvas.height); gl.clearColor(.941, .671, .180, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE); gl.depthMask(true);
+  gl.useProgram(solid.p); gl.uniformMatrix4fv(solid.u.vp, false, vp); gl.uniform3fv(solid.u.eye, eye);
+  const mesh = (k, m, albedo, gloss) => { gl.uniformMatrix4fv(solid.u.model, false, m); gl.uniform3fv(solid.u.albedo, albedo); gl.uniform1f(solid.u.gloss, gloss); gl.bindVertexArray(forms[k].vao); gl.drawElements(gl.TRIANGLES, forms[k].n, gl.UNSIGNED_INT, 0); };
+  if (form) mesh(form, body, [.86, .80, .74], .5);
+  const r = .824 + .022, steel = [.035, .02, .04];
+  for (const s of [-1, 1]) { mesh(4, boxAt(frame, 0, s * r, 0, 2 * r + .045, .045, .05), steel, .3); mesh(4, boxAt(frame, s * r, 0, 0, .045, 2 * r, .05), steel, .3); }
+  // Far side of the fabric first, then the near side.
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.enable(gl.CULL_FACE); gl.depthMask(false);
+  gl.useProgram(knit.p); gl.uniformMatrix4fv(knit.u.vp, false, vp); gl.uniform3fv(knit.u.eye, eye); gl.uniform3fv(knit.u.dye, dye);
+  gl.uniform1f(knit.u.denier, +$('denier').value); gl.uniform1i(knit.u.weave, pick('weave')); gl.uniform1i(knit.u.film, 0); gl.uniform1i(knit.u.soaked, 1);
+  gl.bindVertexArray(cloth.vao);
+  for (const face of [gl.FRONT, gl.BACK]) { gl.cullFace(face); gl.drawElements(gl.TRIANGLES, indices, gl.UNSIGNED_INT, 0); }
+  gl.disable(gl.CULL_FACE);
+  if (ends) { gl.useProgram(thread.p); gl.uniformMatrix4fv(thread.u.vp, false, vp); gl.uniform3fv(thread.u.dye, dye); gl.uniform1f(thread.u.t, now / 1000); gl.bindVertexArray(fiber.vao); gl.drawArraysInstanced(gl.LINES, 0, 10, ends); }
+  gl.depthMask(true); gl.bindVertexArray(null);
+  if (frames++ % 12 === 0) $('read').textContent = `${f[51]} threads snapped`;
+}
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = Math.min((now - last) / 1000, .1); last = now;
+  const ratio = Math.min(devicePixelRatio, 2), box = canvas.getBoundingClientRect(), w = Math.max(box.width * ratio | 0, 1), h = Math.max(box.height * ratio | 0, 1);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  const wide = Math.min(1, w / h / .95);
+  wasm.lab_frame(lab, dt, w / h, view.yaw, view.pitch, view.dist / wide, pick('tool'), +at.down, at.x, at.y, pick('liquids'), pick('form'), +$('press').value, +$('tilt').value, out, size);
+  if (at.asked && --at.asked === 0 && f32(out, size)[53] === 0) { at.down = false; at.orbit = true; }
+  draw(now);
+}
+const thickness = () => { $('denierOut').textContent = `${$('denier').value} denier`; };
+thickness(); $('denier').addEventListener('input', thickness);
+$('denier').addEventListener('change', () => { wasm?.lab_denier(lab, +$('denier').value); version = -1; });
+$('tool').addEventListener('change', () => { $('hint').textContent = HINTS[pick('tool')]; });
+$('liquids').addEventListener('change', () => { $('tool2').checked = true; $('hint').textContent = HINTS[2]; });
+$('mend').addEventListener('click', () => wasm?.lab_mend(lab)); $('wipe').addEventListener('click', () => wasm?.lab_wipe(lab));
+$('panel').addEventListener('submit', e => e.preventDefault());
+(async () => {
+  const res = await fetch('play.wasm'); if (!res.ok) throw Error('play.wasm did not load');
+  wasm = (await WebAssembly.instantiate(await res.arrayBuffer(), {})).instance.exports; wasm.__wasm_call_ctors?.();
+  lab = wasm.lab_new(+$('denier').value); setup(); requestAnimationFrame(t => { last = t; tick(t); });
+})().catch(e => { $('read').textContent = `Could not start: ${e.message}`; });
+}
+</script>
+</body>
+</html>

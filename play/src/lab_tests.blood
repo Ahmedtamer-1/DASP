@@ -1,0 +1,83 @@
+/// Tests for the fabric lab: the form tents the sheet, tools act on it, and liquid runs down it.
+namespace dasp_play
+
+priv fn aim(x: f32, y: f32) -> math.Ray {
+    math.Ray.new(math.Vec3.new(x, LAB_CENTER_Y + y, 3.0), math.Vec3.NEG_Z)
+}
+
+priv fn run(mut l: Lab, input: LabInput, frames: u32) {
+    for _i in 0u32..frames {
+        l.update(input, STEP)
+    }
+}
+
+priv fn front(l: Lab) -> f32 {
+    let z = std.f32.NEG_INFINITY
+    for i in 0u32..(LAB_SIDE * LAB_SIDE) {
+        assert l.cloth.position(i).is_finite()
+        z = std.f32.max(z, l.cloth.position(i).z)
+    }
+    z
+}
+
+test "pressing the ball tents the sheet without piercing it" {
+    let l = Lab.new(20.0)?
+    run(mut l, LabInput { ray: aim(0.0, 0.0), press: 0.0 }, 60u32)
+    let flat = front(l)
+    run(mut l, LabInput { ray: aim(0.0, 0.0), press: 0.7 }, 120u32)
+    assert front(l) > flat + 0.15
+    let ball = l.form_transform().pos
+    for i in 0u32..(LAB_SIDE * LAB_SIDE) {
+        assert l.cloth.position(i).distance(ball) > 0.299
+    }
+    assert l.cloth.torn_count() == 0u64
+}
+
+test "snagging opens the fabric and mending closes it" {
+    let l = Lab.new(10.0)?
+    let whole = l.cloth.live_indices().len()
+    run(mut l, LabInput { ray: aim(0.0, 0.0) }, 60u32)
+    run(mut l, LabInput { ray: aim(0.0, 0.1), tool: .Snag, down: true }, 5u32)
+    assert l.engaged
+    assert l.cloth.torn_count() > 0u64
+    l.cloth.mend()
+    assert l.cloth.torn_count() == 0u64
+    assert l.cloth.live_indices().len() == whole
+}
+
+test "poured water runs down the sheet" {
+    let l = Lab.new(40.0)?
+    run(mut l, LabInput { ray: aim(0.0, 0.5), tool: .Pour, down: true, form: .None }, 60u32)
+    assert l.film.volume() + l.film.absorbed() > 0.0
+    let edge = (LAB_FILM * LAB_FILM * 4u32).to_u64()
+    let before: Vec<u8> = Vec.filled(edge, 0u8)
+    let soaked: Vec<u8> = Vec.filled(edge, 0u8)
+    run(mut l, LabInput { ray: aim(0.0, 0.0), form: .None }, 90u32)
+    l.film.write_pixels(mut before, mut soaked)
+    // The wet patch reaches below where it was poured.
+    let below = false
+    for row in 0u32..LAB_FILM {
+        let spot = l.cloth.position((row * LAB_CELLS / LAB_FILM) * LAB_SIDE + LAB_SIDE / 2u32)
+        if spot.y < LAB_CENTER_Y + 0.3 {
+            for col in 0u32..LAB_FILM {
+                below = below || soaked[((row * LAB_FILM + col) * 4u32 + 3u32).to_u64()] > 20u8
+            }
+        }
+    }
+    assert below
+}
+
+test "a pull follows the pointer and lets go cleanly" {
+    let l = Lab.new(15.0)?
+    let idle = LabInput { ray: aim(0.0, 0.0), form: .None }
+    run(mut l, idle, 30u32)
+    let flat = front(l)
+    for i in 0u32..60u32 {
+        run(mut l, LabInput { ray: aim(0.004 * i.to_f32(), 0.0), form: .None, down: true }, 1u32)
+    }
+    assert l.engaged
+    assert front(l) > flat + 0.08
+    run(mut l, idle, 240u32)
+    assert !l.engaged
+    assert front(l) < flat + 0.1
+}

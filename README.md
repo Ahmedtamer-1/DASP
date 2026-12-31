@@ -54,7 +54,7 @@ DASP is a general-purpose 3D game engine written in [Blood](https://github.com/a
 
 ![DASP playground: a caped runner heading for simulated curtains and flags](docs/assets/playground.jpg)
 
-`play/` is a small parkour course that uses every movement ability. The whole game (physics, movement, cloth, scene) is a **217 KB WebAssembly file, 91 KB gzipped**, with no host imports. The page around it is one hand-written HTML file with a WebGL2 renderer.
+`play/` is a small parkour course that uses every movement ability. The whole game, together with the fabric lab below, is a **295 KB WebAssembly file, 124 KB gzipped**, with no host imports. The page around it is one hand-written HTML file with a WebGL2 renderer.
 
 ```sh
 ./play/web/build.sh
@@ -71,12 +71,21 @@ python3 -m http.server -d play/web/dist
 | `E` or click | Dash |
 | `R` | Restart |
 
+### Fabric lab
+
+![Fabric lab: a ball pressing through sheer black nylon while ink and gel run down it](docs/assets/fabric.jpg)
+
+`play/web/fabric.html` is built alongside the playground and shares its WebAssembly file. A 65x65 knit sheet is stretched in a frame while a ball, bar, or cube presses into it. Pull it, snag it to start runs, pour six liquids over it, swap between nylon, fishnet, lace, and cable knit, and mend it. All physics runs on the CPU in Blood; the knit itself is drawn by the page's shader.
+
 ---
 
 ## Features
 
 - **Momentum movement (`dasp.loco`)** — A kinematic capsule with run, sprint, slide, variable-height jump, air jump, wall run, wall jump, dash, ledge climb, stair stepping, slope limits, coyote time, jump buffering, and moving-platform carry. It reports events and a pose (heading, lean, squash, crouch, stride) for a character model to follow, and AI can drive the same code.
 - **Real cloth (`dasp.cloth`)** — XPBD simulation of any triangle mesh: stretch, bend, tethers, wind with gusts, friction against every collider, self-collision, and pins that follow entities. Used for capes, flags, and curtains.
+- **Tearing and runs:** `ClothConfig.knit(denier)` gives stretchy fabric from sheer to dense. Threads snap under strain, runs travel along the knit, `grab` pulls a soft tent, and `mend` restores everything at once.
+- **Surface liquids (`dasp.fluid`):** a conservative height-field solver on the fabric's UV square. Drops bead, cling, run, soak in, stain, and drain through holes.
+- **Secondary motion (`dasp.sway`):** `Strand` for hair, tails, and straps; `Bob` for ears, pouches, and charms.
 - **Stable rigid bodies (`dasp.phys`)** — Sequential impulses with warm starting, box SAT manifolds, friction, rolling, tumbling, and stacks that come to rest.
 - **Chase camera (`dasp.cam`)** — Spring follow with look-ahead, speed field of view, landing dip, wall-run roll, and wall avoidance.
 - **Atmospheric Sky & IBL (`dasp.light`)** — Rayleigh/Mie horizon-to-zenith sky dome, procedural Perlin fBm clouds, HDR sun disc, and roughness-aware diffuse/specular IBL (`golden_hour`, `daylight`, `studio_night`).
@@ -105,9 +114,12 @@ python3 -m http.server -d play/web/dist
 | [`dasp/src/collide.blood`](dasp/src/collide.blood) | `dasp.col` | Collider snapshots, signed distances, capsule and sphere sweeps shared by movement, cloth, and camera |
 | [`dasp/src/locomotion.blood`](dasp/src/locomotion.blood) | `dasp.loco` | `Mover`, `MoveConfig` tuning, `MoveEvents`, `MovePose` |
 | [`dasp/src/cloth.blood`](dasp/src/cloth.blood) | `dasp.cloth` | XPBD `Cloth` from any mesh, `ClothConfig` tuning, pins and attachments |
+| [`dasp/src/fluid.blood`](dasp/src/fluid.blood) | `dasp.fluid` | `Film` liquid solver and six `Liquid` presets |
+| [`dasp/src/sway.blood`](dasp/src/sway.blood) | `dasp.sway` | `Strand` chains and `Bob` soft attachments |
 | [`dasp/src/loop.blood`](dasp/src/loop.blood) | `dasp.engine` | Swappable `Input` service, `Engine` stepping, `spawn_character`, `dress_character`, `add_cloth`, shadow/reflection scene building, frustum-culled HDR rendering, `render_with_hud`, `submit_gpu` |
 | [`dasp/src/export.blood`](dasp/src/export.blood) | `dasp.export` | PNG, JPEG, BMP, GIF, PPM, world `.obj` + `.mtl`, JSON scene round-trip, `.wgsl`, self-contained HTML5/WebGL2 Studio export |
 | [`demo/src/main.blood`](demo/src/main.blood) | `dasp_demo` | Golden-hour showcase scene, CLI flags, frame-sequence capture, and full 9-file export run |
+| [`play/src/lab.blood`](play/src/lab.blood) | `dasp_play` | Fabric lab: frame, pressing forms, tools |
 | [`play/src/course.blood`](play/src/course.blood) | `dasp_play` | Playground course, orbs, checkpoints, frame blending |
 | [`play/src/web.blood`](play/src/web.blood) | `dasp_play` | WebAssembly exports used by [`play/web/index.html`](play/web/index.html) |
 
@@ -130,7 +142,7 @@ blood build dasp_demo.main -o dasp_demo
 ./dasp_demo
 ```
 
-The workspace currently passes **128/128** unit and integration tests with **0 lint warnings**.
+The workspace currently passes **179/179** unit and integration tests with **0 lint warnings**.
 
 ---
 
