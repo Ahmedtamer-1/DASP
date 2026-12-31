@@ -23,6 +23,7 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:
 #menu div{display:flex;gap:8px}
 #menu .go{gap:22px;align-items:center;flex-wrap:wrap}
 #menu .go a{color:#fff;font-size:20px;font-weight:700;padding:12px 0}
+#menu label{font-size:18px;display:flex;gap:8px;align-items:center;cursor:pointer;min-height:44px}#menu input{width:20px;height:20px;accent-color:#7ff2ff}
 #menu #who{margin:12px 0 0;font-size:17px;min-height:1.35em}
 dt{font-weight:700;color:#7ff2ff}dd{margin:0}
 button{font:inherit;font-size:22px;font-weight:700;line-height:1;color:#3a1830;background:#7ff2ff;border:0;border-radius:6px;padding:14px 30px;min-height:48px;cursor:pointer;align-self:flex-start}
@@ -52,11 +53,12 @@ button:focus-visible{outline:3px solid #fff;outline-offset:3px}
     <div><dt>WASD</dt><dd>move</dd></div><div><dt>Mouse</dt><dd>look</dd></div>
     <div><dt>Space</dt><dd>jump, climb ledges</dd></div><div><dt>Shift</dt><dd>sprint</dd></div>
     <div><dt>C or Ctrl</dt><dd>slide</dd></div><div><dt>E or click</dt><dd>dash</dd></div>
-    <div><dt>R</dt><dd>restart</dd></div><div><dt>V</dt><dd>change character</dd></div><div><dt>Gamepad</dt><dd>also works</dd></div>
+    <div><dt>R</dt><dd>restart</dd></div><div><dt>V</dt><dd>change character</dd></div><div><dt>L</dt><dd>lens flare</dd></div><div><dt>Gamepad</dt><dd>also works</dd></div>
   </dl>
-  <div class="go"><button id="go" disabled>Loading</button><a href="creator.html">Character creator</a></div>
+  <div class="go"><button id="go" disabled>Loading</button><a href="creator.html">Character creator</a><label><input type="checkbox" id="flare" checked> Lens flare</label></div>
   <p id="who"></p>
 </div>
+<script src="person.js"></script>
 <script src="look.js"></script>
 <script>
 {
@@ -78,15 +80,14 @@ vec3 sky(vec3 d) {
   return c + vec3(1.,.72,.42) * (pow(s, 8.) * .3 + pow(s, 60.) * .5);
 }
 vec3 tone(vec3 x) { x *= .74; return pow(clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14), 0., 1.), vec3(1./2.2)); }`;
-// `avatar` is 0 for scenery, 1 for a character, 2 for clothes that follow
-// its bones, and 3 for clothes that arrive posed.
+// `avatar` is 0 for scenery, 2 for clothes that follow the bones, and 3 for clothes that arrive posed.
+// Characters are drawn by look.js.
 const POSE = `${DaspLook.SKIN}
-vec3 deform(vec3 p,inout vec3 m){ if(avatar<.5||avatar>2.5)return p; follow(p,m); return p+drift*pigment.w; }`;
+vec3 deform(vec3 p,inout vec3 m){ if(avatar>.5&&avatar<2.5)follow(p,m); return p; }`;
 const SCENE_VS = COMMON + `
 layout(location=0) in vec3 pos; layout(location=1) in vec3 nrm; layout(location=2) in vec2 uv;
 layout(location=3) in vec4 pigment;
 uniform float avatar;
-uniform vec3 drift;
 ${POSE}
 out vec3 dye; uniform mat4 vp, model, lightVp;
 out vec3 world, n, local, localN; out vec4 lit; out vec2 st;
@@ -136,21 +137,20 @@ void main() {
 // How look.js lights a character made in the creator: like the rest of the scene.
 const HERO_HEAD = COMMON + `
 uniform sampler2DShadow shadow; uniform vec3 eye;
-vec3 shade_look(vec3 base, vec3 N, vec3 V, vec3 world, vec4 lit, float rough, float shine) {
-  vec3 p = lit.xyz * .5 + .5; float s = 1.;
-  if (all(lessThan(abs(p - .5), vec3(.5)))) { s = 0.; for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) s += texture(shadow, vec3(p.xy + vec2(x, y) * ${(1 / SHADOW).toFixed(7)} * 1.2, p.z - .0012)); s /= 9.; }
-  float d = max((dot(N, SUN) + .12) / 1.12, 0.), r = max(rough * rough, .02), nh = max(dot(N, normalize(V + SUN)), 0.), q = nh * nh * (r * r - 1.) + 1., fres = pow(1. - max(dot(N, V), 0.), 5.);
-  vec3 c = base * (mix(vec3(.34,.20,.17), vec3(.27,.27,.50), N.y * .5 + .5) + vec3(3.1,2.05,1.2) * d * s) + (.04 + .96 * fres) * min(r * r / (3.14 * q * q), 40.) * .25 * vec3(2.5,1.8,1.2) * d * s * shine;
-  c += sky(reflect(-V, N)) * (.04 + .96 * fres * (1. - rough)) * mix(1., .35, rough) * shine;
-  return tone(mix(c, sky(-V), 1. - exp(-pow(length(eye - world) * .0075, 1.8))));
-}`;
+const vec3 KEY = SUN, KEY_LIGHT = vec3(3.1,2.05,1.2);
+vec3 ambient(vec3 N) { return mix(vec3(.34,.20,.17), vec3(.27,.27,.50), N.y * .5 + .5); }
+vec3 mirror(vec3 d) { return sky(d) * .8; }
+float sun(vec4 lit) {
+  vec3 p = lit.xyz * .5 + .5; if (any(greaterThan(abs(p - .5), vec3(.5)))) return 1.; float s = 0.;
+  for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) s += texture(shadow, vec3(p.xy + vec2(x, y) * ${(1 / SHADOW).toFixed(7)} * 1.2, p.z - .0012)); return s / 9.;
+}
+vec3 finish(vec3 c, vec3 world, vec3 V) { return tone(mix(c, sky(-V), 1. - exp(-pow(length(eye - world) * .0075, 1.8)))); }`;
 // Sheer black tights with a reinforced panty and toe, as on the wardrobe page.
 // Whole tights are posed here like the body. Ripped ones arrive already posed, with `avatar` at 3.
 const KNIT_VS = COMMON + `
 layout(location=0) in vec3 pos; layout(location=1) in vec3 nrm; layout(location=2) in vec2 uv;
 layout(location=3) in vec3 rest; layout(location=4) in vec2 state;
 uniform float avatar, span; uniform mat4 vp, model, lightVp;
-const vec3 drift = vec3(0); const vec4 pigment = vec4(0);
 ${POSE}
 out vec3 world, n, local; out vec4 lit; out vec2 st, wear; out float bare;
 void main() {
@@ -210,10 +210,26 @@ void main() {
   }
   color = vec4(tone(c), 1.);
 }`;
+/* Light scattered in the lens. The strength is how much of the sun is seen. */
+const FLARE_VS = `#version 300 es
+uniform vec3 sun; uniform float dot_; void main() { if (dot_ >= 0.) { float a = dot_ * 1.257; vec2 o = dot_ > 4.5 ? vec2(0) : vec2(cos(a) * sun.z, sin(a)) * .03; gl_Position = vec4(sun.xy + o, .99999, 1.); gl_PointSize = 2.; } else gl_Position = vec4(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1., 0., 1.); }`;
+const FLARE_FS = `#version 300 es
+precision highp float; uniform vec3 sun; uniform vec2 size; uniform float strength; out vec4 color;
+void main() {
+  vec2 wide = vec2(1. / sun.z, 1.), p = (gl_FragCoord.xy / size * 2. - 1.) * wide, s = sun.xy * wide, d = p - s; float r = length(d), a = atan(d.y, d.x);
+  vec3 c = vec3(1.,.74,.46) * (.17 * exp(-r * r * 9.) + .07 * exp(-r * 1.7));
+  c += vec3(1.,.80,.58) * exp(-r * 3.6) * .13 * (pow(abs(cos(a * 3. + .4)), 40.) + .5 * pow(abs(cos(a * 7. + 1.1)), 26.));
+  c += vec3(1.,.56,.40) * exp(-abs(d.y) * 90.) * exp(-abs(d.x) * 1.5) * .11;
+  for (int i = 0; i < 5; i++) { // Reflections between the lenses, on the line through the middle of the picture.
+    float k = float[5](-.28, -.52, .42, -.95, -1.35)[i], big = float[5](.05, .11, .035, .20, .09)[i], l = length(p - s * k); vec3 tint = vec3[5](vec3(1.,.62,.35), vec3(.42,.75,.62), vec3(1.,.85,.6), vec3(.55,.45,.9), vec3(1.,.5,.42))[i];
+    c += tint * smoothstep(big, big * .82, l) * (.35 + .65 * l / big) * .045;
+  }
+  float ring = length(p + s * .15) - .92; c += vec3(exp(-pow((ring - .02) * 30., 2.)), exp(-pow(ring * 30., 2.)), exp(-pow((ring + .02) * 30., 2.))) * .018 * smoothstep(1.6, .2, r);
+  color = vec4(c * strength, 0.);
+}`;
 const SHADOW_VS = `#version 300 es
 layout(location=0) in vec3 pos; layout(location=3) in vec4 pigment;
 uniform float avatar;
-uniform vec3 drift;
 ${POSE}
 uniform mat4 lightVp, model; void main() { vec3 m = vec3(0); gl_Position = lightVp * model * vec4(deform(pos, m), 1.); }`;
 const SHADOW_FS = `#version 300 es
@@ -371,16 +387,16 @@ function readScene() {
 }
 function restart() { wasm.play_free(game); game = wasm.play_new(); orbs = 0; say('Go'); if (outfit) { wasm.fit_freshen(outfit.fit); outfit.slid = 0; } hero?.freshen(); embody(); }
 
-const scene = program(SCENE_VS, SCENE_FS), knit = program(KNIT_VS, KNIT_FS), sky = program(SKY_VS, SKY_FS), depth = program(SHADOW_VS, SHADOW_FS);
+const scene = program(SCENE_VS, SCENE_FS), knit = program(KNIT_VS, KNIT_FS), sky = program(SKY_VS, SKY_FS), glare = program(FLARE_VS, FLARE_FS), depth = program(SHADOW_VS, SHADOW_FS);
 const shadowTex = gl.createTexture(), shadowFb = gl.createFramebuffer(), empty = gl.createVertexArray();
 gl.bindTexture(gl.TEXTURE_2D, shadowTex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, SHADOW, SHADOW);
 for (const [k, v] of [['MIN_FILTER', gl.LINEAR], ['MAG_FILTER', gl.LINEAR], ['WRAP_S', gl.CLAMP_TO_EDGE], ['WRAP_T', gl.CLAMP_TO_EDGE], ['COMPARE_MODE', gl.COMPARE_REF_TO_TEXTURE]]) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], v);
 gl.vertexAttribI4ui(7, 0, 0, 0, 0); // Scenery has no bones.
 gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
 
-/* Stream only the selected groom. The original capsule stays active until upload succeeds. */
+/* The body of whoever is played. The original capsule stays active until upload succeeds. */
 let actor=null, requestId=0, choice='f', pose=null;
-const rigs={}, poseRoom=DaspLook.POSE_HEAD+4*DaspLook.RECORD;
+const poseRoom=DaspLook.POSE_HEAD+4*DaspLook.RECORD;
 let poseOut=0;
 /* Hands the skeleton of whoever is played to the game, which moves it from then on. */
 function embody(){
@@ -393,37 +409,23 @@ function readBody(){
   pose=n>=DaspLook.POSE_HEAD?DaspLook.readPose(new Float32Array(wasm.memory.buffer,poseOut,n)):null;
 }
 /* Which bones move the vertices of the array at hand. */
-function bindBones(rig,name,count){
-  const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,rig.skin(name,count),gl.STATIC_DRAW);
+function bindBones(rig,name){
+  gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,rig.skin(name),gl.STATIC_DRAW);
   gl.enableVertexAttribArray(7);gl.vertexAttribIPointer(7,4,gl.UNSIGNED_BYTE,8,0);
   gl.enableVertexAttribArray(8);gl.vertexAttribPointer(8,4,gl.UNSIGNED_BYTE,true,8,4);
-  return b;
 }
-const rigOf=async id=>rigs[id]??=fetch(`rig_${id}.bin`).then(async r=>{if(!r.ok)throw Error(r.status);return new DaspLook.Rig(wasm,await r.arrayBuffer())}).catch(e=>{delete rigs[id];throw e});
+let stage=null;
+const theStage=()=>stage??=new DaspLook.Stage(gl,wasm,HERO_HEAD,async n=>{const r=await fetch(n);if(!r.ok)throw Error(n+' '+r.status);return r.arrayBuffer()});
+/* The two who are played when nobody was made in the creator. */
+const CAST={f:{...DaspLook.FACE,body:'f',hair:'bob',blush:'soft'},m:{...DaspLook.FACE,body:'m',hair:'curly',skinTone:'#e1aa90',stubble:'light'}};
 async function chooseActor(id){
   choice=id;
   const version=++requestId;
-  if(!id){ actor=null; return; }
   try{
-    const [res,rig]=await Promise.all([fetch(id+'.bin'),rigOf(id)]);
-    if(!res.ok) throw Error(res.status);
-    const bytes=await res.arrayBuffer();
-    if(version!==requestId)return;
-    const [nv,count]=new Uint32Array(bytes,0,2);
-    if(!nv || !count || 8+28*nv+4*count!==bytes.byteLength)throw Error('Invalid avatar');
-    const vao=gl.createVertexArray(), vb=gl.createBuffer(), ib=gl.createBuffer();
-    gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,vb);
-    gl.bufferData(gl.ARRAY_BUFFER,new Uint8Array(bytes,8,nv*28),gl.STATIC_DRAW);
-    for(const k of [0,1,3])gl.enableVertexAttribArray(k);
-    gl.vertexAttribPointer(0,3,gl.FLOAT,false,28,0);
-    gl.vertexAttribPointer(1,3,gl.FLOAT,false,28,12);
-    gl.vertexAttribPointer(3,4,gl.UNSIGNED_BYTE,true,28,24);
-    const bones=bindBones(rig,'body',nv);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(bytes,8+28*nv,count),gl.STATIC_DRAW);
-    gl.bindVertexArray(null);
-    if(actor){gl.deleteBuffer(actor.bones);gl.deleteVertexArray(actor.vao);gl.deleteBuffer(actor.vb);gl.deleteBuffer(actor.ib)}
-    actor={vao,vb,ib,bones,count,id,rig};embody();
+    const person=await theStage().person(CAST[id]);
+    if(version!==requestId){person.free();return}
+    actor?.person.free();if(id==='f'&&outfit)person.cover(['tank']);
+    actor={id,person,rig:person.rig};embody();
   }catch(err){console.warn('DASP avatar unavailable',err)}
 }
 /* The outfit of the wardrobe page. The skirt is always simulated. Whole tights are drawn on the posed
@@ -432,7 +434,7 @@ let outfit=null;
 const WEAR=8, HARD_LANDING=7.5;
 async function dress(){
   try{
-    const [res,rig]=await Promise.all([fetch('wardrobe.bin'),rigOf('f')]);
+    const [res,{rig}]=await Promise.all([fetch('wardrobe.bin'),theStage().body('f')]);
     if(!res.ok)throw Error(res.status);
     const bytes=await res.arrayBuffer(), parts=[];
     let at=0;
@@ -444,7 +446,7 @@ async function dress(){
     const fit=DaspLook.lend(wasm,parts.slice(0,2).flatMap(g=>[g.verts,g.tris]),(...a)=>wasm.fit_new(...a,20));
     if(!fit)throw Error('the garments could not be built');
     const [tights,skirt,tank]=parts;
-    DaspLook.lend(wasm,[rig.binds('worn_tights',tights.n),rig.binds('worn_skirt',skirt.n)],(...a)=>wasm.fit_bind(fit,...a));
+    DaspLook.lend(wasm,['worn_tights','worn_skirt'].map(n=>DaspLook.shares(rig.skin(n))),(...a)=>wasm.fit_bind(fit,...a));
     const buffer=(target,data,usage)=>{const b=gl.createBuffer();gl.bindBuffer(target,b);gl.bufferData(target,data,usage);return b};
     for(const g of parts){
       g.vao=gl.createVertexArray();gl.bindVertexArray(g.vao);
@@ -455,7 +457,7 @@ async function dress(){
         gl.vertexAttribPointer(0,3,gl.FLOAT,false,24,0);gl.vertexAttribPointer(1,3,gl.FLOAT,false,24,12);
       }
       if(g===tights){gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,3,gl.FLOAT,false,32,0)}
-      if(g!==skirt)bindBones(rig,g===tights?'worn_tights':'worn_tank',g.n);
+      if(g!==skirt)bindBones(rig,g===tights?'worn_tights':'worn_tank');
       buffer(gl.ELEMENT_ARRAY_BUFFER,g.tris,gl.STATIC_DRAW);
     }
     const ripped={vao:gl.createVertexArray(),version:-1,live:0};
@@ -464,25 +466,24 @@ async function dress(){
     [[2,2,24],[3,3,0]].forEach(([k,size,offset])=>{gl.enableVertexAttribArray(k);gl.vertexAttribPointer(k,size,gl.FLOAT,false,32,offset)});
     ripped.stream=buffer(gl.ARRAY_BUFFER,tights.n*32,gl.DYNAMIC_DRAW);
     [[0,3,0],[1,3,12],[4,2,24]].forEach(([k,size,offset])=>{gl.enableVertexAttribArray(k);gl.vertexAttribPointer(k,size,gl.FLOAT,false,32,offset)});
-    bindBones(rig,'worn_tights',tights.n);
+    bindBones(rig,'worn_tights');
     ripped.ib=buffer(gl.ELEMENT_ARRAY_BUFFER,tights.k*4,gl.DYNAMIC_DRAW);
     const size=wasm.fit_wear_size(fit);
     gl.bindVertexArray(null);
     // Dyes are stored as square roots, like the character's.
-    tank.dye=[.70,.68,.64].map(Math.sqrt);skirt.dye=[.085,.13,.17].map(Math.sqrt);
+    tank.dye=[.52,.50,.46].map(Math.sqrt);skirt.dye=[.085,.13,.17].map(Math.sqrt);
     const ready={fit,tights,skirt,tank,size,ripped,out:wasm.blood_alloc(size*4,16)>>>0,idx:wasm.blood_alloc(tights.k*4,16)>>>0,torn:0,slid:0};
     for(let i=0;i<30;i++)DaspLook.lend(wasm,[DaspLook.still().records],(...a)=>wasm.fit_wear(fit,...a,1,ready.out,size)); // Let the skirt settle before it is seen.
-    outfit=ready;
+    outfit=ready;if(actor?.id==='f')actor.person.cover(['tank']);
   }catch(err){console.warn('DASP outfit unavailable',err)}
 }
 /* The character made in the creator, if there is one. While it is shown it replaces the actor above. */
-let hero=null, stage=null, asHero=false;
+let hero=null, asHero=false;
 const shown=()=>asHero&&!!pose; // A body has no pose before its first step.
 const dressed=()=>!asHero&&!!outfit&&actor?.id==='f';
 async function callHero(character){
   try{
-    stage??=new DaspLook.Stage(gl,wasm,HERO_HEAD,async n=>{const r=await fetch(n);if(!r.ok)throw Error(n+' '+r.status);return r.arrayBuffer()});
-    hero=await stage.load(character);asHero=true;gl.bindTexture(gl.TEXTURE_2D,shadowTex);embody();
+    hero=await theStage().load(character);asHero=true;gl.bindTexture(gl.TEXTURE_2D,shadowTex);embody();
   }catch(err){console.warn('DASP character unavailable',err)}
 }
 const who=()=>{$('who').textContent=asHero?`Playing as ${hero.c.name}`:''};
@@ -555,46 +556,23 @@ addEventListener('keydown',e=>{
     embody();who();
   }
 });
-const swing=new Float32Array(3),vel=new Float32Array(3),breeze=new Float32Array(3);
-let prev=null, prevTime=0;
-function moveActor(f,now){
-  if(!actor&&!asHero)return;
-  const i=HEADER+16*(entities.length-3), p=f.slice(i+12,i+15);
-  const dt=Math.min(.05,Math.max(.001,(now-prevTime)/1000));
-  prevTime=now;
-  const speed=p.map((x,j)=>(x-(prev||p)[j])/dt);
-  prev=p;
-  for(let j=0;j<3;j++){
-    let local=0;
-    for(let k=0;k<3;k++)local+=speed[k]*(pose?pose.model[j*4+k]:0);
-    breeze[j]+=(local-breeze[j])*Math.min(1,dt*10);
-    const target=(asHero?.030:actor.id==='f'?.038:.009)*Math.tanh(-local*.27+.13*Math.sin(now*.002+j));
-    for(let n=0;n<4;n++){
-      vel[j]+=((target-swing[j])*155-vel[j]*13)*dt*.25;
-      swing[j]+=vel[j]*dt*.25;
-    }
-  }
-}
-
 function drawAll(f, u, full) {
   entities.forEach((e, i) => {
     const m = f.subarray(HEADER + i * 16, HEADER + i * 16 + 16);
     if (m[0] === 0 && m[1] === 0 && m[2] === 0) return;
     // course.blood creates body, visor and cape last. Keep cape in the physics stream.
     if(pose && i>=entities.length-2)return;
-    if(asHero && i===entities.length-3)return; // Drawn by drawHero() with its own shaders.
     const player=!!pose && i===entities.length-3;
-    gl.uniform1f(u.avatar,player?1:0);
+    if(player && !dressed())return; // Bodies are drawn by drawPerson() with their own shaders.
+    gl.uniform1f(u.avatar,0);
     gl.uniformMatrix4fv(u.model, false, player?pose.model:m);
     if(player){
-      gl.uniform3fv(u.drift,swing);gl.uniform4fv(u['bones[0]'],pose.bones);
+      gl.uniform4fv(u['bones[0]'],pose.bones);
       if(full){
         gl.uniform3f(u.emissive,0,0,0);gl.uniform1f(u.metallic,0);
         gl.uniform1f(u.roughness,.57);gl.uniform1i(u.cloth,0);
       }
-      gl.disable(gl.CULL_FACE);gl.bindVertexArray(actor.vao);
-      gl.drawElements(gl.TRIANGLES,actor.count,gl.UNSIGNED_INT,0);
-      if(dressed())drawOutfit(u);
+      gl.disable(gl.CULL_FACE);drawOutfit(u);
       return;
     }
     if (full) {
@@ -605,14 +583,15 @@ function drawAll(f, u, full) {
     gl.bindVertexArray(meshes[e.mesh].vao); gl.drawElements(gl.TRIANGLES, meshes[e.mesh].count, gl.UNSIGNED_INT, 0);
   });
 }
-function drawHero(f,vp,eye,light,shadow){
+const played=()=>!pose?null:asHero?hero:actor?.person; // A body has no pose before its first step.
+function drawPerson(vp,eye,light,shadow){
   // look.js expects depth in 0..1 for the picture; the light matrix here is already in -1..1.
   if(shadow){vp=light.slice();for(let c=0;c<4;c++)vp[c*4+2]=(light[c*4+2]+light[c*4+3])/2}
-  hero.draw({vp,model:pose.model,eye,lightVp:light,drift:swing},shadow);
+  played().draw({vp,model:pose.model,eye,lightVp:light},shadow);gl.useProgram(shadow?depth.p:scene.p);gl.vertexAttribI4ui(7,0,0,0,0);
 }
 function render(f, now, dt) {
-  readBody();moveActor(f,now);if(dt>0)ripTights(f,dt);moveOutfit();
-  if(shown())hero.step(pose);
+  readBody();if(dt>0)ripTights(f,dt);moveOutfit();
+  played()?.step(pose);
   let at = HEADER + entities.length * 16;
   for (const m of cloths) { gl.bindBuffer(gl.ARRAY_BUFFER, m.stream); gl.bufferSubData(gl.ARRAY_BUFFER, 0, f, at, m.verts * 6); at += m.verts * 6; }
   const vp = f.subarray(0, 16), eye = f.subarray(16, 19), light = lightMatrix(f.subarray(19, 22));
@@ -620,18 +599,42 @@ function render(f, now, dt) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFb); gl.viewport(0, 0, SHADOW, SHADOW); gl.clear(gl.DEPTH_BUFFER_BIT);
   gl.disable(gl.CULL_FACE); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 2);
   gl.useProgram(depth.p); gl.uniformMatrix4fv(depth.u.lightVp, false, light); drawAll(f, depth.u, false);
-  if(shown())drawHero(f,null,eye,light,true);
+  if(played())drawPerson(null,eye,light,true);
   gl.disable(gl.POLYGON_OFFSET_FILL);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height); gl.clear(gl.DEPTH_BUFFER_BIT);
   gl.useProgram(scene.p); gl.uniformMatrix4fv(scene.u.vp, false, vp); gl.uniformMatrix4fv(scene.u.lightVp, false, light);
   gl.uniform3fv(scene.u.eye, eye); gl.bindTexture(gl.TEXTURE_2D, shadowTex); drawAll(f, scene.u, true);
-  if(shown())drawHero(f,vp,eye,light,false);
+  if(played())drawPerson(vp,eye,light,false);
   gl.disable(gl.CULL_FACE); gl.depthFunc(gl.LEQUAL);
   gl.useProgram(sky.p); gl.uniformMatrix4fv(sky.u.inv, false, invert(vp)); gl.uniform3fv(sky.u.eye, eye); gl.uniform1f(sky.u.t, now / 1000);
   gl.bindVertexArray(empty); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.depthFunc(gl.LESS);
   if(dressed()&&pose)drawTights(f,vp,eye,light);
   if(shown())hero.drawSheer({vp,model:pose.model,eye,lightVp:light});
+  drawFlare(vp,eye,dt);
 }
+/* Six points of the sun are tested against what was drawn. The answer comes a frame or two later, and the
+   flare fades towards it, so a pole that passes the sun makes it flicker as it should. */
+const spots=[...Array(6)].map(()=>({q:gl.createQuery(),asked:false,seen:0})); let flareOn=true, flare=0;
+function drawFlare(vp,eye,dt){
+  if(!flareOn&&flare<.004)return;
+  const s=[0,1,2,3].map(r=>vp[r]*(eye[0]-SUN[0]*500)+vp[4+r]*(eye[1]-SUN[1]*500)+vp[8+r]*(eye[2]-SUN[2]*500)+vp[12+r]), ahead=s[3]>0, x=s[0]/s[3], y=s[1]/s[3], ratio=canvas.height/canvas.width, u=glare.u;
+  gl.useProgram(glare.p);gl.bindVertexArray(empty);gl.uniform3f(u.sun,x,y,ratio);
+  gl.colorMask(false,false,false,false);gl.depthMask(false);
+  spots.forEach((p,i)=>{
+    if(p.asked&&gl.getQueryParameter(p.q,gl.QUERY_RESULT_AVAILABLE)){p.seen=+!!gl.getQueryParameter(p.q,gl.QUERY_RESULT);p.asked=false}
+    if(!ahead)p.seen=0;else if(!p.asked){gl.uniform1f(u.dot_,i);gl.beginQuery(gl.ANY_SAMPLES_PASSED,p.q);gl.drawArrays(gl.POINTS,0,1);gl.endQuery(gl.ANY_SAMPLES_PASSED);p.asked=true}
+  });
+  gl.colorMask(true,true,true,true);
+  const goal=flareOn&&ahead?spots.reduce((a,p)=>a+p.seen,0)/6*Math.max(0,Math.min(1,(1.15-Math.max(Math.abs(x),Math.abs(y)))*4)):0;
+  flare+=(goal-flare)*Math.min(1,Math.max(dt,.004)*16);
+  if(ahead&&flare>.004){gl.uniform1f(u.dot_,-1);gl.uniform1f(u.strength,flare);gl.uniform2f(u.size,canvas.width,canvas.height);
+    gl.disable(gl.DEPTH_TEST);gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);gl.drawArrays(gl.TRIANGLES,0,3);gl.disable(gl.BLEND);gl.enable(gl.DEPTH_TEST)}
+  gl.depthMask(true);
+}
+function setFlare(on){flareOn=on;$('flare').checked=on;try{localStorage.setItem('dasp.flare',+on)}catch{}}
+$('flare').addEventListener('change',e=>setFlare(e.target.checked));
+addEventListener('keydown',e=>{if(e.code==='KeyL'&&!e.repeat&&!e.ctrlKey&&!e.metaKey){setFlare(!flareOn);say(flareOn?'Lens flare on':'Lens flare off',1.2)}});
+try{setFlare(localStorage.getItem('dasp.flare')!=='0')}catch{}
 function react(f) {
   const [speed, , got, total, clock, bits, impact] = f.subarray(22, 29);
   $('orbs').textContent = `${got} / ${total}`; $('time').textContent = time(clock);
@@ -645,7 +648,7 @@ function react(f) {
 let last = 0;
 function tick(now) {
   requestAnimationFrame(tick);
-  const dt = Math.min((now - last) / 1000, .1); last = now;
+  stage?.pace(now - last); const dt = Math.min((now - last) / 1000, .1); last = now;
   const ratio = Math.min(devicePixelRatio, 2), w = innerWidth * ratio | 0, h = innerHeight * ratio | 0;
   if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
   const paused = started && !playing;

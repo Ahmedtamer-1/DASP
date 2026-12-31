@@ -74,6 +74,28 @@ pub fn look_wear(look: u64, verts: [f32], tris: [u32], binds: [f32], fabric: u32
     } ?? false
 }
 
+/// Moves a garment, as it hangs, from one look to the end of another on the same body.
+@export("look_carry")
+pub fn look_carry(to: u64, from: u64, piece: u32) -> bool {
+    let .Some(old) = std.hot.try_box_take<Look>(from) else {
+        return false
+    }
+    let taken: Vec<Piece> = []
+    if piece.to_u64() < old.pieces.len() {
+        try { taken.push(old.pieces.remove(piece.to_u64())?) } catch {
+            std.NotFound { .. } => {}
+        }
+    }
+    let _ = std.hot.try_box_put<Look>(from, old)
+    let .Some(l) = std.hot.try_box_take<Look>(to) else {
+        return false
+    }
+    let done = !taken.is_empty()
+    l.pieces.append_move(move taken)
+    let _ = std.hot.try_box_put<Look>(to, l)
+    done
+}
+
 /// Floats needed by `look_frame`.
 @export("look_size")
 pub fn look_size(look: u64) -> u32 {

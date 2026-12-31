@@ -9,18 +9,18 @@ const only = process.argv[2];
   const code = await WebAssembly.compile(fs.readFileSync(path.join(__dirname, 'dist/play.wasm')));
   for (const sex of only ? [only] : ['f', 'm']) {
     const wasm = (await WebAssembly.instantiate(code, {})).exports; wasm.__wasm_call_ctors?.();
-    const clothes = L.readClothes(Uint8Array.from(fs.readFileSync(path.join(__dirname, `clothes_${sex}.bin`))).buffer), G = clothes.garments;
-    const rig = new L.Rig(wasm, Uint8Array.from(fs.readFileSync(path.join(__dirname, `rig_${sex}.bin`))).buffer);
-    const body = fs.readFileSync(path.join(__dirname, `${sex}.bin`)); assert(clothes.count <= body.readUInt32LE(0));
-    for (const slot of ['top', 'bottom', 'shoes', 'hair']) for (const [name] of L.SLOTS[slot]) {
-      const g = G[name]; if (!g) { assert(['bob', 'curly', 'shaved', 'bare'].includes(name), `${name} is missing`); continue; }
+    const pack = async n => L.Pack.open(Uint8Array.from(fs.readFileSync(path.join(__dirname, `pack/${n}_${sex}.bin.gz`))).buffer), clothes = L.openBody(await pack('body')), G = clothes.garments; for (const n in G) L.addGarment(clothes, await pack(n));
+    const rig = new L.Rig(wasm, await pack('rig')); assert(clothes.count <= clothes.hidden.length);
+    for (const [name] of L.SLOTS.hair) if (name !== 'shaved') { const h = await pack(`hair_${name}`), p = h.floats(h.head.at); assert.equal(p.length, h.head.guides * h.head.points * 3); assert(p.every(Number.isFinite), name); }
+    for (const slot of ['top', 'bottom', 'shoes']) for (const [name] of L.SLOTS[slot]) {
+      const g = G[name]; if (!g) { assert(name === 'bare', `${name} is missing`); continue; }
       assert(g.verts.every(Number.isFinite) && g.drape.every(Number.isFinite), name); assert(g.tris.every(i => i < g.n), name);
       if (g.tex) assert(fs.existsSync(path.join(__dirname, 'tex', `${g.tex}.webp`)), `${name}: no picture`);
     }
     const tops = L.SLOTS.top.map(o => o[0]), bottoms = L.SLOTS.bottom.map(o => o[0]);
     for (let i = 0; i < Math.max(tops.length, bottoms.length); i++) for (const tuck of [false, true]) {
       const c = L.clean({ body: sex, top: tops[i % tops.length], bottom: bottoms[i % bottoms.length], tuck: tuck ? 'in' : 'out' }); if (tuck !== L.tucked(c)) continue;
-      const names = L.wornBy(c).filter(n => L.isMoving(G[n])), sim = (rig.stand(1, clothes.sole), new L.Drape(wasm, clothes, names, { tuck, rig, pose: rig.pose })), label = `${sex} ${c.top}${tuck ? ' tucked' : ''} + ${c.bottom}`;
+      const names = L.wornBy(c).filter(n => L.isMoving(G[n])), sim = (rig.stand(1, clothes.sole), new L.Drape(wasm, clothes, names, { tuck, rig })), label = `${sex} ${c.top}${tuck ? ' tucked' : ''} + ${c.bottom}`;
       let f, start, spent = 0, frames = 0;
       const run = (n, speed, air = [0, 0, 0]) => { for (let k = 0; k < n; k++) { const pose = rig.walk(1 / 60, speed); for (let s = 0; s < pose.steps; s++) for (let j = 0; j < 3; j++) pose.records[s * L.RECORD + 267 + j] += air[j]; const t = performance.now(); f = sim.step(pose); spent += performance.now() - t; frames++; } };
       const total = names.reduce((n, x) => n + G[x].n, 0), check = s => { for (let k = 8; k < 8 + total * 8; k += 8) assert(Number.isFinite(f[k]) && f[k + 1] < .75 && f[k + 1] > -1.1 && Math.hypot(f[k], f[k + 2]) < 1.05, `${label}, ${s}: vertex ${(k - 8) / 8} is at ${f.slice(k, k + 3)}`); };

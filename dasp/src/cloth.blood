@@ -64,6 +64,13 @@ pub struct ClothConfig {
     pub stretch_compliance: f32 = 0.0
     /// Inverse bending stiffness. 1e-2 drapes like silk; 1e-5 is close to leather.
     pub bend_compliance: f32 = 0.002
+    /// Resistance to curving, from 0 to 1: the share of any curve beyond the sewn one that is undone every
+    /// substep. Links alone hardly notice a gentle curve, so any fabric folds as tightly as its mesh.
+    /// 0.1 gives a crisp shirt, and 0.6 the few large folds of denim.
+    pub body: f32 = 0.0
+    /// Friction between threads, from 0 to 1: how much of its neighbours' speed a particle takes on in a
+    /// step. It turns flutter into slow movement of whole panels.
+    pub calm: f32 = 0.0
     pub damping: f32 = 0.3
     /// Air force coefficient. Zero ignores wind and air resistance.
     pub drag: f32 = 1.2
@@ -196,6 +203,8 @@ pub struct Cloth {
     priv time: f32
     priv stretch_compliance: f32
     priv bend_compliance: f32
+    /// See `curve_of`. Empty for cloth without `body`.
+    priv curves: Vec<f32>
     priv mean_mass: f32
     /// One per bend link, in the same order.
     priv hinges: Vec<Hinge>
@@ -428,7 +437,7 @@ pub fn Cloth.from_mesh(mesh: dasp.Mesh, model: math.Mat4, config: ClothConfig) -
         total_mass += m
         inv_mass.push(if m > 0.0 { 1.0 / m } else { 0.0 })
     }
-    Cloth {
+    let c = Cloth {
         config
         prev: pos.clone()
         rest: pos.clone()
@@ -449,6 +458,7 @@ pub fn Cloth.from_mesh(mesh: dasp.Mesh, model: math.Mat4, config: ClothConfig) -
         time: 0.0
         stretch_compliance: config.stretch_compliance
         bend_compliance: config.bend_compliance
+        curves: []
         mean_mass: total_mass / n.to_f32()
         hinges
         sides
@@ -474,6 +484,10 @@ pub fn Cloth.from_mesh(mesh: dasp.Mesh, model: math.Mat4, config: ClothConfig) -
         seek: 0u64
         tough: []
     }
+    if config.body > 0.0 {
+        c.curves = sewn_curves(mut c)
+    }
+    c
 }
 
 /// Skin in the shape the sheet has now. A garment cut to fit a body doubles as that body.
@@ -972,6 +986,75 @@ priv fn update_air(mut c: Cloth, wind: math.Vec3) {
 }
 
 /// Pushes each triangle along its normal by the air flowing through it.
+/// How far a particle lies below the middle of its neighbours, along its normal. A hole nearby gives none.
+priv fn curve_of(c: Cloth, i: u64) -> Option<f32> {
+    let from = c.around_start[i].to_u64()
+    let to = c.around_start[i + 1u64].to_u64()
+    if to < from + 3u64 {
+        return .None
+    }
+    let sum = math.Vec3.ZERO
+    for at in from..to {
+        let l = c.links[c.around[at].to_u64()]
+        if l.compliance == SNAPPED {
+            return .None
+        }
+        sum = sum.add(c.pos[if l.a.to_u64() == i { l.b.to_u64() } else { l.a.to_u64() }])
+    }
+    .Some(sum.scale(1.0 / (to - from).to_f32()).sub(c.pos[i]).dot(c.normals[i]))
+}
+
+/// The curves the cloth was sewn with. Stiff cloth is pressed: it keeps only part of its small wrinkles.
+priv fn sewn_curves(mut c: Cloth) -> Vec<f32> {
+    refresh_normals(mut c)
+    let out: Vec<f32> = []
+    for i in 0u64..c.pos.len() {
+        out.push((curve_of(c, i) ?? 0.0) * (1.0 - 0.7 * c.config.body))
+    }
+    out
+}
+
+/// Undoes a share of what bends the cloth away from its sewn curve. Neighbours move the other way, so
+/// that nothing is gained or lost.
+priv fn solve_curves(mut c: Cloth) {
+    let most = c.spacing * 0.05
+    for i in 0u64..c.pos.len() {
+        let .Some(now) = curve_of(c, i) else {
+            continue
+        }
+        // Small steps, because the normals are a step old and a crumpled hem would throw itself about.
+        let push = c.normals[i].scale(std.f32.clamp((now - c.curves[i]) * c.config.body * 0.6, -most, most))
+        if c.inv_mass[i] > 0.0 {
+            c.pos[i] = c.pos[i].add(push)
+        }
+        let from = c.around_start[i].to_u64()
+        let to = c.around_start[i + 1u64].to_u64()
+        let back = push.scale(-1.0 / (to - from).to_f32())
+        for at in from..to {
+            let l = c.links[c.around[at].to_u64()]
+            let j = if l.a.to_u64() == i { l.b.to_u64() } else { l.a.to_u64() }
+            if c.inv_mass[j] > 0.0 {
+                c.pos[j] = c.pos[j].add(back)
+            }
+        }
+    }
+}
+
+/// Neighbours drag each other along.
+priv fn calm_down(mut c: Cloth) {
+    for k in 0u64..c.stretch_links {
+        let l = c.links[k]
+        let a = l.a.to_u64()
+        let b = l.b.to_u64()
+        if l.compliance == SNAPPED || c.inv_mass[a] <= 0.0 || c.inv_mass[b] <= 0.0 {
+            continue
+        }
+        let share = c.vel[b].sub(c.vel[a]).scale(c.config.calm * 0.25)
+        c.vel[a] = c.vel[a].add(share)
+        c.vel[b] = c.vel[b].sub(share)
+    }
+}
+
 priv fn apply_air(mut c: Cloth, h: f32) {
     let k = 0.5 * AIR_DENSITY * c.config.drag * h / 3.0
     for t in 0u64..(c.tris.len() / 3u64) {
@@ -1320,6 +1403,26 @@ pub fn Cloth.scraps(c: Cloth) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Keeps every free particle within its `reach` of its place in `homes`, and stops it at the limit. Worn
+/// cloth would otherwise ride up a little with every stride.
+pub fn Cloth.leash(mut c: Cloth, homes: Vec<math.Vec3>, reach: Vec<f32>) {
+    for i in 0u64..std.num.min(c.pos.len(), std.num.min(homes.len(), reach.len())) {
+        let away = c.pos[i].sub(homes[i])
+        let far_sq = away.length_sq()
+        if c.inv_mass[i] <= 0.0 || far_sq <= reach[i] * reach[i] {
+            continue
+        }
+        let far = std.f32.sqrt(far_sq)
+        let out = away.scale(1.0 / far)
+        // Eased, so that a garment caught at its limit does not snap back.
+        c.pos[i] = c.pos[i].sub(out.scale((far - reach[i]) * 0.35))
+        let speed = c.vel[i].dot(out)
+        if speed > 0.0 {
+            c.vel[i] = c.vel[i].sub(out.scale(speed))
+        }
+    }
 }
 
 /// Puts one particle at `point`, at rest, for example to keep a scrap with the body it came from.
@@ -1907,7 +2010,12 @@ priv fn advance(mut c: Cloth, set: dasp.col.ShapeSet, skin: Skin, gravity: math.
     let speed_limit = if c.mending > 0.0 { c.mend_speed } else { MAX_SPEED }
     for step in 0u32..substeps {
         let done = (step + 1u32).to_f32() / substeps.to_f32()
-        apply_air(mut c, h)
+        // Air changes slowly next to a substep, so worn cloth asks for it every other time.
+        if !worn {
+            apply_air(mut c, h)
+        } else if step % 2u32 == 0u32 {
+            apply_air(mut c, h * 2.0)
+        }
         if worn {
             ride_skin(mut c, skin, 1.0 / substeps.to_f32())
         }
@@ -1932,6 +2040,9 @@ priv fn advance(mut c: Cloth, set: dasp.col.ShapeSet, skin: Skin, gravity: math.
         }
         solve_grips(mut c, pull, h, done)
         solve_links(mut c, h, gravity.length() * TETHER_LIFT * h * h)
+        if !c.curves.is_empty() && step % 2u32 == 1u32 {
+            solve_curves(mut c)
+        }
         solve_self(mut c, pairs, keep_apart)
         solve_colliders(mut c, shapes, touching, h, dt * (1.0 - done))
         if worn {
@@ -1954,6 +2065,9 @@ priv fn advance(mut c: Cloth, set: dasp.col.ShapeSet, skin: Skin, gravity: math.
     }
     for k in 0u64..c.pins.len() {
         c.pins[k].from = c.pins[k].to
+    }
+    if c.config.calm > 0.0 {
+        calm_down(mut c)
     }
     update_damage(mut c, dt)
     refresh_normals(mut c)

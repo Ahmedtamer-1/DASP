@@ -98,3 +98,39 @@ test "a rip opens the trousers and freshen closes them" {
     assert l.pieces[0u64].cloth.torn_count() == 0u64
     assert l.pieces[0u64].cloth.live_indices().len() == whole
 }
+
+/// How far the free edge of a sheet sinks when one side is held level, in metres.
+priv fn droop(fabric: Fabric) -> f32 fails { dasp.DaspError } {
+    let m = dasp.Mesh { vertices: [], indices: [] }
+    for j in 0u32..16u32 {
+        for i in 0u32..12u32 {
+            m.vertices.push(dasp.Vertex.new(math.Vec3.new(i.to_f32() * 0.012, 0.0, j.to_f32() * 0.012), math.Vec3.Y, math.Vec2.ZERO))
+        }
+    }
+    for j in 0u32..15u32 {
+        for i in 0u32..11u32 {
+            let a = j * 12u32 + i
+            for k in [a, a + 12u32, a + 1u32, a + 1u32, a + 12u32, a + 13u32] {
+                m.indices.push(k)
+            }
+        }
+    }
+    let c = dasp.cloth.Cloth.from_mesh(m, math.Mat4.IDENTITY, cloth_of(fabric))?
+    for i in 0u32..24u32 {
+        c.pin(c.particle_of(i))
+    }
+    let nothing = dasp.col.ShapeSet.empty()
+    for _ in 0u32..240u32 {
+        c.step(nothing, math.Vec3.new(0.0, -9.81, 0.0), math.Vec3.ZERO, STEP)
+    }
+    -c.position(c.particle_of(186u32)).y
+}
+
+test "denim holds itself up, and crepe hangs" {
+    let denim = droop(.Denim)?
+    let twill = droop(.Twill)?
+    let jersey = droop(.Jersey)?
+    let crepe = droop(.Crepe)?
+    assert(denim < twill && twill < jersey && jersey < crepe + 0.002)
+    assert(denim < crepe - 0.003)
+}

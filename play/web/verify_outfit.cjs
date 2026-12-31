@@ -9,8 +9,8 @@ const fs = require('fs'), path = require('path'), assert = require('assert'), L 
   }
   const fit = w.fit_new(...args, 20), size = w.fit_wear_size(fit), skirtEnd = 8 + n * 6, out = w.blood_alloc(size * 4, 16) >>> 0; assert(fit);
   const torn = () => new Float32Array(w.memory.buffer, out, size)[3];
-  const rig = new L.Rig(w, Uint8Array.from(fs.readFileSync(path.join(__dirname, 'rig_f.bin'))).buffer), tightsCount = legs.n;
-  L.lend(w, [rig.binds('worn_tights', tightsCount), rig.binds('worn_skirt', n)], (...a) => w.fit_bind(fit, ...a));
+  const rig = new L.Rig(w, await L.Pack.open(Uint8Array.from(fs.readFileSync(path.join(__dirname, 'pack/rig_f.bin.gz'))).buffer));
+  L.lend(w, ['worn_tights', 'worn_skirt'].map(x => L.shares(rig.skin(x))), (...a) => w.fit_bind(fit, ...a));
   // `speed` runs on the spot; `wind` is air that comes on top of it, as when falling or dashing.
   const run = (name, frames, speed, wind, dt = 1 / 60) => {
     let spent = 0, low = 9, high = -9, wide = 0;

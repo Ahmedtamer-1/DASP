@@ -10,9 +10,17 @@ priv const TUCK_Y: f32 = 0.093
 /// What a garment is made of.
 pub enum Fabric {
     Denim
-    Cotton
+    /// T-shirts: a light knit that stretches.
+    Jersey
     Fleece
     Twill
+    /// Suits.
+    Wool
+    /// Shirts: light, but it does not stretch.
+    Poplin
+    Nylon
+    /// The softest: it falls in many small folds.
+    Crepe
 }
 
 pub struct Piece {
@@ -21,6 +29,9 @@ pub struct Piece {
     priv was: Vec<math.Vec3> = []
     /// Where every particle was sewn, for finding the knees.
     priv sewn: Vec<math.Vec3> = []
+    /// Where every particle hangs on the standing body, and how far it may get from there.
+    priv hung: Vec<math.Vec3> = []
+    priv reach: Vec<f32> = []
     priv binds: Vec<Bind> = []
     /// Particles sewn to the body: a waistband, a collar, or a hem tucked in, and where that is.
     priv held: Vec<(u32, math.Vec3)> = []
@@ -52,23 +63,47 @@ priv fn per_particle(c: dasp.cloth.Cloth, binds: Vec<Bind>) -> Vec<Bind> {
     out
 }
 
+/// The numbers of STUFF in play/web/person.js.
 priv fn fabric_of(kind: u32) -> Fabric {
     match kind {
         0u32 => .Denim
         2u32 => .Fleece
         3u32 => .Twill
-        _ => .Cotton
+        4u32 => .Wool
+        5u32 => .Poplin
+        6u32 => .Nylon
+        8u32 => .Crepe
+        _ => .Jersey
+    }
+}
+
+/// Weight in kg/m^2, stretch, bend, damping, thickness, body, and calm, see `ClothConfig`.
+/// The links between two particles of a garment weigh as much as a compliance of about 0.15, so anything
+/// well below that is stiff and anything well above it is limp.
+priv fn feel(fabric: Fabric) -> [f32; 7] {
+    match fabric {
+        .Denim => [0.42, 0.00005, 0.002, 3.0, 0.0045, 0.95, 0.80]
+        .Twill => [0.28, 0.00010, 0.020, 2.2, 0.0040, 0.50, 0.45]
+        .Fleece => [0.34, 0.0010, 0.040, 2.6, 0.0060, 0.60, 0.65]
+        .Wool => [0.24, 0.00020, 0.080, 1.8, 0.0040, 0.32, 0.30]
+        .Poplin => [0.13, 0.00005, 0.120, 1.5, 0.0030, 0.18, 0.12]
+        .Jersey => [0.17, 0.0020, 0.350, 1.4, 0.0030, 0.06, 0.12]
+        .Nylon => [0.11, 0.00020, 0.250, 1.0, 0.0030, 0.03, 0.0]
+        .Crepe => [0.16, 0.0010, 1.200, 1.0, 0.0035, 0.0, 0.0]
     }
 }
 
 priv fn cloth_of(fabric: Fabric) -> dasp.cloth.ClothConfig {
-    let config = dasp.cloth.ClothConfig {
-        density: 0.2
-        stretch_compliance: 0.0006
-        bend_compliance: 0.004
-        damping: 2.0
+    let f = feel(fabric)
+    dasp.cloth.ClothConfig {
+        density: f[0]
+        stretch_compliance: f[1]
+        bend_compliance: f[2]
+        damping: f[3]
         drag: 0.5
-        thickness: 0.004
+        thickness: f[4]
+        body: f[5]
+        calm: f[6]
         friction: 0.35
         substeps: 6u32
         self_collision: false
@@ -76,25 +111,6 @@ priv fn cloth_of(fabric: Fabric) -> dasp.cloth.ClothConfig {
         tear_strain: 1000.0
         wale: math.Vec3.Y
     }
-    match fabric {
-        .Denim => {
-            config.density = 0.34
-            config.stretch_compliance = 0.0001
-            config.bend_compliance = 0.0012
-        }
-        .Cotton => {}
-        .Fleece => {
-            config.density = 0.32
-            config.bend_compliance = 0.002
-            config.thickness = 0.005
-        }
-        .Twill => {
-            config.density = 0.24
-            config.stretch_compliance = 0.0003
-            config.bend_compliance = 0.003
-        }
-    }
-    config
 }
 
 /// `body` is the skin and `arms` one weight per vertex. `room` is how much wider the hips are for tops.
@@ -179,7 +195,18 @@ pub fn Look.wear(mut l: Look, mesh: dasp.Mesh, held: Vec<bool>, drape: Vec<math.
     }
     let moved_by = per_particle(c, binds)
     c.rest_on(rests(moved_by))
-    l.pieces.push(Piece { binds: moved_by, held: pins, cloth: c, is_top, was: at, sewn })
+    let reach: Vec<f32> = []
+    if !drape.is_empty() {
+        let low = std.f32.INFINITY
+        for p in at {
+            low = std.f32.min(low, p.y)
+        }
+        for p in at {
+            // Tops may billow. Trousers and skirts swing more towards the hem.
+            reach.push(if is_top { 0.035 + 0.03 * smooth(0.45, 0.1, p.y) } else { 0.04 + 0.16 * smooth(-0.1, std.f32.min(low, -0.4), p.y) })
+        }
+    }
+    l.pieces.push(Piece { binds: moved_by, held: pins, cloth: c, is_top, was: at.clone(), hung: at, reach, sewn })
 }
 
 /// One step of the clothes on the pose in `record`, see `dasp.anim.Animator.record`.
@@ -210,6 +237,10 @@ priv fn look_step(mut l: Look, record: Vec<f32>, wind: math.Vec3) {
             l.pieces[k].cloth.step_worn(l.over, ground, gravity, air, STEP)
         } else {
             l.pieces[k].cloth.step_worn(l.skin, ground, gravity, air, STEP)
+        }
+        if !l.pieces[k].reach.is_empty() {
+            let homes = follow_all(record, l.pieces[k].binds, l.pieces[k].hung)
+            l.pieces[k].cloth.leash(homes, l.pieces[k].reach)
         }
         for (i, home) in l.pieces[k].loose {
             l.pieces[k].cloth.carry(i, follow(record, l.pieces[k].binds[i.to_u64()], home))
