@@ -1,0 +1,214 @@
+/// Behaviour of the fabric film: conservation, flow, beading, holes, colour and bad input.
+namespace dasp.fluid
+
+priv const DT: f32 = 0.016_666_668
+
+/// Steps under the same pull everywhere, with no holes.
+priv fn run(mut f: Film, x: f32, y: f32, steps: u32) {
+    let pull: [math.Vec2; 4] = [math.Vec2.new(x, y); 4]
+    let open: [f32; 4] = [0.0; 4]
+    for _i in 0u32..steps {
+        f.step(pull[0u64..4u64], open[0u64..4u64], 2u32, 2u32, DT)
+    }
+}
+
+/// Liquid-weighted center in UV.
+priv fn center(f: Film) -> math.Vec2 {
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let total: f32 = 0.0
+    for i in 0u64..f.cells.len() {
+        let h = f.cells[i].h
+        sx += h * ((i % f.w).to_f32() + 0.5) / f.w.to_f32()
+        sy += h * ((i / f.w).to_f32() + 0.5) / f.h.to_f32()
+        total += h
+    }
+    assert total > 0.0
+    math.Vec2.new(sx / total, sy / total)
+}
+
+/// Position of the tallest cell, which is where the head of a drop is.
+priv fn head(f: Film) -> math.Vec2 {
+    let best: u64 = 0u64
+    for i in 0u64..f.cells.len() {
+        if f.cells[i].h > f.cells[best].h {
+            best = i
+        }
+    }
+    math.Vec2.new(((best % f.w).to_f32() + 0.5) / f.w.to_f32(), ((best / f.w).to_f32() + 0.5) / f.h.to_f32())
+}
+
+priv fn accounted(f: Film) -> f32 {
+    f.volume() + f.absorbed() + f.dripped() + f.dried()
+}
+
+priv fn sound(f: Film) -> bool {
+    for i in 0u64..f.cells.len() {
+        let c = f.cells[i]
+        if !(c.h >= 0.0) || !std.f32.is_finite(c.h) || !std.f32.is_finite(c.vx) || !std.f32.is_finite(c.vy) || !(f.wet[i] >= 0.0) {
+            return false
+        }
+    }
+    true
+}
+
+test "poured liquid is all accounted for while running, dripping, draining and drying" {
+    let f = Film.new(64u32, 48u32)
+    f.pour(0.3, 0.7, 0.06, 6.0, .Water)
+    f.pour(0.9, 0.5, 0.05, 4.0, .Carmine)
+    f.pour(0.02, 0.02, 0.05, 3.0, .Honey)
+    let pull: [math.Vec2; 4] = [math.Vec2.new(4.0, 12.0); 4]
+    let open: [f32; 4] = [0.0, 0.0, 0.0, 0.3]
+    for _i in 0u32..240u32 {
+        f.step(pull[0u64..4u64], open[0u64..4u64], 2u32, 2u32, DT)
+    }
+    run(mut f, -20.0, -3.0, 120u32)
+    assert sound(f)
+    assert f.dripped() > 0.0
+    assert f.absorbed() > 0.0
+    assert f.dried() > 0.0
+    assert std.f32.abs(accounted(f) - 13.0) < 0.02
+    f.clear()
+    assert accounted(f) == 0.0
+}
+
+test "drops run along the pull and turn when it turns" {
+    let f = Film.new(96u32, 96u32)
+    f.pour(0.3, 0.2, 0.035, 3.0, .Water)
+    let start = head(f)
+    run(mut f, 0.0, 9.81, 45u32)
+    let fallen = head(f)
+    assert fallen.y > start.y + 0.07
+    assert std.f32.abs(fallen.x - start.x) < 0.06
+    run(mut f, 9.81, 0.0, 45u32)
+    let turned = head(f)
+    assert turned.x > fallen.x + 0.07
+    assert std.f32.abs(turned.y - fallen.y) < 0.06
+}
+
+priv fn fall(liquid: Liquid, radius: f32, amount: f32) -> f32 {
+    let f = Film.new(96u32, 96u32)
+    f.pour(0.5, 0.2, radius, amount, liquid)
+    let start = center(f)
+    run(mut f, 0.0, 9.81, 90u32)
+    center(f).y - start.y
+}
+
+test "gel clings and creeps where water runs" {
+    let water = fall(.Water, 0.035, 2.0)
+    let gel = fall(.Gel, 0.035, 2.0)
+    let honey = fall(.Honey, 0.035, 2.0)
+    assert water > 0.1
+    assert gel < 0.01
+    assert honey < water * 0.3
+}
+
+test "a small bead stays put while a large one runs" {
+    assert fall(.Water, 0.02, 0.1) < 0.005
+    assert fall(.Water, 0.035, 2.0) > 0.1
+}
+
+test "a running drop keeps a heavy head and leaves a narrow wet trail" {
+    let f = Film.new(96u32, 96u32)
+    f.pour(0.5, 0.1, 0.035, 3.0, .Water)
+    run(mut f, 0.0, 9.81, 90u32)
+    let row = (head(f).y * 96.0).to_u64()
+    assert row > 25u64
+    // The path between the start and the head is wet, but only across a few columns.
+    for y in 14u64..(row - 6u64) {
+        let across: u64 = 0u64
+        for x in 0u64..96u64 {
+            if f.wet[y * 96u64 + x] > 0.001 {
+                across += 1u64
+            }
+        }
+        assert across > 0u64 && across < 20u64
+    }
+}
+
+test "liquid drains through holes" {
+    let f = Film.new(64u32, 64u32)
+    f.pour(0.5, 0.25, 0.05, 5.0, .Water)
+    // Everything below the middle row of vertices is torn away.
+    let pull: [math.Vec2; 9] = [math.Vec2.new(0.0, 9.81); 9]
+    let open: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    for _i in 0u32..240u32 {
+        f.step(pull[0u64..9u64], open[0u64..9u64], 3u32, 3u32, DT)
+    }
+    assert f.dripped() > 0.5
+    for i in (64u64 * 40u64)..f.cells.len() {
+        assert f.cells[i].h == 0.0
+    }
+    assert std.f32.abs(accounted(f) - 5.0) < 0.01
+}
+
+test "mixing blends tint by volume" {
+    let f = Film.new(32u32, 32u32)
+    f.pour(0.5, 0.5, 0.1, 3.0, .Carmine)
+    f.pour(0.5, 0.5, 0.1, 1.0, .Turquoise)
+    let c = f.cells[16u64 * 32u64 + 16u64]
+    let a = Liquid.Carmine.traits()
+    let b = Liquid.Turquoise.traits()
+    assert std.f32.abs(c.r - (a.tint.r * 0.75 + b.tint.r * 0.25)) < 0.001
+    assert std.f32.abs(c.g - (a.tint.g * 0.75 + b.tint.g * 0.25)) < 0.001
+    assert std.f32.abs(c.viscosity - (a.viscosity * 0.75 + b.viscosity * 0.25)) < 0.001
+}
+
+test "ink leaves a stain after the fabric dries and pixels show it" {
+    let f = Film.new(16u32, 16u32)
+    f.pour(0.5, 0.5, 0.1, 2.0, .VioletInk)
+    let surface: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let soaked: Vec<u8> = Vec.filled(1024u64, 0u8)
+    f.write_pixels(mut surface[0u64..1024u64], mut soaked[0u64..1024u64])
+    let at = (8u64 * 16u64 + 8u64) * 4u64
+    assert surface[at + 3u64] > 30u8
+    assert surface[at + 2u64] > surface[at + 1u64]
+    assert soaked[at] == 255u8 && soaked[at + 3u64] == 0u8
+    let pull: [math.Vec2; 4] = [math.Vec2.ZERO; 4]
+    let open: [f32; 4] = [0.0; 4]
+    for _i in 0u32..6000u32 {
+        f.step(pull[0u64..4u64], open[0u64..4u64], 2u32, 2u32, 0.05)
+    }
+    assert f.volume() == 0.0 && f.absorbed() == 0.0
+    assert std.f32.abs(f.dried() - 2.0) < 0.01
+    f.write_pixels(mut surface[0u64..1024u64], mut soaked[0u64..1024u64])
+    assert surface[at + 3u64] == 0u8
+    assert soaked[at + 3u64] == 0u8
+    assert soaked[at] < 200u8 && soaked[at + 2u64] > soaked[at + 1u64]
+}
+
+test "bad input is ignored" {
+    let f = Film.new(1u32, 9999u32)
+    assert f.width() == 8u32 && f.height() == 512u32
+    f.pour(std.f32.NAN, 0.5, 0.1, 1.0, .Water)
+    f.pour(0.5, 0.5, std.f32.INFINITY, 1.0, .Water)
+    f.pour(0.5, 0.5, 0.1, -1.0, .Water)
+    f.pour(0.5, 0.5, 0.1, std.f32.NAN, .Water)
+    f.pour(3.0, 3.0, 0.1, 1.0, .Water)
+    assert f.volume() == 0.0
+    f.pour(0.5, 0.5, 0.0, 1.0, Liquid.from_index(99u32))
+    assert std.f32.abs(f.volume() - 1.0) < 0.001
+    let pull: [math.Vec2; 2] = [math.Vec2.new(std.f32.NAN, 1.0); 2]
+    let open: [f32; 2] = [1.0; 2]
+    f.step(pull[0u64..2u64], open[0u64..2u64], 2u32, 2u32, DT)
+    f.step(pull[0u64..2u64], open[0u64..2u64], 2u32, 1u32, DT)
+    f.step(pull[0u64..2u64], open[0u64..2u64], 0u32, 0u32, std.f32.NAN)
+    f.step(pull[0u64..2u64], open[0u64..2u64], 0u32, 0u32, -1.0)
+    assert sound(f)
+    let small: Vec<u8> = Vec.filled(16u64, 7u8)
+    let other: Vec<u8> = Vec.filled(16u64, 7u8)
+    f.write_pixels(mut small[0u64..16u64], mut other[0u64..16u64])
+    assert small[0u64] == 7u8 && other[15u64] == 7u8
+}
+
+test "huge pulls and long steps stay stable" {
+    let f = Film.new(64u32, 64u32)
+    f.pour(0.5, 0.5, 0.3, 500.0, .Water)
+    let pull: [math.Vec2; 4] = [math.Vec2.new(1.0e30, -1.0e30), math.Vec2.new(-1.0e18, 3.0), math.Vec2.new(500.0, 500.0), math.Vec2.new(0.0, -900.0)]
+    let open: [f32; 4] = [0.0; 4]
+    for _i in 0u32..200u32 {
+        f.step(pull[0u64..4u64], open[0u64..4u64], 2u32, 2u32, 10.0)
+        assert sound(f)
+    }
+    assert std.f32.abs(accounted(f) - 500.0) < 0.5
+}
