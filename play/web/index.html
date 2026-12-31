@@ -57,7 +57,7 @@ button:focus-visible{outline:3px solid #fff;outline-offset:3px}
 {
 const $ = id => document.getElementById(id);
 const canvas = $('view');
-const gl = canvas.getContext('webgl2', { antialias: true, powerPreference: 'high-performance' });
+const gl = canvas.getContext('webgl2', { stencil: true, antialias: true, powerPreference: 'high-performance' });
 const SUN = [.44, -.44, .86].map((x, _, a) => x / Math.hypot(...a)); // Direction sunlight travels.
 const SHADOW = 2048, EXTENT = 24, HEADER = 32;
 
@@ -145,38 +145,47 @@ void main() {
 const KNIT_VS = COMMON + `
 layout(location=0) in vec3 pos; layout(location=1) in vec3 nrm; layout(location=2) in vec2 uv;
 layout(location=3) in vec3 rest; layout(location=4) in vec2 state;
-uniform float avatar, gait; uniform mat4 vp, model, lightVp;
+uniform float avatar, gait, span; uniform mat4 vp, model, lightVp;
 const vec3 drift = vec3(0); const vec4 pigment = vec4(0); const float arm = 0.;
 ${POSE}
-out vec3 world, n, local; out vec4 lit; out vec2 st, wear;
+out vec3 world, n, local; out vec4 lit; out vec2 st, wear; out float bare;
 void main() {
+  // The span pass draws the threads left in the holes: on the leg, where the knit was before it gave way.
   // The waistband is drawn a little closer to the body to stay under the hem of the tank top.
-  vec3 m = nrm, p = deform(pos - normalize(nrm + 1e-6) * .0055 * smoothstep(.045, .068, rest.y), m); vec4 w = model * vec4(p, 1.);
+  vec3 m = nrm, p = deform(span > .5 ? rest : pos - normalize(nrm + 1e-6) * .0055 * smoothstep(.045, .068, rest.y), m);
+  bare = span < 1.5 ? max(smoothstep(.006, .013, distance(p, pos)), smoothstep(.04, .08, state.y)) : 1.; vec4 w = model * vec4(p, 1.);
   world = w.xyz; n = mat3(model) * m; local = rest; st = uv; wear = state; lit = lightVp * vec4(w.xyz + normalize(n + 1e-6) * .04, 1.);
   gl_Position = vp * w; gl_Position.z = 2. * gl_Position.z - gl_Position.w;
 }`;
-const FIBER_VS = COMMON + `
-layout(location=0) in vec3 anchor; layout(location=1) in vec3 dir; uniform mat4 vp, model;
-void main() { float s = float(gl_VertexID / 2 + gl_VertexID % 2) / 5., id = float(gl_InstanceID); vec3 side = normalize(cross(dir, vec3(.3, .2, 1.)) + 1e-5);
-  gl_Position = vp * model * vec4(anchor + dir * s * (.9 + .5 * sin(id * 3.3)) + side * sin(s * 5. + id * 2.1) * .0018 * s, 1.);
-  gl_Position.z = 2. * gl_Position.z - gl_Position.w; }`;
-const FIBER_FS = COMMON + `out vec4 color; void main() { color = vec4(tone(vec3(.045,.035,.04)) * .6, .6); }`;
 const KNIT_FS = COMMON + `
-in vec3 world, n, local; in vec4 lit; in vec2 st, wear; uniform vec3 eye;
+in vec3 world, n, local; in vec4 lit; in vec2 st, wear; in float bare; uniform vec3 eye; uniform float span;
+// What a run leaves behind. Its stitches let go one after another along the leg, but the thread they were
+// made of is whole, so one straight cross thread per row stays. Between runs side by side a few
+// columns still hold as thin strips. Threads are missing only where the knit was torn out, gone.
+float spans(vec2 st, float gone) {
+  float r = st.y * 7. + .16 * sin(st.x * .55 + st.y * .35) + .05 * sin(st.x * 1.7 + st.y * 3.), a = .5 * fwidth(r) + 1e-4, id = floor(r + .5);
+  float h = fract(sin(id * 12.9898) * 43758.5453), w = .085, there = 1. - smoothstep(.0, .12, gone - .5 - .38 * h);
+  float thread = (a > .5 ? 2. * w : (1. - smoothstep(max(w - a, 0.), w + a, abs(r - id))) * min(1., w / a)) * .62;
+  float col = st.x / 2.3 + .10 * sin(st.y * .4), k = floor(col), c = abs(fract(col) - .5), e = fwidth(col) + 1e-4;
+  float end = sin(st.y * .33 + fract(sin(k * 78.233) * 43758.5453) * 40.), strip = 1. - smoothstep(.0, e + .015, c - .022 * smoothstep(-.1, .5, end));
+  return there * max(thread, strip * step(-.1, end) * .24);
+}
 ${SHADE}void main() {
-  if (local.y > .091 || wear.y > 1.01) discard; // Under the tank top, or a scrap that came off.
-  vec3 N = normalize(n + vec3(0, 1e-6, 0)), V = normalize(eye - world); if (dot(N, V) < 0.) N = -N;
+  float left = spans(st, wear.y);
+  if (local.y > .091 || span < .5 && wear.y > 1.01) discard; // Under the tank top, or a scrap that came off.
+  vec3 N = normalize((span > .5 ? cross(dFdx(world), dFdy(world)) * 1e6 : n) + vec3(0, 1e-6, 0)), V = normalize(eye - world); if (dot(N, V) < 0.) N = -N;
   float edge = max(local.y + .10, local.y < -.78 ? -.088 - local.z : -1.), panel = smoothstep(-.0012, .0012, edge);
   vec2 q = st * vec2(8., 9.); float a = max(fwidth(q.x), fwidth(q.y)), loop = abs(fract(q.x + .16 * sin(6.283 * q.y)) - .5) * 2.;
   float cover = mix(1. - smoothstep(.40, .85, loop) * .7, .77, smoothstep(.25, .7, a)), ndv = clamp(dot(N, V), .06, 1.);
   float dense = 1. - pow(1. - mix(cover * .74 / (1. + max(wear.x - .06, 0.) * 1.8), .94, panel), 1. / mix(1., ndv, .9)), s = shade();
-  // A run leaves only the cross threads of its column.
-  float rows = st.y * 5., w = fwidth(rows), rungs = mix(1. - smoothstep(.13 - w, .13 + w, abs(fract(rows) - .5)), .26, smoothstep(.4, 1., w));
-  dense *= mix(1., rungs * .75, smoothstep(.10, .42, wear.y));
+  // Knit parts along a smooth line and rolls up there, however coarse the sheet is.
+  float cut = .10 + .012 * sin(st.y * 1.9 + st.x * .7), soft = fwidth(wear.y) + 1e-4, rolled = smoothstep(cut - .06, cut - .01, wear.y);
+  dense = mix(dense, max(dense, .9), rolled * .6) * (1. - smoothstep(cut - soft, cut + soft * .2, wear.y));
   vec3 T = normalize(vec3(0, 1, 0) - N * N.y + 1e-5), H = normalize(SUN + V); float th = dot(T, H);
   vec3 c = vec3(.018,.016,.022) * (mix(vec3(.34,.20,.17), vec3(.27,.27,.50), N.y * .5 + .5) + vec3(3.1,2.05,1.2) * max(dot(N, SUN), 0.) * s);
   c += vec3(1.,.72,.42) * pow(max(1. - th * th, 0.), 20.) * smoothstep(-.1, .6, dot(N, SUN)) * s * .10 + sky(reflect(-V, N)) * pow(1. - ndv, 3.) * .05;
   c = mix(c, sky(-V), 1. - exp(-pow(length(eye - world) * .0075, 1.8)));
+  if (span > .5) dense = left * bare;
   if (dense < .004) discard; color = vec4(tone(c) * dense, dense);
 }`;
 const SKY_VS = `#version 300 es
@@ -358,7 +367,7 @@ function readScene() {
 }
 function restart() { wasm.play_free(game); game = wasm.play_new(); orbs = 0; say('Go'); if (outfit) { wasm.fit_freshen(outfit.fit); outfit.slid = 0; } }
 
-const scene = program(SCENE_VS, SCENE_FS), knit = program(KNIT_VS, KNIT_FS), fiber = program(FIBER_VS, FIBER_FS), sky = program(SKY_VS, SKY_FS), depth = program(SHADOW_VS, SHADOW_FS);
+const scene = program(SCENE_VS, SCENE_FS), knit = program(KNIT_VS, KNIT_FS), sky = program(SKY_VS, SKY_FS), depth = program(SHADOW_VS, SHADOW_FS);
 const shadowTex = gl.createTexture(), shadowFb = gl.createFramebuffer(), empty = gl.createVertexArray();
 gl.bindTexture(gl.TEXTURE_2D, shadowTex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, SHADOW, SHADOW);
 for (const [k, v] of [['MIN_FILTER', gl.LINEAR], ['MAG_FILTER', gl.LINEAR], ['WRAP_S', gl.CLAMP_TO_EDGE], ['WRAP_T', gl.CLAMP_TO_EDGE], ['COMPARE_MODE', gl.COMPARE_REF_TO_TEXTURE]]) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], v);
@@ -425,7 +434,7 @@ async function dress(){
       if(g===tights){gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,3,gl.FLOAT,false,32,0)}
       buffer(gl.ELEMENT_ARRAY_BUFFER,g.tris,gl.STATIC_DRAW);
     }
-    const ripped={vao:gl.createVertexArray(),version:-1,live:0}, ends={vao:gl.createVertexArray(),n:0};
+    const ripped={vao:gl.createVertexArray(),version:-1,live:0};
     gl.bindVertexArray(ripped.vao);
     buffer(gl.ARRAY_BUFFER,tights.verts,gl.STATIC_DRAW);
     [[2,2,24],[3,3,0]].forEach(([k,size,offset])=>{gl.enableVertexAttribArray(k);gl.vertexAttribPointer(k,size,gl.FLOAT,false,32,offset)});
@@ -433,13 +442,10 @@ async function dress(){
     [[0,3,0],[1,3,12],[4,2,24]].forEach(([k,size,offset])=>{gl.enableVertexAttribArray(k);gl.vertexAttribPointer(k,size,gl.FLOAT,false,32,offset)});
     ripped.ib=buffer(gl.ELEMENT_ARRAY_BUFFER,tights.k*4,gl.DYNAMIC_DRAW);
     const size=wasm.fit_wear_size(fit);
-    gl.bindVertexArray(ends.vao);
-    ends.stream=buffer(gl.ARRAY_BUFFER,(size-WEAR-skirt.n*6-tights.n*8)*4,gl.DYNAMIC_DRAW);
-    for(const k of [0,1]){gl.enableVertexAttribArray(k);gl.vertexAttribPointer(k,3,gl.FLOAT,false,24,k*12);gl.vertexAttribDivisor(k,1)}
     gl.bindVertexArray(null);
     // Dyes are stored as square roots, like the character's.
     tank.dye=[.70,.68,.64].map(Math.sqrt);skirt.dye=[.085,.13,.17].map(Math.sqrt);
-    const ready={fit,tights,skirt,tank,arms,size,ripped,ends,out:wasm.blood_alloc(size*4,16)>>>0,idx:wasm.blood_alloc(tights.k*4,16)>>>0,gait:0,rise:0,torn:0,slid:0};
+    const ready={fit,tights,skirt,tank,arms,size,ripped,out:wasm.blood_alloc(size*4,16)>>>0,idx:wasm.blood_alloc(tights.k*4,16)>>>0,gait:0,rise:0,torn:0,slid:0};
     for(let i=0;i<30;i++)wasm.fit_wear(fit,1/60,0,0,0,0,ready.out,size); // Let the skirt settle before it is seen.
     outfit=ready;
   }catch(err){console.warn('DASP outfit unavailable',err)}
@@ -454,16 +460,16 @@ function moveOutfit(dt){
     gl.enableVertexAttribArray(4);gl.vertexAttribPointer(4,1,gl.FLOAT,false,4,0);gl.bindVertexArray(null);
   }
   wasm.fit_wear(outfit.fit,dt,walk*Math.sin(stride),-breeze[0],-breeze[1],-breeze[2],outfit.out,outfit.size);
-  const f=floats(outfit.out,outfit.size).slice(), {skirt,tights,ripped,ends}=outfit;
-  outfit.gait=f[0];outfit.rise=f[1];outfit.torn=f[3];ends.n=f[5];
+  const f=floats(outfit.out,outfit.size).slice(), {skirt,tights,ripped}=outfit;
+  outfit.gait=f[0];outfit.rise=f[1];outfit.torn=f[3];
   gl.bindBuffer(gl.ARRAY_BUFFER,skirt.stream);gl.bufferSubData(gl.ARRAY_BUFFER,0,f,WEAR,skirt.n*6);
   if(!outfit.torn)return;
   const at=WEAR+skirt.n*6;
   gl.bindBuffer(gl.ARRAY_BUFFER,ripped.stream);gl.bufferSubData(gl.ARRAY_BUFFER,0,f,at,tights.n*8);
-  if(ends.n){gl.bindBuffer(gl.ARRAY_BUFFER,ends.stream);gl.bufferSubData(gl.ARRAY_BUFFER,0,f,at+tights.n*8,ends.n*6)}
   if(f[4]!==ripped.version){
-    ripped.version=f[4];ripped.live=wasm.fit_indices(outfit.fit,0,outfit.idx,tights.k);
-    gl.bindVertexArray(ripped.vao);gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER,0,new Uint32Array(wasm.memory.buffer,outfit.idx,ripped.live).slice());gl.bindVertexArray(null);
+    ripped.version=f[4];gl.bindVertexArray(ripped.vao);
+    const load=(part,at)=>{const n=wasm.fit_indices(outfit.fit,part,outfit.idx,tights.k);gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER,at*4,new Uint32Array(wasm.memory.buffer,outfit.idx,n).slice());return n};
+    ripped.live=load(0,0);ripped.holes=load(2,ripped.live);gl.bindVertexArray(null);
   }
 }
 /* Sliding scrapes the back of a leg every third of a second, and a hard landing splits a knee. */
@@ -489,18 +495,20 @@ function drawTights(f,vp,eye,light){
   gl.useProgram(knit.p);
   gl.uniformMatrix4fv(u.vp,false,vp);gl.uniformMatrix4fv(u.lightVp,false,light);gl.uniform3fv(u.eye,eye);
   gl.uniformMatrix4fv(u.model,false,bodyMatrix(f));
-  const {tights,ripped,ends,torn}=outfit;
-  gl.uniform1f(u.avatar,torn?3:2);gl.uniform1f(u.gait,outfit.gait);
+  const {tights,ripped,torn}=outfit;
+  gl.uniform1f(u.span,0);gl.uniform1f(u.avatar,torn?3:2);gl.uniform1f(u.gait,outfit.gait);
   gl.vertexAttrib2f(4,0,0);gl.bindVertexArray(torn?ripped.vao:tights.vao);
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.enable(gl.CULL_FACE);gl.depthMask(false);
+  // The knit marks what it covers, so that the threads left in the holes show only where it is gone.
+  if(torn){gl.enable(gl.STENCIL_TEST);gl.clear(gl.STENCIL_BUFFER_BIT);gl.stencilFunc(gl.ALWAYS,1,1);gl.stencilOp(gl.KEEP,gl.KEEP,gl.REPLACE)}
   if(torn){ // Loose edges show their inside, so the far side is drawn too.
     gl.cullFace(gl.FRONT);gl.drawElements(gl.TRIANGLES,ripped.live,gl.UNSIGNED_INT,0);gl.cullFace(gl.BACK);
   }
   gl.drawElements(gl.TRIANGLES,torn?ripped.live:tights.k,gl.UNSIGNED_INT,0);
-  if(torn&&ends.n){
-    gl.useProgram(fiber.p);gl.uniformMatrix4fv(fiber.u.vp,false,vp);gl.uniformMatrix4fv(fiber.u.model,false,bodyMatrix(f));
-    gl.bindVertexArray(ends.vao);gl.drawArraysInstanced(gl.LINES,0,10,ends.n);
-  }
+  if(torn&&ripped.holes){gl.stencilFunc(gl.EQUAL,0,1);gl.disable(gl.CULL_FACE);gl.uniform1f(u.avatar,2);
+    gl.uniform1f(u.span,1);gl.drawElements(gl.TRIANGLES,ripped.live,gl.UNSIGNED_INT,0);
+    gl.uniform1f(u.span,2);gl.drawElements(gl.TRIANGLES,ripped.holes,gl.UNSIGNED_INT,ripped.live*4)}
+  gl.disable(gl.STENCIL_TEST);
   gl.depthMask(true);gl.disable(gl.BLEND);
 }
 /* The body's matrix, lowered while the legs are apart so that the feet stay on the ground. */

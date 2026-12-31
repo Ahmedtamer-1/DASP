@@ -49,7 +49,7 @@ button{font:inherit;font-weight:700;font-size:17px;min-height:48px;border:0;bord
 <script>
 {
 const $ = id => document.getElementById(id);
-const HEADER = 32, MAX_ENDS = 1500;
+const HEADER = 32;
 const HINTS = ['drag on the fabric', 'click or drag to cut'];
 const DYES = [['Black', [.018, .016, .022]], ['Navy', [.02, .035, .13]], ['Wine', [.17, .012, .035]], ['White', [.78, .76, .74]]];
 const VIEWS = [[-.02, 4.0], [-.5, 2.1], [-.80, 1.15]]; // Height looked at, and distance.
@@ -60,24 +60,25 @@ options('tool', ['Pull', 'Snag'], 0); options('weave', ['Nylon', 'Fishnet'], 0);
 options('skirt', ['On', 'Off'], 0); options('move', ['Stand', 'Walk'], 0); options('frame', ['Full', 'Legs', 'Feet'], 0);
 const pick = id => +document.querySelector(`#${id} :checked`).value;
 
-const gl = $('view').getContext('webgl2', { antialias: true, powerPreference: 'high-performance' });
+const gl = $('view').getContext('webgl2', { stencil: true, antialias: true, powerPreference: 'high-performance' });
 const COMMON = `#version 300 es
 precision highp float;
 const vec3 KEY = normalize(vec3(-.55, .75, -.75));
 vec3 tone(vec3 x) { x *= .85; return pow(clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14), 0., 1.), vec3(1./2.2)); }
 vec3 ambient(vec3 n) { return mix(vec3(.40,.38,.37), vec3(.66,.69,.74), n.y*.5+.5); }`;
 // Legs swing exactly as in swing_leg() of play/src/wardrobe.blood; the arms swing against them.
-const SOLID_VS = COMMON + `
+const SWING = `void turn(inout vec3 p, inout vec3 m, vec2 at, float a) { mat2 r = mat2(cos(a), sin(a), -sin(a), cos(a)); p.yz = r * (p.yz - at) + at; m.yz = r * m.yz; }
+void swing(inout vec3 p, inout vec3 m, float gait, float arm) {
+  float leg = (1. - smoothstep(-.23, .03, p.y)) * (1. - arm), foot = (1. - smoothstep(-.85, -.76, p.y + .6 * min(p.z, 0.))) * (1. - arm);
+  float a = clamp(p.x / .03, -1., 1.) * gait * .51;
+  turn(p, m, vec2(-.80, .035), -a * foot); turn(p, m, vec2(-.035, .035), a * leg); turn(p, m, vec2(.48, .05), -a * .6 * arm);
+}`;
+const SOLID_VS = COMMON + SWING + `
 layout(location=0) in vec3 pos; layout(location=1) in vec3 nrm; layout(location=3) in vec4 pigment; layout(location=4) in float arm;
 uniform mat4 vp; uniform float gait, posed, lift; uniform vec3 tint; out vec3 world, n, dye;
-void turn(inout vec3 p, inout vec3 m, vec2 at, float a) { mat2 r = mat2(cos(a), sin(a), -sin(a), cos(a)); p.yz = r * (p.yz - at) + at; m.yz = r * m.yz; }
 void main() {
   vec3 p = pos, m = nrm; dye = tint.x < 0. ? pigment.rgb * pigment.rgb : tint;
-  if (posed > .5) {
-    float leg = (1. - smoothstep(-.23, .03, p.y)) * (1. - arm), foot = (1. - smoothstep(-.85, -.76, p.y + .6 * min(p.z, 0.))) * (1. - arm);
-    float a = clamp(p.x / .03, -1., 1.) * gait * .51;
-    turn(p, m, vec2(-.80, .035), -a * foot); turn(p, m, vec2(-.035, .035), a * leg); turn(p, m, vec2(.48, .05), -a * .6 * arm);
-  }
+  if (posed > .5) swing(p, m, gait, arm);
   p += normalize(m) * lift; world = p; n = m; gl_Position = vp * vec4(p, 1.); gl_Position.z = 2.*gl_Position.z - gl_Position.w; }`;
 const SOLID_FS = COMMON + `
 in vec3 world, n, dye; uniform vec3 eye; uniform float gloss, woven; out vec4 color;
@@ -90,16 +91,30 @@ const FLOOR_FS = COMMON + `
 in vec3 world, n, dye; uniform vec3 eye; uniform vec2 feet[2]; out vec4 color;
 void main() { float r = length(world.xz), s = 1.; for (int i = 0; i < 2; i++) { vec2 d = (world.xz - feet[i]) / vec2(.10, .19); s *= 1. - .55 * exp(-dot(d, d)); }
   s *= 1. - .22 * exp(-r * r * 6.); color = vec4(mix(vec3(.788,.804,.827), vec3(.86,.87,.885), exp(-r*r*.8)) * s, 1.) * (1. - smoothstep(1.4, 2.6, r)); }`;
-const KNIT_VS = COMMON + `
+const KNIT_VS = COMMON + SWING + `
 layout(location=0) in vec3 pos; layout(location=1) in vec3 nrm; layout(location=2) in vec2 state; layout(location=3) in vec2 uv; layout(location=4) in vec3 rest;
-uniform mat4 vp; out vec3 world, n, home; out vec2 st, wear;
+uniform mat4 vp; uniform float gait, span; out vec3 world, n, home; out vec2 st, wear; out float bare;
 // The tank covers the waistband, so the band is drawn a little closer to the body to stay under its hem.
-void main() { world = pos - normalize(nrm + 1e-6) * .0055 * smoothstep(.045, .068, rest.y); n = nrm; st = uv; wear = state; home = rest; gl_Position = vp * vec4(world, 1.); gl_Position.z = 2.*gl_Position.z - gl_Position.w; }`;
+// The span pass draws the threads left in the holes: on the leg, where the knit was before it gave way.
+void main() { n = nrm; vec3 p = pos; bare = 1.;
+  if (span > .5) { p = rest; swing(p, n, gait, 0.); if (span < 1.5) bare = max(smoothstep(.006, .013, distance(p, pos)), smoothstep(.04, .08, state.y)); }
+  world = p - normalize(nrm + 1e-6) * .0055 * smoothstep(.045, .068, rest.y) * float(span < .5); st = uv; wear = state; home = rest; gl_Position = vp * vec4(world, 1.); gl_Position.z = 2.*gl_Position.z - gl_Position.w; }`;
 const KNIT_FS = COMMON + `
-in vec3 world, n, home; in vec2 st, wear; uniform vec3 eye, dye; uniform float denier; uniform int weave; out vec4 color;
+in vec3 world, n, home; in vec2 st, wear; in float bare; uniform vec3 eye, dye; uniform float denier, span; uniform int weave; out vec4 color;
+// What a run leaves behind. Its stitches let go one after another along the leg, but the thread they were
+// made of is whole, so one straight cross thread per row stays. Between runs side by side a few
+// columns still hold as thin strips. Threads are missing only where the knit was torn out, gone.
+float spans(vec2 st, float gone) {
+  float r = st.y * 7. + .16 * sin(st.x * .55 + st.y * .35) + .05 * sin(st.x * 1.7 + st.y * 3.), a = .5 * fwidth(r) + 1e-4, id = floor(r + .5);
+  float h = fract(sin(id * 12.9898) * 43758.5453), w = .085, there = 1. - smoothstep(.0, .12, gone - .5 - .38 * h);
+  float thread = (a > .5 ? 2. * w : (1. - smoothstep(max(w - a, 0.), w + a, abs(r - id))) * min(1., w / a)) * .62;
+  float col = st.x / 2.3 + .10 * sin(st.y * .4), k = floor(col), c = abs(fract(col) - .5), e = fwidth(col) + 1e-4;
+  float end = sin(st.y * .33 + fract(sin(k * 78.233) * 43758.5453) * 40.), strip = 1. - smoothstep(.0, e + .015, c - .022 * smoothstep(-.1, .5, end));
+  return there * max(thread, strip * step(-.1, end) * .24);
+}
 float line(float d, float w, float a) { return 1. - smoothstep(w - a, w + a, d); }
 void main() {
-  vec3 N = normalize(n + vec3(0, 1e-6, 0)), V = normalize(eye - world); if (dot(N, V) < 0.) N = -N;
+  vec3 N = normalize((span > .5 ? cross(dFdx(world), dFdy(world)) * 1e6 : n) + vec3(0, 1e-6, 0)), V = normalize(eye - world); if (dot(N, V) < 0.) N = -N;
   float ndv = clamp(dot(N, V), .06, 1.), w = clamp((denier - 10.) / 70., 0., 1.), strain = max(wear.x - .06, 0.), cover, sheer;
   // Reinforced panty and toe cap, judged on the unworn shape so their edges are clean lines.
   float edge = max(home.y + .10, home.y < -.78 ? -.088 - home.z : -1.), panel = smoothstep(-.0012, .0012, edge);
@@ -113,19 +128,14 @@ void main() {
   }
   cover = mix(cover, .97, panel); sheer = mix(sheer, max(sheer, .93), panel);
   float dense = 1. - pow(1. - clamp(cover * sheer, 0., .985), 1. / mix(1., ndv, weave == 0 || panel > .5 ? .9 : .2));
-  // A run leaves only the cross threads of its column.
-  float rows = st.y * 5., rungs = mix(line(abs(fract(rows) - .5), .13, fwidth(rows)), .26, smoothstep(.4, 1., fwidth(rows)));
-  dense *= mix(1., rungs * .75, smoothstep(.10, .42, wear.y));
+  // Knit parts along a smooth line and rolls up there, however coarse the sheet is.
+  float cut = .10 + .012 * sin(st.y * 1.9 + st.x * .7), soft = fwidth(wear.y) + 1e-4, rolled = smoothstep(cut - .06, cut - .01, wear.y);
+  dense = mix(dense, max(dense, .9), rolled * .6 * float(weave == 0)) * (1. - smoothstep(cut - soft, cut + soft * .2, wear.y));
+  float left = spans(st, wear.y); if (span > .5) dense = weave == 0 ? left * bare : 0.; // A hole in fishnet is empty.
   vec3 T = normalize(vec3(0, 1, 0) - N * N.y + 1e-5); // Along the leg.
   vec3 H = normalize(KEY + V); float th = dot(T, H), sheen = pow(sqrt(max(1. - th*th, 0.)), 40.) * smoothstep(-.1, .6, dot(N, KEY));
   vec3 c = dye * (ambient(N) * .75 + vec3(1.25,1.2,1.12) * max((dot(N, KEY) + .2) / 1.2, 0.)) + vec3(1.,.97,.94) * (sheen * .07 * float(weave == 0) + pow(1. - ndv, 3.) * .03);
   if (dense < .004 || home.y > .091) discard; color = vec4(tone(c) * dense, dense); }`;
-const FIBER_VS = COMMON + `
-layout(location=0) in vec3 anchor; layout(location=1) in vec3 dir; uniform mat4 vp;
-void main() { float s = float(gl_VertexID / 2 + gl_VertexID % 2) / 5., id = float(gl_InstanceID); vec3 side = normalize(cross(dir, vec3(.3, .2, 1.)) + 1e-5);
-  gl_Position = vp * vec4(anchor + dir * s * (.9 + .5 * sin(id * 3.3)) + side * sin(s * 5. + id * 2.1) * .0018 * s + vec3(0., -.003 * s * s, 0.), 1.);
-  gl_Position.z = 2.*gl_Position.z - gl_Position.w; }`;
-const FIBER_FS = COMMON + `uniform vec3 dye; out vec4 color; void main() { color = vec4(tone(dye * 1.5 + .01) * .6, .6); }`;
 
 function program(vs, fs) {
   const p = gl.createProgram();
@@ -168,7 +178,7 @@ canvas.addEventListener('wheel', e => { e.preventDefault(); zoom(Math.exp(e.delt
 
 // --- Meshes and simulation -------------------------------------------------------------------------------
 let wasm, fit, out, size, idx, last = 0, frames = 0, walk = 0, stride = 0;
-const body = {}, tank = {}, floor = {}, fiber = {}, worn = [{ version: -1 }, { version: -1 }];
+const body = {}, tank = {}, floor = {}, worn = [{ version: -1 }, { version: -1 }];
 const alloc = n => wasm.blood_alloc(n, 16) >>> 0;
 function share(typed) { const p = alloc(typed.byteLength); new Uint8Array(wasm.memory.buffer).set(new Uint8Array(typed.buffer, typed.byteOffset, typed.byteLength), p); return p; }
 function readWardrobe(bytes) {
@@ -191,26 +201,23 @@ function setup(actor, clothes) {
     w.vb = buffer(gl.ARRAY_BUFFER, c.n * 32, gl.DYNAMIC_DRAW); attrib(0, 3, 32, 0); attrib(1, 3, 32, 12); attrib(2, 2, 32, 24);
     buffer(gl.ARRAY_BUFFER, c.verts); attrib(3, 2, 32, 24); attrib(4, 3, 32, 0); w.ib = buffer(gl.ELEMENT_ARRAY_BUFFER, 4, gl.DYNAMIC_DRAW);
   });
-  worn.ends = start;
   fit = wasm.fit_new(...args, +$('denier').value); if (!fit) throw Error('the garments could not be built');
   size = wasm.fit_frame_size(fit); out = alloc(size * 4); idx = alloc(worn[0].k * 4);
-  fiber.vao = gl.createVertexArray(); gl.bindVertexArray(fiber.vao); fiber.vb = buffer(gl.ARRAY_BUFFER, MAX_ENDS * 24, gl.DYNAMIC_DRAW); attrib(0, 3, 24, 0, 1); attrib(1, 3, 24, 12, 1);
   gl.bindVertexArray(null);
 }
-const solid = program(SOLID_VS, SOLID_FS), ground = program(SOLID_VS, FLOOR_FS), knit = program(KNIT_VS, KNIT_FS), thread = program(FIBER_VS, FIBER_FS);
+const solid = program(SOLID_VS, SOLID_FS), ground = program(SOLID_VS, FLOOR_FS), knit = program(KNIT_VS, KNIT_FS);
 
 function draw() {
-  const f = new Float32Array(wasm.memory.buffer, out, size).slice(), vp = f.slice(0, 16), eye = f.slice(16, 19), gait = f[19], ends = f[25], dye = DYES[pick('dye')][1];
+  const f = new Float32Array(wasm.memory.buffer, out, size).slice(), vp = f.slice(0, 16), eye = f.slice(16, 19), gait = f[19], dye = DYES[pick('dye')][1];
   worn.forEach((w, i) => {
     gl.bindBuffer(gl.ARRAY_BUFFER, w.vb); gl.bufferSubData(gl.ARRAY_BUFFER, 0, f, w.at, w.n * 8);
-    if (f[20 + i] !== w.version) { w.version = f[20 + i]; w.live = wasm.fit_indices(fit, i, idx, worn[0].k); gl.bindVertexArray(w.vao); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, w.ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(wasm.memory.buffer, idx, w.live), gl.DYNAMIC_DRAW); }
+    if (f[20 + i] !== w.version) { w.version = f[20 + i]; const list = g => { const n = wasm.fit_indices(fit, g, idx, worn[0].k); return new Uint32Array(wasm.memory.buffer, idx, n).slice(); }, live = list(i), holes = i ? [] : list(2); w.live = live.length; w.holes = holes.length; const all = new Uint32Array(w.live + w.holes); all.set(live); all.set(holes, w.live); gl.bindVertexArray(w.vao); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, w.ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, all, gl.DYNAMIC_DRAW); }
   });
-  if (ends) { gl.bindBuffer(gl.ARRAY_BUFFER, fiber.vb); gl.bufferSubData(gl.ARRAY_BUFFER, 0, f, worn.ends, ends * 6); }
-  gl.viewport(0, 0, canvas.width, canvas.height); gl.clearColor(.788, .804, .827, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.viewport(0, 0, canvas.width, canvas.height); gl.clearColor(.788, .804, .827, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.depthMask(true);
   gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   gl.useProgram(ground.p); gl.uniformMatrix4fv(ground.u.vp, false, vp); const step = .765 * Math.sin(gait * .51);
-  gl.uniform2fv(ground.u['feet[0]'], [.205, -.03 - step, -.205, -.03 + step]); gl.uniform1f(ground.u.lift, f[26]);
+  gl.uniform2fv(ground.u['feet[0]'], [.205, -.03 - step, -.205, -.03 + step]); gl.uniform1f(ground.u.lift, f[25]);
   gl.bindVertexArray(floor.vao); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   gl.disable(gl.BLEND); gl.useProgram(solid.p); gl.uniformMatrix4fv(solid.u.vp, false, vp); gl.uniform3fv(solid.u.eye, eye); gl.uniform1f(solid.u.gait, gait);
   const mesh = (m, n, posed, tint, gloss, woven) => { gl.uniform1f(solid.u.posed, posed); gl.uniform3fv(solid.u.tint, tint); gl.uniform1f(solid.u.gloss, gloss); gl.uniform1f(solid.u.woven, woven); gl.uniform1f(solid.u.lift, 0); gl.bindVertexArray(m.vao); gl.drawElements(gl.TRIANGLES, n, gl.UNSIGNED_INT, 0); };
@@ -220,9 +227,16 @@ function draw() {
   gl.enable(gl.BLEND); gl.enable(gl.CULL_FACE); gl.depthMask(false);
   gl.useProgram(knit.p); gl.uniformMatrix4fv(knit.u.vp, false, vp); gl.uniform3fv(knit.u.eye, eye); gl.uniform3fv(knit.u.dye, dye); gl.uniform1f(knit.u.denier, +$('denier').value); gl.uniform1i(knit.u.weave, pick('weave'));
   gl.bindVertexArray(worn[0].vao);
+  // The knit marks what it covers, so that the threads left in the holes show only where it is gone.
+  gl.uniform1f(knit.u.span, 0); gl.enable(gl.STENCIL_TEST); gl.stencilFunc(gl.ALWAYS, 1, 1); gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
   for (const face of [gl.FRONT, gl.BACK]) { gl.cullFace(face); gl.drawElements(gl.TRIANGLES, worn[0].live, gl.UNSIGNED_INT, 0); }
   gl.disable(gl.CULL_FACE);
-  if (ends) { gl.useProgram(thread.p); gl.uniformMatrix4fv(thread.u.vp, false, vp); gl.uniform3fv(thread.u.dye, dye); gl.bindVertexArray(fiber.vao); gl.drawArraysInstanced(gl.LINES, 0, 10, ends); }
+  if (worn[0].holes) {
+    gl.stencilFunc(gl.EQUAL, 0, 1);
+    gl.uniform1f(knit.u.gait, gait); gl.uniform1f(knit.u.span, 1); gl.drawElements(gl.TRIANGLES, worn[0].live, gl.UNSIGNED_INT, 0);
+    gl.uniform1f(knit.u.span, 2); gl.drawElements(gl.TRIANGLES, worn[0].holes, gl.UNSIGNED_INT, worn[0].live * 4);
+  }
+  gl.disable(gl.STENCIL_TEST);
   gl.depthMask(true); gl.bindVertexArray(null);
   if (frames++ % 12 === 0) $('read').textContent = `${f[22] + f[23]} threads snapped`;
 }

@@ -81,7 +81,7 @@ python3 -m http.server -d play/web/dist
 
 ![Wardrobe: fishnet tights while walking, and torn nylon](docs/assets/wardrobe.jpg)
 
-`play/web/wardrobe.html` dresses the female character in simulated tights and a skirt. Pull or snag either one: threads snap, runs climb the leg, and Mend closes them. Tights come in nylon or fishnet from 10 to 80 denier. Her tank top and underwear are fixed. The panty and foot of the tights and the skirt's waistband are reinforced and do not tear.
+`play/web/wardrobe.html` dresses the female character in simulated tights and a skirt. Pull or snag either one: threads snap, runs climb the leg, and Mend closes them. As in real knit, a run drops the stitches of its columns but keeps their cross threads, which stay stretched over the skin. Tights come in nylon or fishnet from 10 to 80 denier. Her tank top and underwear are fixed. The panty and foot of the tights and the skirt's waistband are reinforced and do not tear.
 
 The garments are cut from the body in `play/web/f.bin` by [`wardrobe.py`](tools/characters/scripts/wardrobe.py); rerun it after rebaking her. `node play/web/verify_wardrobe.cjs` runs them through the built WebAssembly file: standing, walking, tearing, and mending.
 

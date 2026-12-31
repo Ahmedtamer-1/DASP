@@ -50,6 +50,10 @@ priv const SKIN_SEEKS: u32 = 24u32
 priv const SKIN_REACH: f32 = 0.008
 /// Height within which `ClothConfig.cling` acts.
 priv const CLING_REACH: f32 = 0.04
+/// A folded flap rests this far above the fabric it covers, and higher the farther it was folded.
+priv const LAYER_GAP: f32 = 0.0015
+priv const LAYER_RISE: f32 = 0.08
+priv const LAYER_MOST: f32 = 0.005
 
 /// Density and both compliances are built into the sheet; the rest may be changed while it runs.
 @derive(Copy, Eq)
@@ -614,10 +618,22 @@ priv fn measure_ride(mut c: Cloth, s: Skin) {
     }
 }
 
+/// Extra height for a particle of a garment cut from this very skin that lies on another part of
+/// itself. Without it a torn flap and the fabric below it share one height and cut through each other.
+priv fn layer_over(c: Cloth, s: Skin, i: u64, k: u64) -> f32 {
+    if i == k || c.snapped.is_empty() || c.homing || s.at.len() != c.pos.len() {
+        return 0.0
+    }
+    let folded = s.was[i].distance(s.was[k]) - c.spacing * 2.0
+    if folded <= 0.0 || c.pos[k].distance(s.at[k]) > c.spacing * 1.5 {
+        return 0.0
+    }
+    std.f32.min(LAYER_GAP + folded * LAYER_RISE, LAYER_MOST)
+}
+
 /// Keeps particles outside the skin and lets friction carry them along with it. `done` is how far
 /// through the step this substep ends.
 priv fn solve_skin(mut c: Cloth, s: Skin, done: f32, share: f32, h: f32) {
-    let gap = c.config.thickness
     let cling = std.f32.max(c.config.cling, 0.0) * h * h
     let mu = c.config.friction
     for i in 0u64..c.pos.len() {
@@ -629,6 +645,7 @@ priv fn solve_skin(mut c: Cloth, s: Skin, done: f32, share: f32, h: f32) {
         let base = s.was[k].add(drift.scale(done))
         let normal = s.normals[k]
         let p = c.pos[i]
+        let gap = c.config.thickness + layer_over(c, s, i, k)
         let depth = gap - p.sub(base).dot(normal)
         if depth <= 0.0 && depth > -CLING_REACH {
             c.pos[i] = p.sub(normal.scale(std.f32.min(cling, -depth)))
@@ -1637,6 +1654,40 @@ pub fn Cloth.damage_at(c: Cloth, vertex: u32) -> f32 {
     if end > first { gone / (end - first).to_f32() } else { 0.0 }
 }
 
+/// `Cloth.damage_at` for every particle, spread over the neighbours so that a level line of it is a
+/// smooth outline around each hole, however coarse the sheet is.
+pub fn Cloth.wear(c: Cloth) -> Vec<f32> {
+    let now: Vec<f32> = Vec.filled(c.pos.len(), 0.0)
+    if c.snapped.is_empty() {
+        return now
+    }
+    let around: Vec<f32> = Vec.filled(c.pos.len(), 0.0)
+    for k in 0u64..c.stretch_links {
+        let l = c.links[k]
+        for i in [l.a.to_u64(), l.b.to_u64()] {
+            around[i] += 1.0
+            if l.compliance == SNAPPED {
+                now[i] += 1.0
+            }
+        }
+    }
+    for i in 0u64..now.len() {
+        now[i] /= std.f32.max(around[i], 1.0)
+    }
+    for _ in 0u32..3u32 {
+        let sum: Vec<f32> = Vec.filled(now.len(), 0.0)
+        for k in 0u64..c.stretch_links {
+            let l = c.links[k]
+            sum[l.a.to_u64()] += now[l.b.to_u64()]
+            sum[l.b.to_u64()] += now[l.a.to_u64()]
+        }
+        for i in 0u64..now.len() {
+            now[i] = now[i] * 0.4 + sum[i] / std.f32.max(around[i], 1.0) * 0.6
+        }
+    }
+    now
+}
+
 /// Render-vertex indices of the triangles that are still closed.
 pub fn Cloth.live_indices(c: Cloth) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity(c.render_tris.len())
@@ -1650,28 +1701,30 @@ pub fn Cloth.live_indices(c: Cloth) -> Vec<u32> {
     out
 }
 
+/// Render-vertex indices of the triangles that tore open: where the holes are.
+pub fn Cloth.open_indices(c: Cloth) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for t in 0u64..c.open.len() {
+        if c.open[t] {
+            for k in 0u64..3u64 {
+                out.push(c.render_tris[t * 3u64 + k])
+            }
+        }
+    }
+    out
+}
+
 /// Two stubs per snapped thread: where each hangs on, and the direction it points in, about a
 /// third of the thread long.
 pub fn Cloth.loose_ends(c: Cloth) -> Vec<(math.Vec3, math.Vec3)> {
-    c.loose_ends_on(Skin.none(), 0.0)
-}
-
-/// `Cloth.loose_ends` for a garment cut from this very skin, without those that have come off and
-/// are farther than `reach` from where they belong.
-pub fn Cloth.loose_ends_on(c: Cloth, skin: Skin, reach: f32) -> Vec<(math.Vec3, math.Vec3)> {
-    let all = skin.at.len() != c.pos.len()
     let out: Vec<(math.Vec3, math.Vec3)> = Vec.with_capacity(c.snapped.len() * 2u64)
     for k in c.snapped {
         let l = c.links[k.to_u64()]
         let a = c.pos[l.a.to_u64()]
         let b = c.pos[l.b.to_u64()]
         let stub = (b.sub(a).try_normalize() ?? c.normals[l.a.to_u64()]).scale(l.rest / 3.0)
-        if all || a.distance(skin.at[l.a.to_u64()]) <= reach {
-            out.push((a, stub))
-        }
-        if all || b.distance(skin.at[l.b.to_u64()]) <= reach {
-            out.push((b, stub.neg()))
-        }
+        out.push((a, stub))
+        out.push((b, stub.neg()))
     }
     out
 }

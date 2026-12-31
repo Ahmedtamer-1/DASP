@@ -344,6 +344,8 @@ test "a ray finds the sheet from either side and passes through holes" {
 
 test "damage reads out per vertex and as loose ends" {
     let c = knit_sheet(ClothConfig.knit(10.0), 10u32)?
+    let whole = c.live_indices().len()
+    assert c.open_indices().is_empty()
     let mid = c.nearest_particle(math.Vec3.ZERO)
     assert c.damage_at(mid) == 0.0
     let count = c.snag(math.Vec3.ZERO, 0.01)
@@ -354,6 +356,12 @@ test "damage reads out per vertex and as loose ends" {
     let rim = c.damage_at(mid + 1u32)
     assert rim > 0.0 && rim < 1.0
     assert c.damage_at(0u32) == 0.0
+    assert !c.open_indices().is_empty()
+    assert c.open_indices().len() + c.live_indices().len() == whole
+    let worn = c.wear()
+    assert worn[0] == 0.0
+    assert worn[mid.to_u64()] > worn[mid.to_u64() + 1u64] && worn[mid.to_u64() + 1u64] > worn[mid.to_u64() + 2u64]
+    assert worn[mid.to_u64() + 2u64] > 0.0
     let ends = c.loose_ends()
     assert ends.len() == c.torn_count() * 2u64
     for e in ends {
