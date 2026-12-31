@@ -1,0 +1,1434 @@
+/// Pure-Blood 3D PBR software rasterizer for the DASP engine.
+/// Right-handed world space, clip depth [0, 1], screen origin top-left (+Y down).
+namespace dasp.raster
+
+/// Render output mode selector for PBR rendering and debug visualization passes.
+@derive(Copy, Eq, Show)
+pub enum RenderMode {
+    LitPbr
+    Albedo
+    Normals
+    Depth
+    Shadows
+    Reflections
+}
+
+/// RGBA8 sRGB color buffer paired with linear HDR RGB and a float depth buffer in [0, 1].
+pub struct Framebuffer {
+    pub width: u32
+    pub height: u32
+    pub color: Vec<u8>
+    pub depth: Vec<f32>
+    pub hdr: Vec<f32>
+}
+
+/// Per-draw rendering configuration.
+@derive(Copy, Eq)
+pub struct RenderOptions {
+    pub clear_color: color.Rgba = color.Rgba.new(0.06, 0.08, 0.14, 1.0)
+    pub backface_cull: bool = true
+    pub fog_density: f32 = 0.0
+    pub fog_color: color.Rgb = color.Rgb.new(0.06, 0.08, 0.14)
+    pub exposure: f32 = 1.0
+    pub mode: RenderMode = .LitPbr
+    pub enable_shadows: bool = true
+    pub enable_reflections: bool = true
+    pub enable_sky: bool = true
+    pub enable_bloom: bool = true
+    pub bloom_threshold: f32 = 1.05
+    pub bloom_strength: f32 = 0.28
+    pub vignette: f32 = 0.16
+}
+
+/// Counters accumulated across draw calls.
+@derive(Copy, Eq, Show)
+pub struct RenderStats {
+    pub meshes_drawn: u64 = 0u64
+    pub meshes_culled: u64 = 0u64
+    pub tris_input: u64 = 0u64
+    pub tris_clipped: u64 = 0u64
+    pub tris_drawn: u64 = 0u64
+    pub pixels_shaded: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct ClipVert {
+    clip: math.Vec4
+    world_pos: math.Vec3
+    world_normal: math.Vec3
+    uv: math.Vec2
+}
+
+@derive(Copy)
+priv struct LightSample {
+    l: math.Vec3
+    att: f32
+    shadow: f32
+}
+
+priv fn clean_f32(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0 }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        return lo
+    }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn safe_pow(base: f32, exp: f32) -> f32 {
+    if !std.f32.is_finite(base) || !std.f32.is_finite(exp) || base <= 0.0 {
+        return 0.0
+    }
+    let val = std.f32.pow(base, exp)
+    if std.f32.is_finite(val) && val > 0.0 { val } else { 0.0 }
+}
+
+priv fn alpha_to_u8(a: f32) -> u8 {
+    clamp_f32(clamp_f32(a, 0.0, 1.0) * 255.0 + 0.5, 0.0, 255.0).to_u8()
+}
+
+priv fn clean_rgb(c: color.Rgb) -> color.Rgb {
+    color.Rgb.new(clean_f32(c.r), clean_f32(c.g), clean_f32(c.b))
+}
+
+priv fn non_neg_rgb(c: color.Rgb) -> color.Rgb {
+    color.Rgb.new(max_f32(clean_f32(c.r), 0.0), max_f32(clean_f32(c.g), 0.0), max_f32(clean_f32(c.b), 0.0))
+}
+
+priv fn rgb_add(a: color.Rgb, b: color.Rgb) -> color.Rgb {
+    color.Rgb.new(a.r + b.r, a.g + b.g, a.b + b.b)
+}
+
+priv fn rgb_mul(a: color.Rgb, b: color.Rgb) -> color.Rgb {
+    color.Rgb.new(a.r * b.r, a.g * b.g, a.b * b.b)
+}
+
+priv fn rgb_scale(a: color.Rgb, s: f32) -> color.Rgb {
+    color.Rgb.new(a.r * s, a.g * s, a.b * s)
+}
+
+priv fn rgb_lerp(a: color.Rgb, b: color.Rgb, t: f32) -> color.Rgb {
+    color.Rgb.new(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t)
+}
+
+priv fn safe_normalize(v: math.Vec3) -> math.Vec3 {
+    if !v.is_finite() {
+        return math.Vec3.ZERO
+    }
+    v.normalize_or_zero()
+}
+
+priv fn safe_normalize_or(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    let n = safe_normalize(v)
+    if n.length_sq() > 1e-6 { n } else { fallback }
+}
+
+priv fn write_fb_color(mut fb: Framebuffer, idx: u64, r: u8, g: u8, b: u8, a: u8) {
+    let base = idx * 4u64
+    std.bytes.set_byte(mut fb.color, base, r)
+    std.bytes.set_byte(mut fb.color, base + 1u64, g)
+    std.bytes.set_byte(mut fb.color, base + 2u64, b)
+    std.bytes.set_byte(mut fb.color, base + 3u64, a)
+}
+
+priv fn write_fb_hdr(mut fb: Framebuffer, idx: u64, c: color.Rgb) {
+    let base = idx * 3u64
+    let hdr_len = fb.hdr.len()
+    let hdr_v = fb.hdr.view_of_mut()
+    if base + 2u64 < hdr_len {
+        hdr_v[base] = clean_f32(c.r)
+        hdr_v[base + 1u64] = clean_f32(c.g)
+        hdr_v[base + 2u64] = clean_f32(c.b)
+    }
+}
+
+priv fn write_fb_pixel(mut fb: Framebuffer, idx: u64, z: f32, hdr: color.Rgb, r: u8, g: u8, b: u8, a: u8) {
+    write_fb_color(mut fb, idx, r, g, b, a)
+    write_fb_hdr(mut fb, idx, hdr)
+    let depths = fb.depth.view_of_mut()
+    depths[idx] = z
+}
+
+/// Allocates a new framebuffer initialized to zero RGBA, zero linear HDR, and depth 1.0.
+pub fn Framebuffer.new(width: u32, height: u32) -> Framebuffer fails { dasp.DaspError } {
+    if width == 0u32 || height == 0u32 {
+        fail .InvalidDimensions
+    }
+    let pixel_count = width.to_u64() * height.to_u64()
+    if pixel_count > 0x3FFF_FFFF_FFFF_FFFFu64 {
+        fail .InvalidDimensions
+    }
+    let color_buf = std.Vec.zeroed_u8(pixel_count * 4u64)
+    let depth_buf = std.Vec.filled<f32>(pixel_count, 1.0f32)
+    let hdr_buf = std.Vec.filled<f32>(pixel_count * 3u64, 0.0f32)
+    Framebuffer {
+        width
+        height
+        color: color_buf
+        depth: depth_buf
+        hdr: hdr_buf
+    }
+}
+
+/// Clears all color pixels with sRGB-encoded RGBA, resets depth to 1.0, and sets linear HDR RGB.
+pub fn Framebuffer.clear(mut fb: Framebuffer, rgba: color.Rgba) {
+    let r = color.to_srgb_u8(clamp_f32(rgba.r, 0.0, 1.0))
+    let g = color.to_srgb_u8(clamp_f32(rgba.g, 0.0, 1.0))
+    let b = color.to_srgb_u8(clamp_f32(rgba.b, 0.0, 1.0))
+    let a = alpha_to_u8(rgba.a)
+    let pixel_count = fb.width.to_u64() * fb.height.to_u64()
+    for i in 0..pixel_count {
+        let base = i * 4u64
+        std.bytes.set_byte(mut fb.color, base, r)
+        std.bytes.set_byte(mut fb.color, base + 1u64, g)
+        std.bytes.set_byte(mut fb.color, base + 2u64, b)
+        std.bytes.set_byte(mut fb.color, base + 3u64, a)
+    }
+    for d in mut fb.depth {
+        d = 1.0f32
+    }
+    let hr = clean_f32(rgba.r)
+    let hg = clean_f32(rgba.g)
+    let hb = clean_f32(rgba.b)
+    let hdr_len = fb.hdr.len()
+    let hdr_v = fb.hdr.view_of_mut()
+    for i in 0..pixel_count {
+        let hbase = i * 3u64
+        if hbase + 2u64 < hdr_len {
+            hdr_v[hbase] = hr
+            hdr_v[hbase + 1u64] = hg
+            hdr_v[hbase + 2u64] = hb
+        }
+    }
+}
+
+/// Returns the sRGB RGBA8 pixel at `(x, y)`, or `[0, 0, 0, 0]` if out of bounds.
+pub fn Framebuffer.get_pixel(fb: Framebuffer, x: u32, y: u32) -> [u8; 4] {
+    if x >= fb.width || y >= fb.height {
+        return [0u8; 4]
+    }
+    let base = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64
+    [fb.color[base], fb.color[base + 1u64], fb.color[base + 2u64], fb.color[base + 3u64]]
+}
+
+/// Writes an sRGB RGBA8 pixel at `(x, y)`. No-op if out of bounds.
+pub fn Framebuffer.set_pixel(mut fb: Framebuffer, x: u32, y: u32, rgba: [u8; 4]) {
+    if x >= fb.width || y >= fb.height {
+        return
+    }
+    let base = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64
+    std.bytes.set_byte(mut fb.color, base, rgba[0])
+    std.bytes.set_byte(mut fb.color, base + 1u64, rgba[1])
+    std.bytes.set_byte(mut fb.color, base + 2u64, rgba[2])
+    std.bytes.set_byte(mut fb.color, base + 3u64, rgba[3])
+}
+
+/// Clones the color buffer into an `image.Image`.
+pub fn Framebuffer.to_image(fb: Framebuffer) -> image.Image {
+    image.Image {
+        w: fb.width
+        h: fb.height
+        pixels: fb.color.clone()
+    }
+}
+
+/// Encodes the framebuffer color buffer as PNG bytes.
+pub fn Framebuffer.encode_png(fb: Framebuffer) -> Vec<u8> fails { image.Error } {
+    image.png_encode(fb.to_image())?
+}
+
+/// Downsamples the framebuffer to 24-bit truecolor ANSI escape sequences using upper half-blocks.
+pub fn Framebuffer.to_ansi(fb: Framebuffer, max_cols: u32, max_rows: u32) -> str {
+    if fb.width == 0u32 || fb.height == 0u32 || max_cols == 0u32 || max_rows == 0u32 {
+        return ""
+    }
+    let cols = if fb.width < max_cols { fb.width } else { max_cols }
+    let natural_rows = (fb.height.to_u64() + 1u64) / 2u64
+    let rows_u64 = if natural_rows < max_rows.to_u64() { natural_rows } else { max_rows.to_u64() }
+    if cols == 0u32 || rows_u64 == 0u64 {
+        return ""
+    }
+    let est = cols.to_u64() * rows_u64 * 40u64
+    let cap = if est > 1_048_576u64 { 1_048_576u64 } else { est }
+    let out = std.text.with_capacity(cap)
+    let esc = std.text.from_scalar(27u32)
+    let total_py = rows_u64 * 2u64
+    let fw = fb.width.to_u64()
+    let fh = fb.height.to_u64()
+    let cols_u64 = cols.to_u64()
+    let max_x = fb.width - 1u32
+    let max_y = fb.height - 1u32
+    for r in 0..rows_u64 {
+        let raw_y0 = ((r * 2u64) * fh) / total_py
+        let raw_y1 = ((r * 2u64 + 1u64) * fh) / total_py
+        let y0 = if raw_y0 > max_y.to_u64() { max_y } else { raw_y0.to_u32() }
+        let y1 = if raw_y1 > max_y.to_u64() { max_y } else { raw_y1.to_u32() }
+        for c in 0..cols_u64 {
+            let raw_x = (c * fw) / cols_u64
+            let x = if raw_x > max_x.to_u64() { max_x } else { raw_x.to_u32() }
+            let top = fb.get_pixel(x, y0)
+            let bot = fb.get_pixel(x, y1)
+            out.push(esc)
+            out.push("[38;2;")
+            std.text.push_u64(mut out, top[0].to_u64())
+            out.push(";")
+            std.text.push_u64(mut out, top[1].to_u64())
+            out.push(";")
+            std.text.push_u64(mut out, top[2].to_u64())
+            out.push("m")
+            out.push(esc)
+            out.push("[48;2;")
+            std.text.push_u64(mut out, bot[0].to_u64())
+            out.push(";")
+            std.text.push_u64(mut out, bot[1].to_u64())
+            out.push(";")
+            std.text.push_u64(mut out, bot[2].to_u64())
+            out.push("m▀")
+        }
+        out.push(esc)
+        out.push("[0m")
+        if r + 1u64 < rows_u64 {
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// Generates a square checkerboard RGBA8 sRGB procedural texture.
+pub fn checker_texture(size: u32, cells: u32, a: color.Rgb, b: color.Rgb) -> dasp.Texture2D {
+    let sz = if size < 1u32 { 1u32 } else { size }
+    let cs = if cells < 1u32 { 1u32 } else { cells }
+    let ar = color.to_srgb_u8(clamp_f32(a.r, 0.0, 1.0))
+    let ag = color.to_srgb_u8(clamp_f32(a.g, 0.0, 1.0))
+    let ab = color.to_srgb_u8(clamp_f32(a.b, 0.0, 1.0))
+    let br = color.to_srgb_u8(clamp_f32(b.r, 0.0, 1.0))
+    let bg = color.to_srgb_u8(clamp_f32(b.g, 0.0, 1.0))
+    let bb = color.to_srgb_u8(clamp_f32(b.b, 0.0, 1.0))
+    let sz_u64 = sz.to_u64()
+    let cs_u64 = cs.to_u64()
+    let pixels = std.Vec.with_capacity_u8(sz_u64 * sz_u64 * 4u64)
+    for y in 0..sz_u64 {
+        let cy = (y * cs_u64) / sz_u64
+        for x in 0..sz_u64 {
+            let cx = (x * cs_u64) / sz_u64
+            if ((cx + cy) % 2u64) == 0u64 {
+                pixels.push_byte(ar)
+                pixels.push_byte(ag)
+                pixels.push_byte(ab)
+                pixels.push_byte(255u8)
+            } else {
+                pixels.push_byte(br)
+                pixels.push_byte(bg)
+                pixels.push_byte(bb)
+                pixels.push_byte(255u8)
+            }
+        }
+    }
+    dasp.Texture2D {
+        width: sz
+        height: sz
+        pixels
+    }
+}
+
+/// Generates a square Perlin fBm RGBA8 sRGB procedural texture.
+pub fn noise_texture(size: u32, freq: f32, seed: u32, low: color.Rgb, high: color.Rgb) -> dasp.Texture2D {
+    let sz = if size < 1u32 { 1u32 } else { size }
+    let f = if std.f32.is_finite(freq) && freq > 0.0 { freq } else { 1.0 }
+    let gen = noise.Noise { seed }
+    let spec = noise.Fractal {
+        basis: .Perlin
+        kind: .Fbm
+        octaves: 4u32
+        lacunarity: 2.0
+        gain: 0.5
+    }
+    let sz_u64 = sz.to_u64()
+    let inv_sz = 1.0 / sz.to_f32()
+    let low_c = clean_rgb(low)
+    let high_c = clean_rgb(high)
+    let pixels = std.Vec.with_capacity_u8(sz_u64 * sz_u64 * 4u64)
+    for y in 0..sz_u64 {
+        let fy = (y.to_f32() + 0.5) * inv_sz * f
+        for x in 0..sz_u64 {
+            let fx = (x.to_f32() + 0.5) * inv_sz * f
+            let sample = gen.fractal2(fx, fy, spec).value
+            let t = clamp_f32(clean_f32(sample) * 0.5 + 0.5, 0.0, 1.0)
+            let c = rgb_lerp(low_c, high_c, t)
+            pixels.push_byte(color.to_srgb_u8(clamp_f32(c.r, 0.0, 1.0)))
+            pixels.push_byte(color.to_srgb_u8(clamp_f32(c.g, 0.0, 1.0)))
+            pixels.push_byte(color.to_srgb_u8(clamp_f32(c.b, 0.0, 1.0)))
+            pixels.push_byte(255u8)
+        }
+    }
+    dasp.Texture2D {
+        width: sz
+        height: sz
+        pixels
+    }
+}
+
+priv fn eval_direct_pbr(
+    world_pos: math.Vec3,
+    n: math.Vec3,
+    v: math.Vec3,
+    base: color.Rgb,
+    metallic: f32,
+    roughness: f32,
+    lights: dasp.SceneLights,
+    dir_shadow_vis: f32,
+) -> color.Rgb {
+    let dir_shadow = clamp_f32(dir_shadow_vis, 0.0, 1.0)
+    let n_dot_v = max_f32(math.Vec3.dot(n, v), 1e-4)
+    let alpha = roughness * roughness
+    let a2 = alpha * alpha
+    let f0 = rgb_lerp(color.Rgb.new(0.04, 0.04, 0.04), base, metallic)
+    let r1 = roughness + 1.0
+    let k = (r1 * r1) / 8.0
+    let g1_v = n_dot_v / (n_dot_v * (1.0 - k) + k + 1e-5)
+    let lo = color.Rgb.new(0.0, 0.0, 0.0)
+    for light in lights.lights {
+        let ls = match light.kind {
+            .Directional { dir } => {
+                let l_dir = safe_normalize(math.Vec3.neg(dir))
+                LightSample { l: l_dir, att: 1.0, shadow: dir_shadow }
+            },
+            .Point { pos, range } => {
+                let to_light = math.Vec3.sub(pos, world_pos)
+                let dist_sq = math.Vec3.length_sq(to_light)
+                let dist = std.f32.sqrt(max_f32(clean_f32(dist_sq), 0.0))
+                if !std.f32.is_finite(range) || range <= 0.0 || dist >= range || dist <= 1e-5 {
+                    LightSample { l: math.Vec3.ZERO, att: 0.0, shadow: 1.0 }
+                } else {
+                    let ratio = dist / range
+                    let r2 = ratio * ratio
+                    let win = clamp_f32(1.0 - r2 * r2, 0.0, 1.0)
+                    let att = (win * win) / max_f32(dist_sq, 0.01)
+                    LightSample { l: math.Vec3.scale(to_light, 1.0 / dist), att, shadow: 1.0 }
+                }
+            },
+        }
+        let intensity = max_f32(clean_f32(light.intensity), 0.0)
+        let n_dot_l = max_f32(math.Vec3.dot(n, ls.l), 0.0)
+        if ls.att > 0.0 && intensity > 0.0 && n_dot_l > 0.0 && ls.shadow > 0.0 {
+            let h = safe_normalize(math.Vec3.add(v, ls.l))
+            let n_dot_h = max_f32(math.Vec3.dot(n, h), 0.0)
+            let v_dot_h = max_f32(math.Vec3.dot(v, h), 0.0)
+            let denom_d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0
+            let d_ggx = a2 / max_f32(std.f32.PI * denom_d * denom_d, 1e-6)
+            let g1_l = n_dot_l / (n_dot_l * (1.0 - k) + k + 1e-5)
+            let g = g1_v * g1_l
+            let om = clamp_f32(1.0 - v_dot_h, 0.0, 1.0)
+            let om2 = om * om
+            let om5 = om2 * om2 * om
+            let f = rgb_lerp(f0, color.Rgb.new(1.0, 1.0, 1.0), om5)
+            let spec_s = (d_ggx * g) / max_f32(4.0 * n_dot_v * n_dot_l, 1e-5)
+            let spec = rgb_scale(f, spec_s)
+            let one_minus_m = 1.0 - metallic
+            let kd = color.Rgb.new(max_f32(1.0 - f.r, 0.0) * one_minus_m, max_f32(1.0 - f.g, 0.0) * one_minus_m, max_f32(1.0 - f.b, 0.0) * one_minus_m)
+            let diff = rgb_scale(rgb_mul(kd, base), std.f32.INV_PI)
+            let l_col = non_neg_rgb(light.color)
+            let radiance = rgb_scale(l_col, intensity * ls.att * n_dot_l * ls.shadow)
+            lo = rgb_add(lo, rgb_mul(rgb_add(diff, spec), radiance))
+        }
+    }
+    lo
+}
+
+priv fn perturb_micro_bump(world_pos: math.Vec3, n: math.Vec3, bump_strength: f32) -> math.Vec3 {
+    if !world_pos.is_finite() || !std.f32.is_finite(bump_strength) || bump_strength <= 0.0 {
+        return n
+    }
+    let p = math.Vec3.scale(world_pos, 5.0)
+    let phase_a = p.y + p.x * 0.7
+    let phase_b = p.z * 1.3 - p.y * 0.5
+    let sin_a = std.f32.sin(phase_a)
+    let cos_a = std.f32.cos(phase_a)
+    let sin_b = std.f32.sin(phase_b)
+    let cos_b = std.f32.cos(phase_b)
+    let bx = std.f32.cos(p.x) * std.f32.cos(p.z) + 0.35 * cos_a * cos_b
+    let by = 0.5 * cos_a * cos_b + 0.25 * sin_a * sin_b
+    let bz = -std.f32.sin(p.x) * std.f32.sin(p.z) - 0.65 * sin_a * sin_b
+    let grad = math.Vec3.new(clean_f32(bx), clean_f32(by), clean_f32(bz))
+    let tang = math.Vec3.sub(grad, math.Vec3.scale(n, math.Vec3.dot(grad, n)))
+    let amp = clamp_f32(bump_strength, 0.0, 1.0) * 0.18
+    safe_normalize_or(math.Vec3.sub(n, math.Vec3.scale(tang, amp)), n)
+}
+
+/// Evaluates Cook-Torrance GGX metallic-roughness PBR shading with hemisphere ambient.
+pub fn shade_pbr(
+    world_pos: math.Vec3,
+    normal: math.Vec3,
+    view_dir: math.Vec3,
+    albedo: color.Rgb,
+    mat: dasp.Material,
+    lights: dasp.SceneLights,
+) -> color.Rgb {
+    let base = non_neg_rgb(albedo)
+    let emissive = non_neg_rgb(mat.emissive)
+    if mat.unlit {
+        return rgb_add(base, emissive)
+    }
+    let metallic = clamp_f32(mat.metallic, 0.0, 1.0)
+    let roughness = clamp_f32(mat.roughness, 0.045, 1.0)
+    let n = safe_normalize(normal)
+    let v = safe_normalize(view_dir)
+    let lo = eval_direct_pbr(world_pos, n, v, base, metallic, roughness, lights, 1.0)
+    let hemi = clamp_f32(0.5 + 0.5 * n.y, 0.0, 1.0)
+    let amb_color = non_neg_rgb(lights.ambient)
+    let amb = rgb_mul(base, rgb_scale(amb_color, hemi * (1.0 - metallic * 0.5)))
+    non_neg_rgb(rgb_add(rgb_add(lo, amb), emissive))
+}
+
+/// Evaluates shadowed PBR shading with micro-bump, sky IBL irradiance, and analytic scene reflections.
+pub fn shade_pbr_env(
+    world_pos: math.Vec3,
+    normal: math.Vec3,
+    view_dir: math.Vec3,
+    albedo: color.Rgb,
+    mat: dasp.Material,
+    lights: dasp.SceneLights,
+    sky: dasp.light.SkyConfig,
+    refl_scene: dasp.light.ReflectionScene,
+    skip_tag: u64,
+    shadow_vis: f32,
+    enable_reflections: bool,
+) -> color.Rgb {
+    let base = non_neg_rgb(albedo)
+    let emissive = non_neg_rgb(mat.emissive)
+    if mat.unlit {
+        return rgb_add(base, emissive)
+    }
+    let metallic = clamp_f32(mat.metallic, 0.0, 1.0)
+    let roughness = clamp_f32(mat.roughness, 0.045, 1.0)
+    let n0 = safe_normalize(normal)
+    let n = perturb_micro_bump(world_pos, n0, mat.bump_strength)
+    let v = safe_normalize(view_dir)
+    let direct = eval_direct_pbr(world_pos, n, v, base, metallic, roughness, lights, shadow_vis)
+
+    let ao = if n.y > 0.8 && world_pos.y <= 0.05 {
+        0.92
+    } else {
+        0.68 + 0.32 * clamp_f32(clean_f32(world_pos.y) * 0.8 + 0.3, 0.0, 1.0)
+    }
+    let ibl_diff = rgb_mul(rgb_scale(sky.sample_ibl_diffuse(n), (1.0 - metallic) * ao * 0.65), base)
+
+    let n_dot_v_raw = clean_f32(math.Vec3.dot(n, v))
+    let n_dot_v = max_f32(n_dot_v_raw, 1e-4)
+    let r = safe_normalize_or(math.Vec3.sub(math.Vec3.scale(n, 2.0 * n_dot_v_raw), v), n)
+    let f0 = rgb_lerp(color.Rgb.new(0.04, 0.04, 0.04), base, metallic)
+    let omv = clamp_f32(1.0 - n_dot_v, 0.0, 1.0)
+    let omv2 = omv * omv
+    let omv5 = omv2 * omv2 * omv
+    let max_f = max_f32(1.0 - roughness, 0.0)
+    let fr_hi = color.Rgb.new(max_f32(max_f, f0.r), max_f32(max_f, f0.g), max_f32(max_f, f0.b))
+    let f_env = rgb_lerp(f0, fr_hi, omv5)
+
+    let refl_col = if enable_reflections {
+        refl_scene.trace(world_pos, r, skip_tag, sky, lights, roughness)
+    } else {
+        sky.sample_ibl_specular(r, roughness)
+    }
+    let refl_w = clamp_f32(mat.reflectivity, 0.0, 1.0)
+    let fw_r = clamp_f32(f_env.r + (0.35 + 0.65 * f_env.r - f_env.r) * refl_w, 0.0, 1.0)
+    let fw_g = clamp_f32(f_env.g + (0.35 + 0.65 * f_env.g - f_env.g) * refl_w, 0.0, 1.0)
+    let fw_b = clamp_f32(f_env.b + (0.35 + 0.65 * f_env.b - f_env.b) * refl_w, 0.0, 1.0)
+    let env_spec = rgb_mul(color.Rgb.new(fw_r, fw_g, fw_b), refl_col)
+    let rim = rgb_scale(refl_col, omv5 * (1.0 - metallic) * 0.08)
+
+    non_neg_rgb(rgb_add(rgb_add(rgb_add(direct, ibl_diff), rgb_add(env_spec, rim)), emissive))
+}
+
+priv fn aces_channel(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return if std.f32.is_nan(x) || x < 0.0 { 0.0 } else { 1.0 }
+    }
+    if x <= 0.0 {
+        return 0.0
+    }
+    if x >= 1e6 {
+        return 1.0
+    }
+    let num = x * (2.51 * x + 0.03)
+    let den = max_f32(x * (2.43 * x + 0.59) + 0.14, 1e-6)
+    clamp_f32(num / den, 0.0, 1.0)
+}
+
+/// Applies Narkowicz's ACES filmic tonemapping fit and clamps channels to `[0.0, 1.0]`.
+pub fn aces_tonemap(hdr: color.Rgb, exposure: f32) -> color.Rgb {
+    let exp_val = if std.f32.is_finite(exposure) && exposure >= 0.0 { exposure } else { 1.0 }
+    color.Rgb.new(aces_channel(clean_f32(hdr.r) * exp_val), aces_channel(clean_f32(hdr.g) * exp_val), aces_channel(clean_f32(hdr.b) * exp_val))
+}
+
+priv fn is_lit_pbr_mode(mode: RenderMode) -> bool {
+    match mode {
+        .LitPbr => true,
+        .Albedo => false,
+        .Normals => false,
+        .Depth => false,
+        .Shadows => false,
+        .Reflections => false,
+    }
+}
+
+priv fn uses_aces_mode(mode: RenderMode) -> bool {
+    match mode {
+        .LitPbr => true,
+        .Reflections => true,
+        .Albedo => false,
+        .Normals => false,
+        .Depth => false,
+        .Shadows => false,
+    }
+}
+
+priv fn unproject_point(inv_vp: math.Mat4, nx: f32, ny: f32, nz: f32) -> Option<math.Vec3> {
+    let h = inv_vp.mul_vec4(math.Vec4.new(nx, ny, nz, 1.0))
+    if !h.is_finite() || std.f32.abs(h.w) <= 1e-6 {
+        return .None
+    }
+    let inv_w = 1.0 / h.w
+    let p = math.Vec3.new(h.x * inv_w, h.y * inv_w, h.z * inv_w)
+    if p.is_finite() { .Some(p) } else { .None }
+}
+
+/// Renders a procedural atmospheric sky dome into `fb.hdr` and preview ACES sRGB into `fb.color`,
+/// leaving `fb.depth` untouched.
+pub fn Framebuffer.render_sky(
+    mut fb: Framebuffer,
+    sky: dasp.light.SkyConfig,
+    inv_vp: math.Mat4,
+    eye: math.Vec3,
+) {
+    if fb.width == 0u32 || fb.height == 0u32 {
+        return
+    }
+    let fw_u64 = fb.width.to_u64()
+    let fh_u64 = fb.height.to_u64()
+    let inv_w = 1.0 / fb.width.to_f32()
+    let inv_h = 1.0 / fb.height.to_f32()
+    for y in 0..fh_u64 {
+        let ny = 1.0 - ((y.to_f32() + 0.5) * inv_h) * 2.0
+        let row_base = y * fw_u64
+        for x in 0..fw_u64 {
+            let nx = ((x.to_f32() + 0.5) * inv_w) * 2.0 - 1.0
+            let near_opt = unproject_point(inv_vp, nx, ny, 0.0)
+            let far_opt = unproject_point(inv_vp, nx, ny, 1.0)
+            let dir = match near_opt {
+                .Some(near_p) => match far_opt {
+                    .Some(far_p) => {
+                        let ray = safe_normalize(math.Vec3.sub(far_p, near_p))
+                        if ray.length_sq() > 1e-6 {
+                            ray
+                        } else {
+                            safe_normalize_or(math.Vec3.sub(near_p, eye), math.Vec3.Y)
+                        }
+                    },
+                    .None => safe_normalize_or(math.Vec3.sub(near_p, eye), math.Vec3.Y),
+                },
+                .None => match far_opt {
+                    .Some(far_p) => safe_normalize_or(math.Vec3.sub(far_p, eye), math.Vec3.Y),
+                    .None => math.Vec3.Y,
+                },
+            }
+            let c = sky.sample_sky(dir)
+            let idx = row_base + x
+            write_fb_hdr(mut fb, idx, c)
+            let ldr = aces_tonemap(c, 1.0)
+            let r = color.to_srgb_u8(ldr.r)
+            let g = color.to_srgb_u8(ldr.g)
+            let b = color.to_srgb_u8(ldr.b)
+            write_fb_color(mut fb, idx, r, g, b, 255u8)
+        }
+    }
+}
+
+priv fn read_buf_rgb(buf: Vec<f32>, w: u64, x: u64, y: u64) -> color.Rgb {
+    let base = (y * w + x) * 3u64
+    if base + 2u64 < buf.len() {
+        color.Rgb.new(clean_f32(buf[base]), clean_f32(buf[base + 1u64]), clean_f32(buf[base + 2u64]))
+    } else {
+        color.Rgb.new(0.0, 0.0, 0.0)
+    }
+}
+
+priv fn extract_bloom_half(
+    hdr: Vec<f32>,
+    w: u32,
+    h: u32,
+    mut dst: Vec<f32>,
+    bw: u64,
+    bh: u64,
+    thresh: f32,
+) {
+    let w_u64 = w.to_u64()
+    let h_u64 = h.to_u64()
+    let hdr_len = hdr.len()
+    let dst_len = dst.len()
+    let dst_v = dst.view_of_mut()
+    for by in 0..bh {
+        let y0 = by * 2u64
+        for bx in 0..bw {
+            let x0 = bx * 2u64
+            let sum_r: f32 = 0.0
+            let sum_g: f32 = 0.0
+            let sum_b: f32 = 0.0
+            let count: f32 = 0.0
+            for dy in 0u64..2u64 {
+                let sy = y0 + dy
+                if sy < h_u64 {
+                    for dx in 0u64..2u64 {
+                        let sx = x0 + dx
+                        if sx < w_u64 {
+                            let hbase = (sy * w_u64 + sx) * 3u64
+                            if hbase + 2u64 < hdr_len {
+                                let hr = max_f32(clean_f32(hdr[hbase]), 0.0)
+                                let hg = max_f32(clean_f32(hdr[hbase + 1u64]), 0.0)
+                                let hb = max_f32(clean_f32(hdr[hbase + 2u64]), 0.0)
+                                let lum = max_f32(hr, max_f32(hg, hb))
+                                let contrib = max_f32(0.0, lum - thresh) / max_f32(lum, 1e-4)
+                                sum_r += hr * contrib
+                                sum_g += hg * contrib
+                                sum_b += hb * contrib
+                                count += 1.0
+                            }
+                        }
+                    }
+                }
+            }
+            let dbase = (by * bw + bx) * 3u64
+            if dbase + 2u64 < dst_len {
+                let inv_c = if count > 0.0 { 1.0 / count } else { 0.0 }
+                dst_v[dbase] = sum_r * inv_c
+                dst_v[dbase + 1u64] = sum_g * inv_c
+                dst_v[dbase + 2u64] = sum_b * inv_c
+            }
+        }
+    }
+}
+
+priv fn bloom_blur_pass(src: Vec<f32>, mut dst: Vec<f32>, bw: u64, bh: u64, horizontal: bool) {
+    let weights: [f32; 7] = [0.033, 0.108, 0.220, 0.278, 0.220, 0.108, 0.033]
+    let max_x = (bw - 1u64).to_i64()
+    let max_y = (bh - 1u64).to_i64()
+    let dst_len = dst.len()
+    let dst_v = dst.view_of_mut()
+    for y in 0..bh {
+        let yi = y.to_i64()
+        for x in 0..bw {
+            let xi = x.to_i64()
+            let acc_r: f32 = 0.0
+            let acc_g: f32 = 0.0
+            let acc_b: f32 = 0.0
+            for k in 0u64..7u64 {
+                let off = k.to_i64() - 3i64
+                let sx = if horizontal { clamp_i64(xi + off, 0i64, max_x).to_u64() } else { x }
+                let sy = if horizontal { y } else { clamp_i64(yi + off, 0i64, max_y).to_u64() }
+                let c = read_buf_rgb(src, bw, sx, sy)
+                let w = weights[k]
+                acc_r += c.r * w
+                acc_g += c.g * w
+                acc_b += c.b * w
+            }
+            let dbase = (y * bw + x) * 3u64
+            if dbase + 2u64 < dst_len {
+                dst_v[dbase] = acc_r
+                dst_v[dbase + 1u64] = acc_g
+                dst_v[dbase + 2u64] = acc_b
+            }
+        }
+    }
+}
+
+priv fn sample_buf_bilinear(buf: Vec<f32>, bw: u64, bh: u64, x: u64, y: u64, wf: f32, hf: f32) -> color.Rgb {
+    let bw_f = bw.to_f32()
+    let bh_f = bh.to_f32()
+    let max_u = max_f32(bw_f - 1.0, 0.0)
+    let max_v = max_f32(bh_f - 1.0, 0.0)
+    let u = clamp_f32(((x.to_f32() + 0.5) / wf) * bw_f - 0.5, 0.0, max_u)
+    let v = clamp_f32(((y.to_f32() + 0.5) / hf) * bh_f - 0.5, 0.0, max_v)
+    let fx = std.f32.floor(u)
+    let fy = std.f32.floor(v)
+    let tx = u - fx
+    let ty = v - fy
+    let max_bx = bw - 1u64
+    let max_by = bh - 1u64
+    let x0_raw = fx.to_u64()
+    let y0_raw = fy.to_u64()
+    let x0 = if x0_raw > max_bx { max_bx } else { x0_raw }
+    let y0 = if y0_raw > max_by { max_by } else { y0_raw }
+    let x1 = if x0 < max_bx { x0 + 1u64 } else { max_bx }
+    let y1 = if y0 < max_by { y0 + 1u64 } else { max_by }
+    let c00 = read_buf_rgb(buf, bw, x0, y0)
+    let c10 = read_buf_rgb(buf, bw, x1, y0)
+    let c01 = read_buf_rgb(buf, bw, x0, y1)
+    let c11 = read_buf_rgb(buf, bw, x1, y1)
+    rgb_lerp(rgb_lerp(c00, c10, tx), rgb_lerp(c01, c11, tx), ty)
+}
+
+/// Resolves `fb.hdr` into `fb.color` with optional half-res Gaussian bloom, ACES tonemapping
+/// (for `.LitPbr` and `.Reflections`), radial vignette (`.LitPbr`), and sRGB encoding.
+pub fn Framebuffer.resolve_post(mut fb: Framebuffer, opts: RenderOptions) {
+    if fb.width == 0u32 || fb.height == 0u32 {
+        return
+    }
+    let fw_u64 = fb.width.to_u64()
+    let fh_u64 = fb.height.to_u64()
+    let pixel_count = fw_u64 * fh_u64
+    let hdr_len = fb.hdr.len()
+    if hdr_len < pixel_count * 3u64 {
+        return
+    }
+    let wf = fb.width.to_f32()
+    let hf = fb.height.to_f32()
+    let inv_w = 1.0 / wf
+    let inv_h = 1.0 / hf
+    let is_lit = is_lit_pbr_mode(opts.mode)
+    let use_aces = uses_aces_mode(opts.mode)
+    let bloom_str = max_f32(clean_f32(opts.bloom_strength), 0.0)
+    let do_bloom = opts.enable_bloom && bloom_str > 0.0 && is_lit
+    let vig_str = max_f32(clean_f32(opts.vignette), 0.0)
+    let do_vig = vig_str > 0.0 && is_lit
+
+    let bw_raw = (fw_u64 + 1u64) / 2u64
+    let bh_raw = (fh_u64 + 1u64) / 2u64
+    let bw = if bw_raw < 1u64 { 1u64 } else { bw_raw }
+    let bh = if bh_raw < 1u64 { 1u64 } else { bh_raw }
+    let bloom_count = if do_bloom { bw * bh * 3u64 } else { 0u64 }
+    let bloom_a = std.Vec.filled<f32>(bloom_count, 0.0f32)
+    let bloom_b = std.Vec.filled<f32>(bloom_count, 0.0f32)
+
+    if do_bloom {
+        let thresh = max_f32(clean_f32(opts.bloom_threshold), 0.0)
+        extract_bloom_half(fb.hdr, fb.width, fb.height, mut bloom_a, bw, bh, thresh)
+        bloom_blur_pass(bloom_a, mut bloom_b, bw, bh, true)
+        bloom_blur_pass(bloom_b, mut bloom_a, bw, bh, false)
+    }
+
+    for y in 0..fh_u64 {
+        let row_base = y * fw_u64
+        let dy = ((y.to_f32() + 0.5) * inv_h) * 2.0 - 1.0
+        for x in 0..fw_u64 {
+            let idx = row_base + x
+            let hbase = idx * 3u64
+            let hr = clean_f32(fb.hdr[hbase])
+            let hg = clean_f32(fb.hdr[hbase + 1u64])
+            let hb = clean_f32(fb.hdr[hbase + 2u64])
+            let hdr_rgb = if do_bloom {
+                let glow = sample_buf_bilinear(bloom_a, bw, bh, x, y, wf, hf)
+                color.Rgb.new(
+                    max_f32(hr, 0.0) + glow.r * bloom_str,
+                    max_f32(hg, 0.0) + glow.g * bloom_str,
+                    max_f32(hb, 0.0) + glow.b * bloom_str,
+                )
+            } else {
+                color.Rgb.new(max_f32(hr, 0.0), max_f32(hg, 0.0), max_f32(hb, 0.0))
+            }
+            let mapped = if use_aces {
+                aces_tonemap(hdr_rgb, opts.exposure)
+            } else {
+                color.Rgb.new(clamp_f32(hdr_rgb.r, 0.0, 1.0), clamp_f32(hdr_rgb.g, 0.0, 1.0), clamp_f32(hdr_rgb.b, 0.0, 1.0))
+            }
+            let out_rgb = if do_vig {
+                let dx = ((x.to_f32() + 0.5) * inv_w) * 2.0 - 1.0
+                let r2 = dx * dx + dy * dy
+                let vig = clamp_f32(1.0 - vig_str * clamp_f32(r2 * 0.65, 0.0, 1.0), 0.0, 1.0)
+                rgb_scale(mapped, vig)
+            } else {
+                mapped
+            }
+            let r = color.to_srgb_u8(clamp_f32(out_rgb.r, 0.0, 1.0))
+            let g = color.to_srgb_u8(clamp_f32(out_rgb.g, 0.0, 1.0))
+            let b = color.to_srgb_u8(clamp_f32(out_rgb.b, 0.0, 1.0))
+            write_fb_color(mut fb, idx, r, g, b, 255u8)
+        }
+    }
+}
+
+
+priv fn lerp_clip_vert(a: ClipVert, b: ClipVert, t: f32) -> ClipVert {
+    let ct = clamp_f32(t, 0.0, 1.0)
+    let clip = math.Vec4.lerp(a.clip, b.clip, ct)
+    ClipVert {
+        clip: math.Vec4.new(clip.x, clip.y, max_f32(clip.z, 0.0), clip.w)
+        world_pos: math.Vec3.lerp(a.world_pos, b.world_pos, ct)
+        world_normal: math.Vec3.lerp(a.world_normal, b.world_normal, ct)
+        uv: math.Vec2.lerp(a.uv, b.uv, ct)
+    }
+}
+
+priv fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+priv fn rasterize_triangle(
+    mut fb: Framebuffer,
+    mut stats: RenderStats,
+    v0: ClipVert,
+    v1: ClipVert,
+    v2: ClipVert,
+    material: dasp.Material,
+    tex: Option<view dasp.Texture2D>,
+    eye: math.Vec3,
+    lights: dasp.SceneLights,
+    opts: RenderOptions,
+) {
+    if !v0.clip.is_finite() || !v1.clip.is_finite() || !v2.clip.is_finite() {
+        return
+    }
+    if v0.clip.w <= 1e-5 || v1.clip.w <= 1e-5 || v2.clip.w <= 1e-5 {
+        return
+    }
+    let inv_w0 = 1.0 / v0.clip.w
+    let inv_w1 = 1.0 / v1.clip.w
+    let inv_w2 = 1.0 / v2.clip.w
+    let wf = fb.width.to_f32()
+    let hf = fb.height.to_f32()
+    let s0x = (v0.clip.x * inv_w0 * 0.5 + 0.5) * wf
+    let s0y = (1.0 - (v0.clip.y * inv_w0 * 0.5 + 0.5)) * hf
+    let s0z = v0.clip.z * inv_w0
+    let s1x = (v1.clip.x * inv_w1 * 0.5 + 0.5) * wf
+    let s1y = (1.0 - (v1.clip.y * inv_w1 * 0.5 + 0.5)) * hf
+    let s1z = v1.clip.z * inv_w1
+    let s2x = (v2.clip.x * inv_w2 * 0.5 + 0.5) * wf
+    let s2y = (1.0 - (v2.clip.y * inv_w2 * 0.5 + 0.5)) * hf
+    let s2z = v2.clip.z * inv_w2
+    if !std.f32.is_finite(s0x) || !std.f32.is_finite(s0y) || !std.f32.is_finite(s0z) {
+        return
+    }
+    if !std.f32.is_finite(s1x) || !std.f32.is_finite(s1y) || !std.f32.is_finite(s1z) {
+        return
+    }
+    if !std.f32.is_finite(s2x) || !std.f32.is_finite(s2y) || !std.f32.is_finite(s2z) {
+        return
+    }
+    // With Y flipped downward, CCW front-facing triangles have negative signed area.
+    let area = (s1x - s0x) * (s2y - s0y) - (s1y - s0y) * (s2x - s0x)
+    if !std.f32.is_finite(area) {
+        return
+    }
+    if opts.backface_cull && area >= 0.0 {
+        return
+    }
+    if std.f32.abs(area) < 1e-5 {
+        return
+    }
+    stats.tris_drawn += 1u64
+    let min_xf = std.f32.floor(min_f32(s0x, min_f32(s1x, s2x)))
+    let max_xf = std.f32.ceil(max_f32(s0x, max_f32(s1x, s2x)))
+    let min_yf = std.f32.floor(min_f32(s0y, min_f32(s1y, s2y)))
+    let max_yf = std.f32.ceil(max_f32(s0y, max_f32(s1y, s2y)))
+    if max_xf < 0.0 || max_yf < 0.0 || min_xf >= wf || min_yf >= hf {
+        return
+    }
+    let max_x_bound = (fb.width - 1u32).to_f32()
+    let max_y_bound = (fb.height - 1u32).to_f32()
+    let min_x = clamp_f32(min_xf, 0.0, max_x_bound).to_u64()
+    let max_x = clamp_f32(max_xf, 0.0, max_x_bound).to_u64()
+    let min_y = clamp_f32(min_yf, 0.0, max_y_bound).to_u64()
+    let max_y = clamp_f32(max_yf, 0.0, max_y_bound).to_u64()
+    let inv_area = 1.0 / area
+    let fw_u64 = fb.width.to_u64()
+    let fog_d = if std.f32.is_finite(opts.fog_density) { opts.fog_density } else { 0.0 }
+    let fog_c = clean_rgb(opts.fog_color)
+    for y in min_y..(max_y + 1u64) {
+        let py = y.to_f32() + 0.5
+        let row_base = y * fw_u64
+        for x in min_x..(max_x + 1u64) {
+            let px = x.to_f32() + 0.5
+            let w0 = edge_fn(s1x, s1y, s2x, s2y, px, py) * inv_area
+            let w1 = edge_fn(s2x, s2y, s0x, s0y, px, py) * inv_area
+            let w2 = edge_fn(s0x, s0y, s1x, s1y, px, py) * inv_area
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                let z = w0 * s0z + w1 * s1z + w2 * s2z
+                let idx = row_base + x
+                if std.f32.is_finite(z) && z >= 0.0 && z <= 1.0 && z < fb.depth[idx] {
+                    let b0 = w0 * inv_w0
+                    let b1 = w1 * inv_w1
+                    let b2 = w2 * inv_w2
+                    let inv_w_sum = b0 + b1 + b2
+                    if std.f32.is_finite(inv_w_sum) && inv_w_sum > 1e-8 {
+                        let persp = 1.0 / inv_w_sum
+                        let wp_sum = math.Vec3.add(math.Vec3.add(math.Vec3.scale(v0.world_pos, b0), math.Vec3.scale(v1.world_pos, b1)), math.Vec3.scale(v2.world_pos, b2))
+                        let wp = math.Vec3.scale(wp_sum, persp)
+                        let wn_sum = math.Vec3.add(math.Vec3.add(math.Vec3.scale(v0.world_normal, b0), math.Vec3.scale(v1.world_normal, b1)), math.Vec3.scale(v2.world_normal, b2))
+                        let wn = math.Vec3.scale(wn_sum, persp)
+                        let uv_sum = math.Vec2.add(math.Vec2.add(math.Vec2.scale(v0.uv, b0), math.Vec2.scale(v1.uv, b1)), math.Vec2.scale(v2.uv, b2))
+                        let uv = math.Vec2.scale(uv_sum, persp)
+                        let tex_rgb = if tex is .Some(t) {
+                            dasp.Texture2D.sample_bilinear(t, uv.x, uv.y)
+                        } else {
+                            color.Rgb.new(1.0, 1.0, 1.0)
+                        }
+                        let albedo = rgb_mul(material.albedo, tex_rgb)
+                        let view_dir = safe_normalize(math.Vec3.sub(eye, wp))
+                        let lit = shade_pbr(wp, wn, view_dir, albedo, material, lights)
+                        let hdr = if fog_d > 0.0 {
+                            let dist = math.Vec3.distance(eye, wp)
+                            let fog_f = clamp_f32(std.f32.exp(-(clean_f32(dist) * fog_d)), 0.0, 1.0)
+                            rgb_lerp(fog_c, lit, fog_f)
+                        } else {
+                            lit
+                        }
+                        let ldr = aces_tonemap(hdr, opts.exposure)
+                        let r = color.to_srgb_u8(ldr.r)
+                        let g = color.to_srgb_u8(ldr.g)
+                        let b = color.to_srgb_u8(ldr.b)
+                        write_fb_pixel(mut fb, idx, z, hdr, r, g, b, 255u8)
+                        stats.pixels_shaded += 1u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Transforms, near-plane clips, culls, rasterizes, and shades a mesh into the framebuffer.
+pub fn draw_mesh(
+    mut fb: Framebuffer,
+    mut stats: RenderStats,
+    mesh: view dasp.Mesh,
+    model: math.Mat4,
+    material: dasp.Material,
+    tex: Option<view dasp.Texture2D>,
+    vp: math.Mat4,
+    eye: math.Vec3,
+    lights: dasp.SceneLights,
+    opts: RenderOptions,
+) {
+    if fb.width == 0u32 || fb.height == 0u32 {
+        stats.meshes_culled += 1u64
+        return
+    }
+    stats.meshes_drawn += 1u64
+    let m3 = math.Mat3.from_mat4(model)
+    let normal_mat = match m3.try_inverse() {
+        .Some(inv) => inv.transpose(),
+        .None => m3,
+    }
+    let tri_count = mesh.indices.len() / 3u64
+    let vert_count = mesh.vertices.len()
+    for t in 0..tri_count {
+        let base = t * 3u64
+        let i0 = mesh.indices[base].to_u64()
+        let i1 = mesh.indices[base + 1u64].to_u64()
+        let i2 = mesh.indices[base + 2u64].to_u64()
+        if i0 >= vert_count || i1 >= vert_count || i2 >= vert_count {
+            continue
+        }
+        stats.tris_input += 1u64
+        let mv0 = mesh.vertices[i0]
+        let mv1 = mesh.vertices[i1]
+        let mv2 = mesh.vertices[i2]
+        let wp0 = model.transform_point3(mv0.pos)
+        let wp1 = model.transform_point3(mv1.pos)
+        let wp2 = model.transform_point3(mv2.pos)
+        let c0 = ClipVert {
+            clip: vp.mul_vec4(wp0.extend(1.0))
+            world_pos: wp0
+            world_normal: safe_normalize(normal_mat.mul_vec3(mv0.normal))
+            uv: mv0.uv
+        }
+        let c1 = ClipVert {
+            clip: vp.mul_vec4(wp1.extend(1.0))
+            world_pos: wp1
+            world_normal: safe_normalize(normal_mat.mul_vec3(mv1.normal))
+            uv: mv1.uv
+        }
+        let c2 = ClipVert {
+            clip: vp.mul_vec4(wp2.extend(1.0))
+            world_pos: wp2
+            world_normal: safe_normalize(normal_mat.mul_vec3(mv2.normal))
+            uv: mv2.uv
+        }
+        let in0 = c0.clip.z >= 0.0
+        let in1 = c1.clip.z >= 0.0
+        let in2 = c2.clip.z >= 0.0
+        let n0 = if in0 { 1u32 } else { 0u32 }
+        let n1 = if in1 { 1u32 } else { 0u32 }
+        let n2 = if in2 { 1u32 } else { 0u32 }
+        let inside_count = n0 + n1 + n2
+        if inside_count == 0u32 {
+            continue
+        }
+        if inside_count == 3u32 {
+            rasterize_triangle(mut fb, mut stats, c0, c1, c2, material, tex, eye, lights, opts)
+            continue
+        }
+        // Single-plane Sutherland-Hodgman clip against clip.z >= 0.0.
+        let input: [ClipVert; 3] = [c0, c1, c2]
+        let out: [ClipVert; 4] = [c0; 4]
+        let out_len: u64 = 0u64
+        let prev = input[2]
+        let prev_d = prev.clip.z
+        let prev_in = prev_d >= 0.0
+        for i in 0..3 {
+            let curr = input[i]
+            let curr_d = curr.clip.z
+            let curr_in = curr_d >= 0.0
+            if curr_in {
+                if !prev_in {
+                    let denom = prev_d - curr_d
+                    let frac = if std.f32.abs(denom) < 1e-8 { 0.0 } else { prev_d / denom }
+                    if out_len < 4u64 {
+                        out[out_len] = lerp_clip_vert(prev, curr, frac)
+                        out_len += 1u64
+                    }
+                }
+                if out_len < 4u64 {
+                    out[out_len] = curr
+                    out_len += 1u64
+                }
+            } else if prev_in {
+                let denom = prev_d - curr_d
+                let frac = if std.f32.abs(denom) < 1e-8 { 0.0 } else { prev_d / denom }
+                if out_len < 4u64 {
+                    out[out_len] = lerp_clip_vert(prev, curr, frac)
+                    out_len += 1u64
+                }
+            }
+            prev = curr
+            prev_d = curr_d
+            prev_in = curr_in
+        }
+        if out_len >= 3u64 {
+            stats.tris_clipped += 1u64
+            rasterize_triangle(mut fb, mut stats, out[0], out[1], out[2], material, tex, eye, lights, opts)
+        }
+        if out_len >= 4u64 {
+            rasterize_triangle(mut fb, mut stats, out[0], out[2], out[3], material, tex, eye, lights, opts)
+        }
+    }
+}
+
+priv fn primary_to_sun(lights: dasp.SceneLights, sky: dasp.light.SkyConfig) -> math.Vec3 {
+    let found = false
+    let res = math.Vec3.Y
+    for light in lights.lights {
+        if !found {
+            match light.kind {
+                .Directional { dir } => {
+                    let d = safe_normalize(math.Vec3.neg(dir))
+                    if d.length_sq() > 1e-6 {
+                        res = d
+                        found = true
+                    }
+                },
+                .Point { pos, range } => {
+                    let _p = pos
+                    let _r = range
+                },
+            }
+        }
+    }
+    if found {
+        res
+    } else {
+        safe_normalize_or(math.Vec3.neg(sky.sun_dir), math.Vec3.Y)
+    }
+}
+
+priv fn rasterize_triangle_lit(
+    mut fb: Framebuffer,
+    mut stats: RenderStats,
+    v0: ClipVert,
+    v1: ClipVert,
+    v2: ClipVert,
+    material: dasp.Material,
+    tex: Option<view dasp.Texture2D>,
+    eye: math.Vec3,
+    lights: dasp.SceneLights,
+    sky: dasp.light.SkyConfig,
+    shadow_map: dasp.light.ShadowMap,
+    refl_scene: dasp.light.ReflectionScene,
+    entity_tag: u64,
+    to_sun: math.Vec3,
+    opts: RenderOptions,
+) {
+    if !v0.clip.is_finite() || !v1.clip.is_finite() || !v2.clip.is_finite() {
+        return
+    }
+    if v0.clip.w <= 1e-5 || v1.clip.w <= 1e-5 || v2.clip.w <= 1e-5 {
+        return
+    }
+    let inv_w0 = 1.0 / v0.clip.w
+    let inv_w1 = 1.0 / v1.clip.w
+    let inv_w2 = 1.0 / v2.clip.w
+    let wf = fb.width.to_f32()
+    let hf = fb.height.to_f32()
+    let s0x = (v0.clip.x * inv_w0 * 0.5 + 0.5) * wf
+    let s0y = (1.0 - (v0.clip.y * inv_w0 * 0.5 + 0.5)) * hf
+    let s0z = v0.clip.z * inv_w0
+    let s1x = (v1.clip.x * inv_w1 * 0.5 + 0.5) * wf
+    let s1y = (1.0 - (v1.clip.y * inv_w1 * 0.5 + 0.5)) * hf
+    let s1z = v1.clip.z * inv_w1
+    let s2x = (v2.clip.x * inv_w2 * 0.5 + 0.5) * wf
+    let s2y = (1.0 - (v2.clip.y * inv_w2 * 0.5 + 0.5)) * hf
+    let s2z = v2.clip.z * inv_w2
+    if !std.f32.is_finite(s0x) || !std.f32.is_finite(s0y) || !std.f32.is_finite(s0z) {
+        return
+    }
+    if !std.f32.is_finite(s1x) || !std.f32.is_finite(s1y) || !std.f32.is_finite(s1z) {
+        return
+    }
+    if !std.f32.is_finite(s2x) || !std.f32.is_finite(s2y) || !std.f32.is_finite(s2z) {
+        return
+    }
+    // With Y flipped downward, CCW front-facing triangles have negative signed area.
+    let area = (s1x - s0x) * (s2y - s0y) - (s1y - s0y) * (s2x - s0x)
+    if !std.f32.is_finite(area) {
+        return
+    }
+    if opts.backface_cull && area >= 0.0 {
+        return
+    }
+    if std.f32.abs(area) < 1e-5 {
+        return
+    }
+    stats.tris_drawn += 1u64
+    let min_xf = std.f32.floor(min_f32(s0x, min_f32(s1x, s2x)))
+    let max_xf = std.f32.ceil(max_f32(s0x, max_f32(s1x, s2x)))
+    let min_yf = std.f32.floor(min_f32(s0y, min_f32(s1y, s2y)))
+    let max_yf = std.f32.ceil(max_f32(s0y, max_f32(s1y, s2y)))
+    if max_xf < 0.0 || max_yf < 0.0 || min_xf >= wf || min_yf >= hf {
+        return
+    }
+    let max_x_bound = (fb.width - 1u32).to_f32()
+    let max_y_bound = (fb.height - 1u32).to_f32()
+    let min_x = clamp_f32(min_xf, 0.0, max_x_bound).to_u64()
+    let max_x = clamp_f32(max_xf, 0.0, max_x_bound).to_u64()
+    let min_y = clamp_f32(min_yf, 0.0, max_y_bound).to_u64()
+    let max_y = clamp_f32(max_yf, 0.0, max_y_bound).to_u64()
+    let inv_area = 1.0 / area
+    let fw_u64 = fb.width.to_u64()
+    let fog_d = if std.f32.is_finite(opts.fog_density) { opts.fog_density } else { 0.0 }
+    let fog_base = clean_rgb(opts.fog_color)
+    let fog_target = if opts.enable_sky {
+        rgb_lerp(fog_base, non_neg_rgb(sky.horizon), 0.5)
+    } else {
+        fog_base
+    }
+    let use_aces = uses_aces_mode(opts.mode)
+    let use_shadow = opts.enable_shadows && shadow_map.size > 0u32
+    for y in min_y..(max_y + 1u64) {
+        let py = y.to_f32() + 0.5
+        let row_base = y * fw_u64
+        for x in min_x..(max_x + 1u64) {
+            let px = x.to_f32() + 0.5
+            let w0 = edge_fn(s1x, s1y, s2x, s2y, px, py) * inv_area
+            let w1 = edge_fn(s2x, s2y, s0x, s0y, px, py) * inv_area
+            let w2 = edge_fn(s0x, s0y, s1x, s1y, px, py) * inv_area
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                let z = w0 * s0z + w1 * s1z + w2 * s2z
+                let idx = row_base + x
+                if std.f32.is_finite(z) && z >= 0.0 && z <= 1.0 && z < fb.depth[idx] {
+                    let b0 = w0 * inv_w0
+                    let b1 = w1 * inv_w1
+                    let b2 = w2 * inv_w2
+                    let inv_w_sum = b0 + b1 + b2
+                    if std.f32.is_finite(inv_w_sum) && inv_w_sum > 1e-8 {
+                        let persp = 1.0 / inv_w_sum
+                        let wp_sum = math.Vec3.add(math.Vec3.add(math.Vec3.scale(v0.world_pos, b0), math.Vec3.scale(v1.world_pos, b1)), math.Vec3.scale(v2.world_pos, b2))
+                        let wp = math.Vec3.scale(wp_sum, persp)
+                        let wn_sum = math.Vec3.add(math.Vec3.add(math.Vec3.scale(v0.world_normal, b0), math.Vec3.scale(v1.world_normal, b1)), math.Vec3.scale(v2.world_normal, b2))
+                        let wn = safe_normalize(math.Vec3.scale(wn_sum, persp))
+                        let uv_sum = math.Vec2.add(math.Vec2.add(math.Vec2.scale(v0.uv, b0), math.Vec2.scale(v1.uv, b1)), math.Vec2.scale(v2.uv, b2))
+                        let uv = math.Vec2.scale(uv_sum, persp)
+                        let tex_rgb = if tex is .Some(t) {
+                            dasp.Texture2D.sample_bilinear(t, uv.x, uv.y)
+                        } else {
+                            color.Rgb.new(1.0, 1.0, 1.0)
+                        }
+                        let albedo = rgb_mul(material.albedo, tex_rgb)
+                        let view_dir = safe_normalize(math.Vec3.sub(eye, wp))
+                        let shadow_vis = if use_shadow {
+                            shadow_map.sample_pcf(wp, wn, to_sun)
+                        } else {
+                            1.0
+                        }
+                        let hdr = match opts.mode {
+                            .LitPbr => {
+                                let lit = shade_pbr_env(wp, wn, view_dir, albedo, material, lights, sky, refl_scene, entity_tag, shadow_vis, opts.enable_reflections)
+                                if fog_d > 0.0 {
+                                    let dist = math.Vec3.distance(eye, wp)
+                                    let fog_f = clamp_f32(std.f32.exp(-(clean_f32(dist) * fog_d)), 0.0, 1.0)
+                                    rgb_lerp(fog_target, lit, fog_f)
+                                } else {
+                                    lit
+                                }
+                            },
+                            .Albedo => non_neg_rgb(albedo),
+                            .Normals => color.Rgb.new(wn.x * 0.5 + 0.5, wn.y * 0.5 + 0.5, wn.z * 0.5 + 0.5),
+                            .Depth => {
+                                let dv = 1.0 - safe_pow(clamp_f32(z, 0.0, 1.0), 0.35)
+                                color.Rgb.new(dv, dv, dv)
+                            },
+                            .Shadows => {
+                                let sv = clamp_f32(shadow_vis, 0.0, 1.0)
+                                color.Rgb.new(sv, sv, sv)
+                            },
+                            .Reflections => {
+                                let r_dir = safe_normalize_or(math.Vec3.sub(math.Vec3.scale(wn, 2.0 * math.Vec3.dot(view_dir, wn)), view_dir), wn)
+                                let rough = clamp_f32(material.roughness, 0.045, 1.0)
+                                if opts.enable_reflections {
+                                    refl_scene.trace(wp, r_dir, entity_tag, sky, lights, rough)
+                                } else {
+                                    sky.sample_ibl_specular(r_dir, rough)
+                                }
+                            },
+                        }
+                        let ldr = if use_aces {
+                            aces_tonemap(hdr, opts.exposure)
+                        } else {
+                            color.Rgb.new(clamp_f32(hdr.r, 0.0, 1.0), clamp_f32(hdr.g, 0.0, 1.0), clamp_f32(hdr.b, 0.0, 1.0))
+                        }
+                        let r = color.to_srgb_u8(clamp_f32(ldr.r, 0.0, 1.0))
+                        let g = color.to_srgb_u8(clamp_f32(ldr.g, 0.0, 1.0))
+                        let b = color.to_srgb_u8(clamp_f32(ldr.b, 0.0, 1.0))
+                        write_fb_pixel(mut fb, idx, z, hdr, r, g, b, 255u8)
+                        stats.pixels_shaded += 1u64
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Transforms, near-plane clips, culls, rasterizes, and shades a mesh with sky IBL,
+/// soft PCF directional shadows, analytic reflections, micro-bump, and debug render modes.
+pub fn draw_mesh_lit(
+    mut fb: Framebuffer,
+    mut stats: RenderStats,
+    mesh: view dasp.Mesh,
+    model: math.Mat4,
+    material: dasp.Material,
+    tex: Option<view dasp.Texture2D>,
+    vp: math.Mat4,
+    eye: math.Vec3,
+    lights: dasp.SceneLights,
+    sky: dasp.light.SkyConfig,
+    shadow_map: dasp.light.ShadowMap,
+    refl_scene: dasp.light.ReflectionScene,
+    entity_tag: u64,
+    opts: RenderOptions,
+) {
+    if fb.width == 0u32 || fb.height == 0u32 {
+        stats.meshes_culled += 1u64
+        return
+    }
+    stats.meshes_drawn += 1u64
+    let to_sun = primary_to_sun(lights, sky)
+    let m3 = math.Mat3.from_mat4(model)
+    let normal_mat = match m3.try_inverse() {
+        .Some(inv) => inv.transpose(),
+        .None => m3,
+    }
+    let tri_count = mesh.indices.len() / 3u64
+    let vert_count = mesh.vertices.len()
+    for t in 0..tri_count {
+        let base = t * 3u64
+        let i0 = mesh.indices[base].to_u64()
+        let i1 = mesh.indices[base + 1u64].to_u64()
+        let i2 = mesh.indices[base + 2u64].to_u64()
+        if i0 >= vert_count || i1 >= vert_count || i2 >= vert_count {
+            continue
+        }
+        stats.tris_input += 1u64
+        let mv0 = mesh.vertices[i0]
+        let mv1 = mesh.vertices[i1]
+        let mv2 = mesh.vertices[i2]
+        let wp0 = model.transform_point3(mv0.pos)
+        let wp1 = model.transform_point3(mv1.pos)
+        let wp2 = model.transform_point3(mv2.pos)
+        let c0 = ClipVert {
+            clip: vp.mul_vec4(wp0.extend(1.0))
+            world_pos: wp0
+            world_normal: safe_normalize(normal_mat.mul_vec3(mv0.normal))
+            uv: mv0.uv
+        }
+        let c1 = ClipVert {
+            clip: vp.mul_vec4(wp1.extend(1.0))
+            world_pos: wp1
+            world_normal: safe_normalize(normal_mat.mul_vec3(mv1.normal))
+            uv: mv1.uv
+        }
+        let c2 = ClipVert {
+            clip: vp.mul_vec4(wp2.extend(1.0))
+            world_pos: wp2
+            world_normal: safe_normalize(normal_mat.mul_vec3(mv2.normal))
+            uv: mv2.uv
+        }
+        let in0 = c0.clip.z >= 0.0
+        let in1 = c1.clip.z >= 0.0
+        let in2 = c2.clip.z >= 0.0
+        let n0 = if in0 { 1u32 } else { 0u32 }
+        let n1 = if in1 { 1u32 } else { 0u32 }
+        let n2 = if in2 { 1u32 } else { 0u32 }
+        let inside_count = n0 + n1 + n2
+        if inside_count == 0u32 {
+            continue
+        }
+        if inside_count == 3u32 {
+            rasterize_triangle_lit(mut fb, mut stats, c0, c1, c2, material, tex, eye, lights, sky, shadow_map, refl_scene, entity_tag, to_sun, opts)
+            continue
+        }
+        // Single-plane Sutherland-Hodgman clip against clip.z >= 0.0.
+        let input: [ClipVert; 3] = [c0, c1, c2]
+        let out: [ClipVert; 4] = [c0; 4]
+        let out_len: u64 = 0u64
+        let prev = input[2]
+        let prev_d = prev.clip.z
+        let prev_in = prev_d >= 0.0
+        for i in 0..3 {
+            let curr = input[i]
+            let curr_d = curr.clip.z
+            let curr_in = curr_d >= 0.0
+            if curr_in {
+                if !prev_in {
+                    let denom = prev_d - curr_d
+                    let frac = if std.f32.abs(denom) < 1e-8 { 0.0 } else { prev_d / denom }
+                    if out_len < 4u64 {
+                        out[out_len] = lerp_clip_vert(prev, curr, frac)
+                        out_len += 1u64
+                    }
+                }
+                if out_len < 4u64 {
+                    out[out_len] = curr
+                    out_len += 1u64
+                }
+            } else if prev_in {
+                let denom = prev_d - curr_d
+                let frac = if std.f32.abs(denom) < 1e-8 { 0.0 } else { prev_d / denom }
+                if out_len < 4u64 {
+                    out[out_len] = lerp_clip_vert(prev, curr, frac)
+                    out_len += 1u64
+                }
+            }
+            prev = curr
+            prev_d = curr_d
+            prev_in = curr_in
+        }
+        if out_len >= 3u64 {
+            stats.tris_clipped += 1u64
+            rasterize_triangle_lit(mut fb, mut stats, out[0], out[1], out[2], material, tex, eye, lights, sky, shadow_map, refl_scene, entity_tag, to_sun, opts)
+        }
+        if out_len >= 4u64 {
+            rasterize_triangle_lit(mut fb, mut stats, out[0], out[2], out[3], material, tex, eye, lights, sky, shadow_map, refl_scene, entity_tag, to_sun, opts)
+        }
+    }
+}
+

@@ -1,0 +1,295 @@
+/// Tests for the `gpu.Gpu` render-pass backend and binary packing helpers.
+namespace dasp.gpu_pass
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1u64].to_u32()
+    let b2 = bytes[off + 2u64].to_u32()
+    let b3 = bytes[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn assert_f32_bits_at(bytes: [u8], off: u64, expected: f32) {
+    assert read_u32_le(bytes, off) == std.f32.to_bits(expected)
+}
+
+priv fn assert_no_gpu_leaks() needs { gpu.SimGpuTape } {
+    assert gpu.SimGpuTape.live_buffers() == 0u64
+    assert gpu.SimGpuTape.live_textures() == 0u64
+    assert gpu.SimGpuTape.live_shaders() == 0u64
+    assert gpu.SimGpuTape.live_pipelines() == 0u64
+    assert gpu.SimGpuTape.live_bind_builders() == 0u64
+    assert gpu.SimGpuTape.live_bind_groups() == 0u64
+    assert gpu.SimGpuTape.live_encoders() == 0u64
+}
+
+priv fn make_quad() -> dasp.Mesh {
+    let n = math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    let verts: Vec<dasp.Vertex> = [
+        dasp.Vertex.new(math.Vec3.new(-1.0f32, -1.0f32, 0.0f32), n, math.Vec2.new(0.0f32, 0.0f32))
+        dasp.Vertex.new(math.Vec3.new(1.0f32, -1.0f32, 0.0f32), n, math.Vec2.new(1.0f32, 0.0f32))
+        dasp.Vertex.new(math.Vec3.new(1.0f32, 1.0f32, 0.0f32), n, math.Vec2.new(1.0f32, 1.0f32))
+        dasp.Vertex.new(math.Vec3.new(-1.0f32, 1.0f32, 0.0f32), n, math.Vec2.new(0.0f32, 1.0f32))
+    ]
+    let indices: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    dasp.Mesh { vertices: verts, indices }
+}
+
+priv fn make_triangle() -> dasp.Mesh {
+    let n = math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    let verts: Vec<dasp.Vertex> = [
+        dasp.Vertex.new(math.Vec3.new(-0.5f32, 0.0f32, -1.0f32), n, math.Vec2.new(0.0f32, 0.0f32))
+        dasp.Vertex.new(math.Vec3.new(0.5f32, 0.0f32, -1.0f32), n, math.Vec2.new(1.0f32, 0.0f32))
+        dasp.Vertex.new(math.Vec3.new(0.0f32, 1.0f32, -1.0f32), n, math.Vec2.new(0.5f32, 1.0f32))
+    ]
+    let indices: Vec<u32> = [0u32, 1u32, 2u32]
+    dasp.Mesh { vertices: verts, indices }
+}
+
+priv fn make_empty_mesh() -> dasp.Mesh {
+    let verts: Vec<dasp.Vertex> = []
+    let indices: Vec<u32> = []
+    dasp.Mesh { vertices: verts, indices }
+}
+
+priv fn default_camera_vp(eye: math.Vec3) -> math.Mat4 {
+    let view = math.Mat4.look_at_rh(eye, math.Vec3.ZERO, math.Vec3.Y)
+    let proj = math.Mat4.perspective_rh_zo(1.0f32, 1.0f32, 0.1f32, 100.0f32)
+    math.Mat4.mul(proj, view)
+}
+
+test "pack_vertices writes 32 bytes per vertex in little endian" {
+    let verts: Vec<dasp.Vertex> = [
+        dasp.Vertex.new(
+            math.Vec3.new(1.0f32, -2.5f32, 3.25f32),
+            math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+            math.Vec2.new(0.25f32, 0.75f32),
+        )
+        dasp.Vertex.new(
+            math.Vec3.new(-4.0f32, 5.0f32, 6.0f32),
+            math.Vec3.new(0.0f32, 0.0f32, -1.0f32),
+            math.Vec2.new(1.0f32, 0.0f32),
+        )
+    ]
+    let packed = pack_vertices(verts)
+    assert packed.len() == 2u64 * VERTEX_STRIDE.to_u64()
+    assert packed.len() == 64u64
+    assert_f32_bits_at(packed, 0u64, 1.0f32)
+    assert_f32_bits_at(packed, 4u64, -2.5f32)
+    assert_f32_bits_at(packed, 8u64, 3.25f32)
+    assert_f32_bits_at(packed, 12u64, 0.0f32)
+    assert_f32_bits_at(packed, 16u64, 1.0f32)
+    assert_f32_bits_at(packed, 20u64, 0.0f32)
+    assert_f32_bits_at(packed, 24u64, 0.25f32)
+    assert_f32_bits_at(packed, 28u64, 0.75f32)
+    assert_f32_bits_at(packed, 32u64, -4.0f32)
+    assert_f32_bits_at(packed, 52u64, -1.0f32)
+    assert_f32_bits_at(packed, 56u64, 1.0f32)
+    assert_f32_bits_at(packed, 60u64, 0.0f32)
+}
+
+test "pack_indices writes 4 bytes per index in little endian" {
+    let indices: Vec<u32> = [0u32, 1u32, 0x0102_0304u32, 42u32]
+    let packed = pack_indices(indices)
+    assert packed.len() == indices.len() * 4u64
+    assert read_u32_le(packed, 0u64) == 0u32
+    assert read_u32_le(packed, 4u64) == 1u32
+    assert read_u32_le(packed, 8u64) == 0x0102_0304u32
+    assert read_u32_le(packed, 12u64) == 42u32
+}
+
+test "pack_frame_uniforms produces exact 256-byte column-major uniform block" {
+    let vp = math.Mat4.from_cols(
+        math.Vec4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32),
+        math.Vec4.new(5.0f32, 6.0f32, 7.0f32, 8.0f32),
+        math.Vec4.new(9.0f32, 10.0f32, 11.0f32, 12.0f32),
+        math.Vec4.new(13.0f32, 14.0f32, 15.0f32, 16.0f32),
+    )
+    let eye = math.Vec3.new(2.0f32, 3.0f32, 5.0f32)
+    let sun_dir = math.Vec3.new(0.0f32, -1.0f32, 0.0f32)
+    let lights_list: Vec<dasp.Light> = [
+        dasp.Light {
+            kind: .Point { pos: math.Vec3.new(1.0f32, 2.0f32, 3.0f32), range: 10.0f32 }
+            color: color.Rgb.new(1.0f32, 0.0f32, 0.0f32)
+            intensity: 5.0f32
+        }
+        dasp.Light {
+            kind: .Directional { dir: sun_dir }
+            color: color.Rgb.new(1.0f32, 0.5f32, 0.25f32)
+            intensity: 2.0f32
+        }
+    ]
+    let lights = dasp.SceneLights {
+        ambient: color.Rgb.new(0.1f32, 0.2f32, 0.3f32)
+        lights: lights_list
+    }
+    let packed = pack_frame_uniforms(vp, eye, lights)
+    assert packed.len() == UNIFORM_SIZE
+    assert packed.len() == gpu.WEBGPU_UNIFORM_OFFSET_ALIGN
+
+    assert_f32_bits_at(packed, 0u64, 1.0f32)
+    assert_f32_bits_at(packed, 16u64, 5.0f32)
+    assert_f32_bits_at(packed, 32u64, 9.0f32)
+    assert_f32_bits_at(packed, 60u64, 16.0f32)
+
+    assert_f32_bits_at(packed, 64u64, 2.0f32)
+    assert_f32_bits_at(packed, 68u64, 3.0f32)
+    assert_f32_bits_at(packed, 72u64, 5.0f32)
+    assert_f32_bits_at(packed, 76u64, 1.0f32)
+
+    assert_f32_bits_at(packed, 80u64, 0.0f32)
+    assert_f32_bits_at(packed, 84u64, -1.0f32)
+    assert_f32_bits_at(packed, 88u64, 0.0f32)
+    assert_f32_bits_at(packed, 92u64, 0.0f32)
+
+    assert_f32_bits_at(packed, 96u64, 2.0f32)
+    assert_f32_bits_at(packed, 100u64, 1.0f32)
+    assert_f32_bits_at(packed, 104u64, 0.5f32)
+    assert_f32_bits_at(packed, 108u64, 2.0f32)
+
+    assert_f32_bits_at(packed, 112u64, 0.1f32)
+    assert_f32_bits_at(packed, 116u64, 0.2f32)
+    assert_f32_bits_at(packed, 120u64, 0.3f32)
+    assert_f32_bits_at(packed, 124u64, 1.0f32)
+
+    let off: u64 = 128u64
+    while off < UNIFORM_SIZE {
+        assert packed[off] == 0u8
+        off = off + 1u64
+    }
+}
+
+test "submit_scene renders two meshes and leaks zero GPU handles" {
+    provide { gpu.Gpu.Sim } {
+        let meshes: Vec<dasp.Mesh> = [make_quad(), make_triangle()]
+        let eye = math.Vec3.new(0.0f32, 1.0f32, 4.0f32)
+        let vp = default_camera_vp(eye)
+        let clear = gpu.ClearColor { r: 0.1f32, g: 0.15f32, b: 0.2f32, a: 1.0f32 }
+        let stats = submit_scene(64u32, 64u32, clear, meshes, vp, eye, dasp.SceneLights.default_sun())?
+        assert stats.device_gen == gpu.Gpu.device_gen()
+        assert stats.draw_calls == 2u64
+        assert stats.indices_submitted == 9u64
+        assert stats.vertex_bytes == 7u64 * VERTEX_STRIDE.to_u64()
+        assert stats.index_bytes == 9u64 * 4u64
+        assert gpu.SimGpuTape.op_count() > 0u64
+        assert_no_gpu_leaks()
+    }
+}
+
+test "submit_scene executes clear-only pass for empty scene with zero leaks" {
+    provide { gpu.Gpu.Sim } {
+        let meshes: Vec<dasp.Mesh> = []
+        let eye = math.Vec3.new(0.0f32, 0.0f32, 3.0f32)
+        let vp = default_camera_vp(eye)
+        let clear = gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        let stats = submit_scene(32u32, 32u32, clear, meshes, vp, eye, dasp.SceneLights.default_sun())?
+        assert stats.draw_calls == 0u64
+        assert stats.indices_submitted == 0u64
+        assert stats.vertex_bytes == 0u64
+        assert stats.index_bytes == 0u64
+        assert gpu.SimGpuTape.op_count() > 0u64
+        assert_no_gpu_leaks()
+    }
+}
+
+test "submit_scene skips empty meshes while drawing non-empty meshes" {
+    provide { gpu.Gpu.Sim } {
+        let meshes: Vec<dasp.Mesh> = [make_empty_mesh(), make_triangle()]
+        let eye = math.Vec3.new(0.0f32, 0.5f32, 3.0f32)
+        let vp = default_camera_vp(eye)
+        let clear = gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        let stats = submit_scene(32u32, 32u32, clear, meshes, vp, eye, dasp.SceneLights.default_sun())?
+        assert stats.draw_calls == 1u64
+        assert stats.indices_submitted == 3u64
+        assert stats.vertex_bytes == 3u64 * VERTEX_STRIDE.to_u64()
+        assert stats.index_bytes == 12u64
+        assert_no_gpu_leaks()
+    }
+}
+
+test "submit_scene leaks zero handles when BeginRender fails" {
+    provide { gpu.Gpu.Sim } {
+        gpu.SimGpuTape.inject_fault(.BeginRender, 0u32, 1u32)
+        let meshes: Vec<dasp.Mesh> = [make_quad(), make_triangle()]
+        let eye = math.Vec3.new(0.0f32, 1.0f32, 4.0f32)
+        let vp = default_camera_vp(eye)
+        let clear = gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        let err: Option<gpu.Error> = try {
+            let _ = submit_scene(64u32, 64u32, clear, meshes, vp, eye, dasp.SceneLights.default_sun())?
+            Option<gpu.Error>.None
+        } catch {
+            e => Option.Some(e)
+        }
+        assert err is .Some(_)
+        assert_no_gpu_leaks()
+    }
+}
+
+test "submit_scene leaks zero handles when CompileShader fails" {
+    provide { gpu.Gpu.Sim } {
+        gpu.SimGpuTape.inject_fault(.CompileShader, 0u32, 1u32)
+        let meshes: Vec<dasp.Mesh> = [make_quad()]
+        let eye = math.Vec3.new(0.0f32, 1.0f32, 4.0f32)
+        let vp = default_camera_vp(eye)
+        let clear = gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        let err: Option<gpu.Error> = try {
+            let _ = submit_scene(64u32, 64u32, clear, meshes, vp, eye, dasp.SceneLights.default_sun())?
+            Option<gpu.Error>.None
+        } catch {
+            e => Option.Some(e)
+        }
+        assert err is .Some(_)
+        assert_no_gpu_leaks()
+    }
+}
+
+test "submit_scene leaks zero handles when FinishEncoder fails" {
+    provide { gpu.Gpu.Sim } {
+        gpu.SimGpuTape.inject_fault(.FinishEncoder, 0u32, 1u32)
+        let meshes: Vec<dasp.Mesh> = [make_quad()]
+        let eye = math.Vec3.new(0.0f32, 1.0f32, 4.0f32)
+        let vp = default_camera_vp(eye)
+        let clear = gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        let err: Option<gpu.Error> = try {
+            let _ = submit_scene(64u32, 64u32, clear, meshes, vp, eye, dasp.SceneLights.default_sun())?
+            Option<gpu.Error>.None
+        } catch {
+            e => Option.Some(e)
+        }
+        assert err is .Some(_)
+        assert_no_gpu_leaks()
+    }
+}
+
+test "submit_scene leaks zero handles when Submit fails" {
+    provide { gpu.Gpu.Sim } {
+        gpu.SimGpuTape.inject_fault(.Submit, 0u32, 1u32)
+        let meshes: Vec<dasp.Mesh> = [make_quad()]
+        let eye = math.Vec3.new(0.0f32, 1.0f32, 4.0f32)
+        let vp = default_camera_vp(eye)
+        let clear = gpu.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+        let err: Option<gpu.Error> = try {
+            let _ = submit_scene(64u32, 64u32, clear, meshes, vp, eye, dasp.SceneLights.default_sun())?
+            Option<gpu.Error>.None
+        } catch {
+            e => Option.Some(e)
+        }
+        assert err is .Some(_)
+        assert_no_gpu_leaks()
+    }
+}
+
+test "WGSL_PBR_SHADER includes PBR, IBL, reflection, fog, and ACES stages" {
+    let shader_src: str = WGSL_PBR_SHADER
+    assert shader_src.contains("vs_main")
+    assert shader_src.contains("fs_main")
+    assert shader_src.contains("distribution_ggx")
+    assert shader_src.contains("fresnel_schlick_roughness")
+    assert shader_src.contains("geometry_smith")
+    assert shader_src.contains("sample_sky_ibl")
+    assert shader_src.contains("sample_sky_reflection")
+    assert shader_src.contains("reflect")
+    assert shader_src.contains("exp(")
+    assert shader_src.contains("aces_tonemap")
+}
+

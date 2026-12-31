@@ -1,0 +1,717 @@
+/// In-framebuffer studio GUI primitives, bitmap font renderer, depth PiP, and telemetry HUD.
+/// All drawing routines clamp strictly to framebuffer dimensions and guard unsigned arithmetic.
+namespace dasp.gui
+
+/// Metadata displayed by `draw_studio_hud` across the top bar and telemetry panel.
+pub struct HudInfo {
+    pub title: str
+    pub mode_label: str
+    pub frame: u64
+    pub entities: u64
+    pub lights: u64
+    pub shadows_on: bool
+    pub reflections_on: bool
+    pub bloom_on: bool
+}
+
+priv fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        return lo
+    }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn clamp_u32_to_u8(x: u32) -> u8 {
+    if x > 255u32 { 255u8 } else { x.to_u8() }
+}
+
+priv fn blend_channel(src: u8, dst: u8, a: u32) -> u8 {
+    let inv = 255u32 - a
+    let out = (src.to_u32() * a + dst.to_u32() * inv + 127u32) / 255u32
+    clamp_u32_to_u8(out)
+}
+
+priv fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    let af = a.to_f32()
+    let bf = b.to_f32()
+    clamp_f32(af + (bf - af) * t + 0.5f32, 0.0f32, 255.0f32).to_u8()
+}
+
+/// Maps normalized proximity `near_t` (`0.0` far, `1.0` near) to a slate-navy-to-amber/gold ramp.
+priv fn depth_ramp_color(near_t: f32) -> [u8; 4] {
+    let t = clamp_f32(near_t, 0.0f32, 1.0f32)
+    if t <= 0.35f32 {
+        let u = t / 0.35f32
+        [
+            lerp_u8(16u8, 38u8, u),
+            lerp_u8(24u8, 82u8, u),
+            lerp_u8(42u8, 128u8, u),
+            255u8,
+        ]
+    } else if t <= 0.68f32 {
+        let u = (t - 0.35f32) / 0.33f32
+        [
+            lerp_u8(38u8, 186u8, u),
+            lerp_u8(82u8, 118u8, u),
+            lerp_u8(128u8, 56u8, u),
+            255u8,
+        ]
+    } else {
+        let u = (t - 0.68f32) / 0.32f32
+        [
+            lerp_u8(186u8, 255u8, u),
+            lerp_u8(118u8, 222u8, u),
+            lerp_u8(56u8, 128u8, u),
+            255u8,
+        ]
+    }
+}
+
+/// Blends a single sRGB RGBA8 pixel onto `fb` using standard Porter-Duff over math.
+/// Bounds-checked no-op if out of range or `rgba[3] == 0`. Preserves destination alpha `255`.
+pub fn blend_pixel(mut fb: dasp.raster.Framebuffer, x: u32, y: u32, rgba: [u8; 4]) {
+    if x >= fb.width || y >= fb.height || rgba[3] == 0u8 {
+        return
+    }
+    if rgba[3] == 255u8 {
+        fb.set_pixel(x, y, rgba)
+        return
+    }
+    let dst = fb.get_pixel(x, y)
+    let a = rgba[3].to_u32()
+    let blended: [u8; 4] = [
+        blend_channel(rgba[0], dst[0], a),
+        blend_channel(rgba[1], dst[1], a),
+        blend_channel(rgba[2], dst[2], a),
+        255u8,
+    ]
+    fb.set_pixel(x, y, blended)
+}
+
+/// Draws a filled axis-aligned rectangle clamped safely against overflow and framebuffer bounds.
+pub fn draw_rect(mut fb: dasp.raster.Framebuffer, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
+    if w == 0u32 || h == 0u32 || rgba[3] == 0u8 || x >= fb.width || y >= fb.height {
+        return
+    }
+    let x0 = x.to_u64()
+    let y0 = y.to_u64()
+    let x1 = min_u64(x0 + w.to_u64(), fb.width.to_u64())
+    let y1 = min_u64(y0 + h.to_u64(), fb.height.to_u64())
+    for py in y0..y1 {
+        let py_u32 = py.to_u32()
+        for px in x0..x1 {
+            blend_pixel(mut fb, px.to_u32(), py_u32, rgba)
+        }
+    }
+}
+
+/// Draws a 1px rectangular outline without double-blending corners.
+/// Clipped safely against overflow; offscreen far edges are skipped rather than clamped.
+pub fn draw_rect_outline(mut fb: dasp.raster.Framebuffer, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
+    if w == 0u32 || h == 0u32 || rgba[3] == 0u8 || x >= fb.width || y >= fb.height {
+        return
+    }
+    let fw = fb.width.to_u64()
+    let fh = fb.height.to_u64()
+    let x0 = x.to_u64()
+    let y0 = y.to_u64()
+    let x_end = x0 + w.to_u64()
+    let y_end = y0 + h.to_u64()
+    let vis_x1 = min_u64(x_end, fw)
+    let vis_y1 = min_u64(y_end, fh)
+    if vis_x1 <= x0 || vis_y1 <= y0 {
+        return
+    }
+    let x_last = x_end - 1u64
+    let y_last = y_end - 1u64
+    let y0_u32 = y0.to_u32()
+    for px in x0..vis_x1 {
+        blend_pixel(mut fb, px.to_u32(), y0_u32, rgba)
+    }
+    if h > 1u32 && y_last < fh {
+        let y_last_u32 = y_last.to_u32()
+        for px in x0..vis_x1 {
+            blend_pixel(mut fb, px.to_u32(), y_last_u32, rgba)
+        }
+    }
+    if h > 2u32 {
+        let mid_start = y0 + 1u64
+        let mid_end = min_u64(y_last, fh)
+        let x0_u32 = x0.to_u32()
+        let draw_right = w > 1u32 && x_last < fw
+        let x_last_u32 = x_last.to_u32()
+        for py in mid_start..mid_end {
+            let py_u32 = py.to_u32()
+            blend_pixel(mut fb, x0_u32, py_u32, rgba)
+            if draw_right {
+                blend_pixel(mut fb, x_last_u32, py_u32, rgba)
+            }
+        }
+    }
+}
+
+/// Draws a progress bar with background, NaN-safe `[0.0, 1.0]` clamped fill, and thin outline.
+pub fn draw_bar(
+    mut fb: dasp.raster.Framebuffer,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    fraction: f32,
+    bg: [u8; 4],
+    fill: [u8; 4],
+) {
+    if w == 0u32 || h == 0u32 || x >= fb.width || y >= fb.height {
+        return
+    }
+    draw_rect(mut fb, x, y, w, h, bg)
+    let f = clamp_f32(fraction, 0.0f32, 1.0f32)
+    let wf = w.to_f64()
+    let raw_fw = wf * f.to_f64() + 0.5
+    let clamped_fw = if raw_fw < 0.0 {
+        0.0
+    } else if raw_fw > wf {
+        wf
+    } else {
+        raw_fw
+    }
+    let fill_w = min_u32(clamped_fw.to_u32(), w)
+    if fill_w > 0u32 {
+        draw_rect(mut fb, x, y, fill_w, h, fill)
+    }
+    let outline: [u8; 4] = [150u8, 175u8, 205u8, 120u8]
+    draw_rect_outline(mut fb, x, y, w, h, outline)
+}
+
+/// Returns a 5x7 bitmap glyph with pixels packed in the low 5 bits of each row (MSB = left).
+priv fn glyph_rows(ch: u8) -> [u8; 7] {
+    let up: u8 = if ch >= 'a' && ch <= 'z' { ch - 32u8 } else { ch }
+    match up {
+        '0' => [0x0Eu8, 0x11u8, 0x13u8, 0x15u8, 0x19u8, 0x11u8, 0x0Eu8],
+        '1' => [0x04u8, 0x0Cu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8],
+        '2' => [0x0Eu8, 0x11u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x1Fu8],
+        '3' => [0x0Eu8, 0x11u8, 0x01u8, 0x06u8, 0x01u8, 0x11u8, 0x0Eu8],
+        '4' => [0x02u8, 0x06u8, 0x0Au8, 0x12u8, 0x1Fu8, 0x02u8, 0x02u8],
+        '5' => [0x1Fu8, 0x10u8, 0x1Eu8, 0x01u8, 0x01u8, 0x11u8, 0x0Eu8],
+        '6' => [0x06u8, 0x08u8, 0x10u8, 0x1Eu8, 0x11u8, 0x11u8, 0x0Eu8],
+        '7' => [0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8],
+        '8' => [0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8],
+        '9' => [0x0Eu8, 0x11u8, 0x11u8, 0x0Fu8, 0x01u8, 0x02u8, 0x0Cu8],
+        'A' => [0x0Eu8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8],
+        'B' => [0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8],
+        'C' => [0x0Eu8, 0x11u8, 0x10u8, 0x10u8, 0x10u8, 0x11u8, 0x0Eu8],
+        'D' => [0x1Cu8, 0x12u8, 0x11u8, 0x11u8, 0x11u8, 0x12u8, 0x1Cu8],
+        'E' => [0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x1Fu8],
+        'F' => [0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8],
+        'G' => [0x0Eu8, 0x11u8, 0x10u8, 0x17u8, 0x11u8, 0x11u8, 0x0Fu8],
+        'H' => [0x11u8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8],
+        'I' => [0x0Eu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8],
+        'J' => [0x07u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x12u8, 0x0Cu8],
+        'K' => [0x11u8, 0x12u8, 0x14u8, 0x18u8, 0x14u8, 0x12u8, 0x11u8],
+        'L' => [0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x1Fu8],
+        'M' => [0x11u8, 0x1Bu8, 0x15u8, 0x15u8, 0x11u8, 0x11u8, 0x11u8],
+        'N' => [0x11u8, 0x19u8, 0x15u8, 0x13u8, 0x11u8, 0x11u8, 0x11u8],
+        'O' => [0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8],
+        'P' => [0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8],
+        'Q' => [0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x12u8, 0x0Du8],
+        'R' => [0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x14u8, 0x12u8, 0x11u8],
+        'S' => [0x0Fu8, 0x10u8, 0x10u8, 0x0Eu8, 0x01u8, 0x01u8, 0x1Eu8],
+        'T' => [0x1Fu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8],
+        'U' => [0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8],
+        'V' => [0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Au8, 0x04u8],
+        'W' => [0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x15u8, 0x1Bu8, 0x11u8],
+        'X' => [0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x0Au8, 0x11u8, 0x11u8],
+        'Y' => [0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x04u8, 0x04u8, 0x04u8],
+        'Z' => [0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x1Fu8],
+        ' ' => [0x00u8; 7],
+        ':' => [0x00u8, 0x04u8, 0x04u8, 0x00u8, 0x04u8, 0x04u8, 0x00u8],
+        '.' => [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x0Cu8],
+        '/' => [0x00u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x00u8],
+        '-' => [0x00u8, 0x00u8, 0x00u8, 0x0Eu8, 0x00u8, 0x00u8, 0x00u8],
+        '_' => [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x1Fu8],
+        '=' => [0x00u8, 0x00u8, 0x1Fu8, 0x00u8, 0x1Fu8, 0x00u8, 0x00u8],
+        '(' => [0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8, 0x04u8, 0x02u8],
+        ')' => [0x08u8, 0x04u8, 0x02u8, 0x02u8, 0x02u8, 0x04u8, 0x08u8],
+        ',' => [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x04u8, 0x08u8],
+        '%' => [0x18u8, 0x19u8, 0x02u8, 0x04u8, 0x08u8, 0x13u8, 0x03u8],
+        '+' => [0x00u8, 0x04u8, 0x04u8, 0x1Fu8, 0x04u8, 0x04u8, 0x00u8],
+        '|' => [0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8],
+        '!' => [0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x00u8, 0x04u8],
+        '#' => [0x0Au8, 0x0Au8, 0x1Fu8, 0x0Au8, 0x1Fu8, 0x0Au8, 0x0Au8],
+        _ => [0x00u8; 7],
+    }
+}
+
+priv fn draw_text_clipped(
+    mut fb: dasp.raster.Framebuffer,
+    x: u32,
+    y: u32,
+    max_x: u32,
+    text: str,
+    rgba: [u8; 4],
+    scale: u32,
+) {
+    if rgba[3] == 0u8 || text.len() == 0u64 {
+        return
+    }
+    let s = if scale == 0u32 { 1u32 } else { scale }
+    let s64 = s.to_u64()
+    let adv_x = 6u64 * s64
+    let adv_y = 9u64 * s64
+    let start_x = x.to_u64()
+    let cur_x = start_x
+    let cur_y = y.to_u64()
+    let limit_x = min_u64(max_x.to_u64(), fb.width.to_u64())
+    let fh = fb.height.to_u64()
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == '\n' {
+            cur_x = start_x
+            if cur_y < fh {
+                cur_y += adv_y
+            }
+        } else if b != '\r' {
+            if cur_x < limit_x && cur_y < fh {
+                let rows = glyph_rows(b)
+                for r in 0u64..7u64 {
+                    let row_bits = rows[r]
+                    if row_bits != 0u8 {
+                        let py = cur_y + r * s64
+                        if py < fh {
+                            let py_end = min_u64(py + s64, fh)
+                            let row_u32 = row_bits.to_u32()
+                            for c in 0u64..5u64 {
+                                let shift = 4u32 - c.to_u32()
+                                if ((row_u32 >> shift) & 1u32) != 0u32 {
+                                    let px = cur_x + c * s64
+                                    if px < limit_x {
+                                        let px_end = min_u64(px + s64, limit_x)
+                                        for sy in py..py_end {
+                                            let sy_u32 = sy.to_u32()
+                                            for sx in px..px_end {
+                                                blend_pixel(mut fb, sx.to_u32(), sy_u32, rgba)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cur_x += adv_x
+            }
+        }
+    }
+}
+
+/// Renders text using the built-in 5x7 bitmap font.
+/// Advances `6 * scale` horizontally and `9 * scale` vertically on `'\n'`. Treats `scale == 0` as `1`.
+pub fn draw_text(mut fb: dasp.raster.Framebuffer, x: u32, y: u32, text: str, rgba: [u8; 4], scale: u32) {
+    draw_text_clipped(mut fb, x, y, fb.width, text, rgba, scale)
+}
+
+priv fn text_width(text: str, scale: u32) -> u32 {
+    let n = text.len()
+    if n == 0u64 {
+        return 0u32
+    }
+    let s = if scale == 0u32 { 1u32 } else { scale }
+    let w64 = (n * 6u64 - 1u64) * s.to_u64()
+    if w64 > std.u32.MAX.to_u64() { std.u32.MAX } else { w64.to_u32() }
+}
+
+priv fn format_u64(n: u64) -> str {
+    let s = std.text.with_capacity(24u64)
+    std.text.push_u64(mut s, n)
+    s
+}
+
+priv fn format_pair(a: u64, b: u64) -> str {
+    let s = std.text.with_capacity(48u64)
+    std.text.push_u64(mut s, a)
+    s.push("/")
+    std.text.push_u64(mut s, b)
+    s
+}
+
+priv fn format_res(w: u32, h: u32) -> str {
+    let s = std.text.with_capacity(24u64)
+    std.text.push_u64(mut s, w.to_u64())
+    s.push("X")
+    std.text.push_u64(mut s, h.to_u64())
+    s
+}
+
+priv fn draw_pill(
+    mut fb: dasp.raster.Framebuffer,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    label: str,
+    bg: [u8; 4],
+    border: [u8; 4],
+    fg: [u8; 4],
+) {
+    draw_rect(mut fb, x, y, w, h, bg)
+    draw_rect_outline(mut fb, x, y, w, h, border)
+    let tw = text_width(label, 1u32)
+    let tx = if w > tw { x + (w - tw) / 2u32 } else { x }
+    let ty = if h > 7u32 { y + (h - 7u32) / 2u32 } else { y }
+    let max_x = if x < std.u32.MAX - w { x + w } else { fb.width }
+    draw_text_clipped(mut fb, tx, ty, max_x, label, fg, 1u32)
+}
+
+/// Renders a bordered picture-in-picture depth buffer view with a slate-navy-to-amber/gold ramp.
+/// Safely handles zero dimensions, empty slices, and small inset sizes.
+pub fn draw_depth_pip(
+    mut fb: dasp.raster.Framebuffer,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    depth_w: u32,
+    depth_h: u32,
+    depth: [f32],
+    label: str,
+) {
+    if w < 4u32 || h < 4u32 || x >= fb.width || y >= fb.height {
+        return
+    }
+    let backdrop: [u8; 4] = [10u8, 14u8, 22u8, 224u8]
+    draw_rect(mut fb, x, y, w, h, backdrop)
+
+    let has_header = h >= 14u32
+    let header_h = if has_header { 11u32 } else { 0u32 }
+    if has_header {
+        let header_bg: [u8; 4] = [18u8, 26u8, 40u8, 238u8]
+        draw_rect(mut fb, x, y, w, header_h, header_bg)
+        let sep: [u8; 4] = [90u8, 180u8, 235u8, 160u8]
+        draw_rect(mut fb, x, y + header_h - 1u32, w, 1u32, sep)
+        let label_fg: [u8; 4] = [222u8, 236u8, 250u8, 255u8]
+        let max_lx = min_u64(x.to_u64() + w.to_u64() - 1u64, fb.width.to_u64()).to_u32()
+        draw_text_clipped(mut fb, x + 3u32, y + 2u32, max_lx, label, label_fg, 1u32)
+    }
+
+    let img_top = if has_header { header_h } else { 1u32 }
+    let inner_x64 = x.to_u64() + 1u64
+    let inner_y64 = y.to_u64() + img_top.to_u64()
+    let fw = fb.width.to_u64()
+    let fh = fb.height.to_u64()
+    let iw64 = if w > 2u32 { (w - 2u32).to_u64() } else { 0u64 }
+    let ih64 = if h > img_top + 1u32 { (h - img_top - 1u32).to_u64() } else { 0u64 }
+
+    if iw64 > 0u64 && ih64 > 0u64 && inner_x64 < fw && inner_y64 < fh {
+        let vis_iw64 = min_u64(iw64, fw - inner_x64)
+        let vis_ih64 = min_u64(ih64, fh - inner_y64)
+        let dw64 = depth_w.to_u64()
+        let dh64 = depth_h.to_u64()
+        let d_len = depth.len()
+        let far_px: [u8; 4] = [14u8, 20u8, 34u8, 255u8]
+
+        if dw64 == 0u64 || dh64 == 0u64 || d_len == 0u64 {
+            draw_rect(mut fb, inner_x64.to_u32(), inner_y64.to_u32(), vis_iw64.to_u32(), vis_ih64.to_u32(), far_px)
+        } else {
+            let has_valid = false
+            let d_min = 1.0f32
+            let d_max = 0.0f32
+            for py_i in 0u64..vis_ih64 {
+                let sy = (py_i * dh64) / ih64
+                for px_i in 0u64..vis_iw64 {
+                    let sx = (px_i * dw64) / iw64
+                    let idx = sy * dw64 + sx
+                    if idx < d_len {
+                        let d = depth[idx]
+                        if std.f32.is_finite(d) {
+                            let dc = clamp_f32(d, 0.0f32, 1.0f32)
+                            if dc < 0.9999f32 {
+                                if !has_valid {
+                                    has_valid = true
+                                    d_min = dc
+                                    d_max = dc
+                                } else {
+                                    if dc < d_min { d_min = dc }
+                                    if dc > d_max { d_max = dc }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let span = d_max - d_min
+            for py_i in 0u64..vis_ih64 {
+                let sy = (py_i * dh64) / ih64
+                let dy = (inner_y64 + py_i).to_u32()
+                for px_i in 0u64..vis_iw64 {
+                    let sx = (px_i * dw64) / iw64
+                    let dx = (inner_x64 + px_i).to_u32()
+                    let idx = sy * dw64 + sx
+                    let px_color: [u8; 4] = if idx < d_len && has_valid {
+                        let d = depth[idx]
+                        if !std.f32.is_finite(d) {
+                            far_px
+                        } else {
+                            let dc = clamp_f32(d, 0.0f32, 1.0f32)
+                            if dc >= 0.9999f32 {
+                                far_px
+                            } else if span > 0.0001f32 {
+                                let norm = clamp_f32((dc - d_min) / span, 0.0f32, 1.0f32)
+                                depth_ramp_color(1.0f32 - norm)
+                            } else {
+                                depth_ramp_color(1.0f32 - dc)
+                            }
+                        }
+                    } else {
+                        far_px
+                    }
+                    fb.set_pixel(dx, dy, px_color)
+                }
+            }
+        }
+    }
+
+    let border: [u8; 4] = [92u8, 178u8, 228u8, 196u8]
+    draw_rect_outline(mut fb, x, y, w, h, border)
+}
+
+/// Draws the full studio HUD overlay: top status/pill bar, bottom-left telemetry panel,
+/// and optional bottom-right shadow map depth PiP. Tuned for `640x360` and `320x180`.
+pub fn draw_studio_hud(
+    mut fb: dasp.raster.Framebuffer,
+    stats: dasp.raster.RenderStats,
+    info: HudInfo,
+    shadow_size: u32,
+    shadow_depth: [f32],
+) {
+    if fb.width == 0u32 || fb.height == 0u32 {
+        return
+    }
+    let compact = fb.width < 480u32 || fb.height < 260u32
+    let pad_x = if compact { 5u32 } else { 8u32 }
+    let pad_b = if compact { 5u32 } else { 8u32 }
+
+    // Top translucent bar with accent bottom hairline.
+    let top_h = min_u32(if compact { 16u32 } else { 18u32 }, fb.height)
+    let bar_bg: [u8; 4] = [12u8, 16u8, 26u8, 205u8]
+    let bar_accent: [u8; 4] = [90u8, 190u8, 240u8, 180u8]
+    draw_rect(mut fb, 0u32, 0u32, fb.width, top_h, bar_bg)
+    draw_rect(mut fb, 0u32, top_h - 1u32, fb.width, 1u32, bar_accent)
+
+    let bar_area_h = if top_h > 1u32 { top_h - 1u32 } else { top_h }
+    let top_text_y = if bar_area_h > 7u32 { (bar_area_h - 7u32) / 2u32 } else { 0u32 }
+    let title_fg: [u8; 4] = [234u8, 244u8, 255u8, 255u8]
+
+    if fb.width >= 220u32 {
+        let pill_w = if compact { 23u32 } else { 25u32 }
+        let pill_h = if bar_area_h >= 13u32 { 11u32 } else { bar_area_h }
+        let pill_y = if bar_area_h > pill_h { (bar_area_h - pill_h) / 2u32 } else { 0u32 }
+        let pill_gap = if compact { 3u32 } else { 4u32 }
+        let section_gap = if compact { 4u32 } else { 7u32 }
+
+        let off_bg: [u8; 4] = [26u8, 32u8, 44u8, 195u8]
+        let off_border: [u8; 4] = [70u8, 82u8, 104u8, 170u8]
+        let off_fg: [u8; 4] = [118u8, 132u8, 152u8, 220u8]
+
+        let right_cursor = fb.width - pad_x
+
+        // Right-to-left: BLM, RFL, SHD (displays left-to-right as SHD RFL BLM).
+        let blm_x = right_cursor - pill_w
+        if info.bloom_on {
+            draw_pill(
+                mut fb,
+                blm_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                "BLM",
+                [28u8, 102u8, 108u8, 225u8],
+                [104u8, 238u8, 222u8, 235u8],
+                [220u8, 255u8, 250u8, 255u8],
+            )
+        } else {
+            draw_pill(mut fb, blm_x, pill_y, pill_w, pill_h, "BLM", off_bg, off_border, off_fg)
+        }
+        right_cursor = blm_x
+
+        let rfl_x = right_cursor - pill_gap - pill_w
+        if info.reflections_on {
+            draw_pill(
+                mut fb,
+                rfl_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                "RFL",
+                [22u8, 86u8, 114u8, 225u8],
+                [76u8, 212u8, 250u8, 235u8],
+                [210u8, 248u8, 255u8, 255u8],
+            )
+        } else {
+            draw_pill(mut fb, rfl_x, pill_y, pill_w, pill_h, "RFL", off_bg, off_border, off_fg)
+        }
+        right_cursor = rfl_x
+
+        let shd_x = right_cursor - pill_gap - pill_w
+        if info.shadows_on {
+            draw_pill(
+                mut fb,
+                shd_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                "SHD",
+                [24u8, 96u8, 76u8, 225u8],
+                [72u8, 232u8, 172u8, 235u8],
+                [210u8, 255u8, 235u8, 255u8],
+            )
+        } else {
+            draw_pill(mut fb, shd_x, pill_y, pill_w, pill_h, "SHD", off_bg, off_border, off_fg)
+        }
+        right_cursor = shd_x
+
+        let res_str = format_res(fb.width, fb.height)
+        let res_w = text_width(res_str, 1u32)
+        if right_cursor > pad_x + section_gap + res_w + 18u32 {
+            let res_x = right_cursor - section_gap - res_w
+            let res_fg: [u8; 4] = [152u8, 178u8, 204u8, 240u8]
+            draw_text(mut fb, res_x, top_text_y, res_str, res_fg, 1u32)
+            right_cursor = res_x
+        }
+
+        if info.mode_label.len() > 0u64 {
+            let mode_tw = text_width(info.mode_label, 1u32)
+            let mode_pw = if mode_tw < std.u32.MAX - 8u32 { mode_tw + 8u32 } else { mode_tw }
+            if right_cursor > pad_x + section_gap + mode_pw + 18u32 {
+                let mode_x = right_cursor - section_gap - mode_pw
+                draw_pill(
+                    mut fb,
+                    mode_x,
+                    pill_y,
+                    mode_pw,
+                    pill_h,
+                    info.mode_label,
+                    [30u8, 48u8, 76u8, 225u8],
+                    [90u8, 190u8, 240u8, 210u8],
+                    [194u8, 232u8, 255u8, 255u8],
+                )
+                right_cursor = mode_x
+            }
+        }
+
+        let title_max_x = if right_cursor > section_gap { right_cursor - section_gap } else { fb.width }
+        draw_text_clipped(mut fb, pad_x, top_text_y, title_max_x, info.title, title_fg, 1u32)
+    } else if fb.width > pad_x {
+        draw_text_clipped(mut fb, pad_x, top_text_y, fb.width - pad_x, info.title, title_fg, 1u32)
+    }
+
+    // Bottom-right shadow map depth PiP.
+    let show_pip = shadow_size > 0u32 && shadow_depth.len() > 0u64 && fb.width >= 160u32 && fb.height >= 120u32
+    let pip_w = if compact { 48u32 } else { 76u32 }
+    if show_pip {
+        let pip_x = fb.width - pad_x - pip_w
+        let pip_y = fb.height - pad_b - pip_w
+        let pip_label = if compact { "SHADOW" } else { "SHADOW MAP" }
+        draw_depth_pip(mut fb, pip_x, pip_y, pip_w, pip_w, shadow_size, shadow_size, shadow_depth, pip_label)
+    }
+
+    // Bottom-left translucent telemetry panel.
+    let inner_pad = if compact { 4u32 } else { 6u32 }
+    let line_h = if compact { 9u32 } else { 10u32 }
+    let bar_h = if compact { 5u32 } else { 6u32 }
+    let panel_h = inner_pad + 6u32 * line_h + 2u32 + bar_h + inner_pad
+    if fb.width >= 130u32 && fb.height >= top_h + panel_h + pad_b {
+        let frm_val = format_u64(info.frame)
+        let ent_val = format_u64(info.entities)
+        let lgt_val = format_u64(info.lights)
+        let msh_val = format_pair(stats.meshes_drawn, stats.meshes_culled)
+        let tri_val = format_pair(stats.tris_drawn, stats.tris_clipped)
+        let px_val = format_u64(stats.pixels_shaded)
+
+        let max_val_len = max_u64(frm_val.len(), ent_val.len())
+        max_val_len = max_u64(max_val_len, lgt_val.len())
+        max_val_len = max_u64(max_val_len, msh_val.len())
+        max_val_len = max_u64(max_val_len, tri_val.len())
+        max_val_len = max_u64(max_val_len, px_val.len())
+
+        let key_col_w = 24u32
+        let val_w = if max_val_len == 0u64 { 0u32 } else { (max_val_len * 6u64 - 1u64).to_u32() }
+        let desired_w = inner_pad * 2u32 + key_col_w + val_w
+        let min_w = if compact { 112u32 } else { 148u32 }
+        let avail_w = if show_pip {
+            let reserve = pad_x * 2u32 + pip_w + 6u32
+            if fb.width > reserve { fb.width - reserve } else { 0u32 }
+        } else {
+            if fb.width > pad_x * 2u32 { fb.width - pad_x * 2u32 } else { 0u32 }
+        }
+        let panel_w = min_u32(max_u32(desired_w, min_w), avail_w)
+
+        if panel_w >= 48u32 {
+            let panel_x = pad_x
+            let panel_y = fb.height - pad_b - panel_h
+            let panel_bg: [u8; 4] = [12u8, 16u8, 26u8, 200u8]
+            let panel_border: [u8; 4] = [80u8, 148u8, 198u8, 165u8]
+            let key_fg: [u8; 4] = [132u8, 194u8, 232u8, 255u8]
+            let val_fg: [u8; 4] = [234u8, 242u8, 250u8, 255u8]
+
+            draw_rect(mut fb, panel_x, panel_y, panel_w, panel_h, panel_bg)
+            draw_rect(mut fb, panel_x, panel_y, panel_w, 1u32, bar_accent)
+            draw_rect_outline(mut fb, panel_x, panel_y, panel_w, panel_h, panel_border)
+
+            let kx = panel_x + inner_pad
+            let vx = kx + key_col_w
+            let max_tx = panel_x + panel_w - inner_pad
+            let row_y = panel_y + inner_pad
+
+            draw_text_clipped(mut fb, kx, row_y, max_tx, "FRM", key_fg, 1u32)
+            draw_text_clipped(mut fb, vx, row_y, max_tx, frm_val, val_fg, 1u32)
+            row_y += line_h
+
+            draw_text_clipped(mut fb, kx, row_y, max_tx, "ENT", key_fg, 1u32)
+            draw_text_clipped(mut fb, vx, row_y, max_tx, ent_val, val_fg, 1u32)
+            row_y += line_h
+
+            draw_text_clipped(mut fb, kx, row_y, max_tx, "LGT", key_fg, 1u32)
+            draw_text_clipped(mut fb, vx, row_y, max_tx, lgt_val, val_fg, 1u32)
+            row_y += line_h
+
+            draw_text_clipped(mut fb, kx, row_y, max_tx, "MSH", key_fg, 1u32)
+            draw_text_clipped(mut fb, vx, row_y, max_tx, msh_val, val_fg, 1u32)
+            row_y += line_h
+
+            draw_text_clipped(mut fb, kx, row_y, max_tx, "TRI", key_fg, 1u32)
+            draw_text_clipped(mut fb, vx, row_y, max_tx, tri_val, val_fg, 1u32)
+            row_y += line_h
+
+            draw_text_clipped(mut fb, kx, row_y, max_tx, "PX", key_fg, 1u32)
+            draw_text_clipped(mut fb, vx, row_y, max_tx, px_val, val_fg, 1u32)
+            row_y += line_h + 2u32
+
+            let total_px = fb.width.to_u64() * fb.height.to_u64()
+            let cov = if total_px == 0u64 {
+                0.0f32
+            } else {
+                clamp_f32((stats.pixels_shaded.to_f64() / total_px.to_f64()).to_f32(), 0.0f32, 1.0f32)
+            }
+            let bar_w = panel_w - inner_pad * 2u32
+            let cov_bg: [u8; 4] = [24u8, 32u8, 46u8, 220u8]
+            let cov_fill: [u8; 4] = [68u8, 208u8, 186u8, 240u8]
+            draw_bar(mut fb, kx, row_y, bar_w, bar_h, cov, cov_bg, cov_fill)
+        }
+    }
+}

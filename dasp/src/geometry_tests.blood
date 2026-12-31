@@ -1,0 +1,264 @@
+/// Tests for procedural 3D geometry primitives, terrain, transforms, merging, and OBJ loading.
+namespace dasp.geom
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv fn vec3_approx(a: math.Vec3, b: math.Vec3, eps: f32) -> bool {
+    approx_eq(a.x, b.x, eps) && approx_eq(a.y, b.y, eps) && approx_eq(a.z, b.z, eps)
+}
+
+priv fn obj_error_line(src: str) -> u64 {
+    try {
+        let _ = parse_obj(src)?
+        0u64
+    } catch {
+        e => match e {
+            .InvalidObj { line } => line
+            _ => 0u64
+        }
+    }
+}
+
+priv fn expect_unit_normals_and_outward(m: dasp.Mesh, eps: f32) {
+    let v_len = m.vertices.len()
+    for i in 0u64..v_len {
+        let n = m.vertices[i].normal
+        assert approx_eq(n.length(), 1.0, eps)
+        let uv = m.vertices[i].uv
+        assert uv.x >= -eps && uv.x <= 1.0 + eps
+        assert uv.y >= -eps && uv.y <= 1.0 + eps
+    }
+    let tri_count = m.indices.len() / 3u64
+    assert tri_count > 0u64
+    for t in 0u64..tri_count {
+        let base = t * 3u64
+        let v0 = m.vertices[m.indices[base].to_u64()]
+        let v1 = m.vertices[m.indices[base + 1u64].to_u64()]
+        let v2 = m.vertices[m.indices[base + 2u64].to_u64()]
+        let face_n = v1.pos.sub(v0.pos).cross(v2.pos.sub(v0.pos))
+        assert face_n.length_sq() > 1.0e-12
+        let centroid = v0.pos.add(v1.pos).add(v2.pos).scale(1.0 / 3.0)
+        assert face_n.dot(centroid) > 0.0
+        assert face_n.dot(v0.normal) > 0.0
+        assert face_n.dot(v1.normal) > 0.0
+        assert face_n.dot(v2.normal) > 0.0
+    }
+}
+
+test "cube has 24 vertices, 36 indices, exact AABB, and outward CCW winding" {
+    let m = cube(2.0)
+    assert m.vertices.len() == 24u64
+    assert m.indices.len() == 36u64
+    assert vec3_approx(m.bounds.min, math.Vec3.new(-1.0, -1.0, -1.0), 1.0e-6)
+    assert vec3_approx(m.bounds.max, math.Vec3.new(1.0, 1.0, 1.0), 1.0e-6)
+    expect_unit_normals_and_outward(m, 1.0e-5)
+}
+
+test "plane clamps segments, faces +Y, and has CCW winding from above" {
+    let clamped = plane(4.0, 6.0, 0u32, 0u32)
+    assert clamped.vertices.len() == 4u64
+    assert clamped.indices.len() == 6u64
+
+    let m = plane(4.0, 6.0, 4u32, 3u32)
+    assert m.vertices.len() == 20u64
+    assert m.indices.len() == 72u64
+    assert vec3_approx(m.bounds.min, math.Vec3.new(-2.0, 0.0, -3.0), 1.0e-6)
+    assert vec3_approx(m.bounds.max, math.Vec3.new(2.0, 0.0, 3.0), 1.0e-6)
+    for i in 0u64..m.vertices.len() {
+        assert approx_eq(m.vertices[i].pos.y, 0.0, 1.0e-6)
+        assert vec3_approx(m.vertices[i].normal, math.Vec3.Y, 1.0e-6)
+    }
+    let tri_count = m.indices.len() / 3u64
+    for t in 0u64..tri_count {
+        let base = t * 3u64
+        let p0 = m.vertices[m.indices[base].to_u64()].pos
+        let p1 = m.vertices[m.indices[base + 1u64].to_u64()].pos
+        let p2 = m.vertices[m.indices[base + 2u64].to_u64()].pos
+        let fn_vec = p1.sub(p0).cross(p2.sub(p0))
+        assert fn_vec.y > 0.0
+    }
+}
+
+test "uv_sphere clamps resolution and produces outward unit-normal triangles" {
+    let clamped = uv_sphere(1.0, 1u32, 1u32)
+    assert clamped.vertices.len() == 16u64
+    assert clamped.indices.len() == 36u64
+    expect_unit_normals_and_outward(clamped, 1.0e-4)
+
+    let r: f32 = 2.5
+    let m = uv_sphere(r, 8u32, 12u32)
+    assert m.vertices.len() == 117u64
+    assert m.indices.len() == 504u64
+    for i in 0u64..m.vertices.len() {
+        let v = m.vertices[i]
+        assert approx_eq(v.pos.length(), r, 1.0e-4)
+        assert vec3_approx(v.normal, v.pos.scale(1.0 / r), 1.0e-4)
+    }
+    assert vec3_approx(m.bounds.min, math.Vec3.new(-r, -r, -r), 1.0e-4)
+    assert vec3_approx(m.bounds.max, math.Vec3.new(r, r, r), 1.0e-4)
+    expect_unit_normals_and_outward(m, 1.0e-4)
+}
+
+test "cylinder clamps slices, centers vertically, and faces outward" {
+    let clamped = cylinder(1.0, 2.0, 1u32)
+    assert clamped.vertices.len() == 16u64
+    assert clamped.indices.len() == 36u64
+    expect_unit_normals_and_outward(clamped, 1.0e-4)
+
+    let m = cylinder(1.5, 4.0, 16u32)
+    assert m.vertices.len() == 68u64
+    assert m.indices.len() == 192u64
+    assert approx_eq(m.bounds.min.y, -2.0, 1.0e-5)
+    assert approx_eq(m.bounds.max.y, 2.0, 1.0e-5)
+    assert approx_eq(m.bounds.min.x, -1.5, 1.0e-4)
+    assert approx_eq(m.bounds.max.x, 1.5, 1.0e-4)
+    assert approx_eq(m.bounds.min.z, -1.5, 1.0e-4)
+    assert approx_eq(m.bounds.max.z, 1.5, 1.0e-4)
+    expect_unit_normals_and_outward(m, 1.0e-4)
+}
+
+test "terrain is deterministic, varies height, and changes with seed" {
+    let a = terrain(10.0, 10.0, 8u32, 8u32, 2.5, 0.25, 42u32)
+    let b = terrain(10.0, 10.0, 8u32, 8u32, 2.5, 0.25, 42u32)
+    let c = terrain(10.0, 10.0, 8u32, 8u32, 2.5, 0.25, 99u32)
+
+    assert a.vertices.len() == 81u64
+    assert a.indices.len() == 384u64
+    assert a.bounds.max.y > a.bounds.min.y
+    assert a.bounds == b.bounds
+
+    let differs = false
+    for i in 0u64..a.vertices.len() {
+        assert a.vertices[i].pos == b.vertices[i].pos
+        assert a.vertices[i].normal == b.vertices[i].normal
+        assert approx_eq(a.vertices[i].normal.length(), 1.0, 1.0e-4)
+        if !approx_eq(a.vertices[i].pos.y, c.vertices[i].pos.y, 1.0e-6) {
+            differs = true
+        }
+    }
+    assert differs
+}
+
+test "compute_aabb and compute_normals handle empty and degenerate geometry" {
+    let empty_verts: Vec<dasp.Vertex> = []
+    assert compute_aabb(empty_verts.view_of()).is_empty()
+
+    let verts: Vec<dasp.Vertex> = [
+        dasp.Vertex { pos: math.Vec3.new(0.0, 0.0, 0.0), normal: math.Vec3.ZERO, uv: math.Vec2.ZERO }
+        dasp.Vertex { pos: math.Vec3.new(2.0, 0.0, 0.0), normal: math.Vec3.ZERO, uv: math.Vec2.ZERO }
+        dasp.Vertex { pos: math.Vec3.new(4.0, 0.0, 0.0), normal: math.Vec3.ZERO, uv: math.Vec2.ZERO }
+    ]
+    let idxs: Vec<u32> = [0u32, 1u32, 2u32]
+    compute_normals(mut verts, idxs.view_of())
+    for i in 0u64..verts.len() {
+        assert verts[i].normal == math.Vec3.Y
+    }
+}
+
+test "transform_mesh applies inverse-transpose normals and recomputes AABB" {
+    let verts: Vec<dasp.Vertex> = [
+        dasp.Vertex { pos: math.Vec3.new(0.0, 0.0, 0.0), normal: math.Vec3.new(1.0, 1.0, 0.0).normalize_or_zero(), uv: math.Vec2.ZERO }
+        dasp.Vertex { pos: math.Vec3.new(1.0, -1.0, 0.0), normal: math.Vec3.new(1.0, 1.0, 0.0).normalize_or_zero(), uv: math.Vec2.ZERO }
+        dasp.Vertex { pos: math.Vec3.new(0.0, 0.0, 1.0), normal: math.Vec3.new(1.0, 1.0, 0.0).normalize_or_zero(), uv: math.Vec2.ZERO }
+    ]
+    let idxs: Vec<u32> = [0u32, 1u32, 2u32]
+    let tri_bounds = compute_aabb(verts.view_of())
+    let tri = dasp.Mesh { vertices: verts, indices: idxs, bounds: tri_bounds }
+
+    let mat = math.Mat4.from_scale_rotation_translation(
+        math.Vec3.new(2.0, 0.5, 1.0),
+        math.Quat.IDENTITY,
+        math.Vec3.new(3.0, -2.0, 5.0),
+    )
+    let out = transform_mesh(tri, mat)
+    let e01 = out.vertices[1].pos.sub(out.vertices[0].pos)
+    let e02 = out.vertices[2].pos.sub(out.vertices[0].pos)
+    let n = out.vertices[0].normal
+    assert approx_eq(n.length(), 1.0, 1.0e-5)
+    assert approx_eq(n.dot(e01), 0.0, 1.0e-5)
+    assert approx_eq(n.dot(e02), 0.0, 1.0e-5)
+    assert vec3_approx(out.vertices[0].pos, math.Vec3.new(3.0, -2.0, 5.0), 1.0e-5)
+    assert vec3_approx(out.bounds.min, math.Vec3.new(3.0, -2.5, 5.0), 1.0e-5)
+    assert vec3_approx(out.bounds.max, math.Vec3.new(5.0, -2.0, 6.0), 1.0e-5)
+}
+
+test "merge_meshes concatenates geometry, offsets indices, and updates bounds" {
+    let a = cube(2.0)
+    let b = transform_mesh(cube(2.0), math.Mat4.from_translation(math.Vec3.new(4.0, 0.0, 0.0)))
+    let merged = merge_meshes(a, b)
+    assert merged.vertices.len() == 48u64
+    assert merged.indices.len() == 72u64
+    assert merged.indices[36] == b.indices[0] + 24u32
+    assert vec3_approx(merged.bounds.min, math.Vec3.new(-1.0, -1.0, -1.0), 1.0e-5)
+    assert vec3_approx(merged.bounds.max, math.Vec3.new(5.0, 1.0, 1.0), 1.0e-5)
+}
+
+test "parse_obj handles triangles, attributes, extra spaces, and ignored directives" {
+    let src = "# test tri\nmtllib box.mtl\no Tri\ng Group\ns 1\nusemtl Mat\nv   0.0   0.0  0.0\r\nv 1.0  0.0 0.0\nv 0.0 1.0 0.0\nvt 0.0 0.0\nvt 1.0 0.0\nvt 0.0 1.0\nvn 0.0 0.0 1.0\nf 1/1/1 2/2/1 3/3/1\n"
+    let m = try {
+        parse_obj(src)?
+    } catch {
+        _ => { assert false; return }
+    }
+    assert m.vertices.len() == 3u64
+    assert m.indices.len() == 3u64
+    assert vec3_approx(m.vertices[0].normal, math.Vec3.Z, 1.0e-5)
+    assert approx_eq(m.vertices[1].uv.x, 1.0, 1.0e-5)
+    assert vec3_approx(m.bounds.max, math.Vec3.new(1.0, 1.0, 0.0), 1.0e-5)
+}
+
+test "parse_obj triangulates quads, resolves negative indices, and computes smooth normals" {
+    let quad_src = "v 0 0 0\nv 1 0 0\nv 1 0 -1\nv 0 0 -1\nf -4 -3 -2 -1\n"
+    let quad = try {
+        parse_obj(quad_src)?
+    } catch {
+        _ => { assert false; return }
+    }
+    assert quad.vertices.len() == 4u64
+    assert quad.indices.len() == 6u64
+    for i in 0u64..4u64 {
+        assert vec3_approx(quad.vertices[i].normal, math.Vec3.Y, 1.0e-5)
+    }
+
+    // Two orthogonal faces sharing edge (0,0,0)-(0,1,0) with no vn produce averaged smooth normals.
+    let corner_src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 -1\nf 1 2 3\nf 1 4 3\n"
+    let corner = try {
+        parse_obj(corner_src)?
+    } catch {
+        _ => { assert false; return }
+    }
+    let expected = math.Vec3.new(1.0, 0.0, 1.0).normalize_or_zero()
+    assert vec3_approx(corner.vertices[0].normal, expected, 1.0e-5)
+    assert vec3_approx(corner.vertices[2].normal, expected, 1.0e-5)
+
+    // v//vn syntax with negative normal index
+    let vn_src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 -1\nf 1//-1 2//-1 3//-1\n"
+    let vn_mesh = try {
+        parse_obj(vn_src)?
+    } catch {
+        _ => { assert false; return }
+    }
+    assert vec3_approx(vn_mesh.vertices[0].normal, math.Vec3.NEG_Z, 1.0e-5)
+
+    let empty = try {
+        parse_obj("# only comment\n\n")?
+    } catch {
+        _ => { assert false; return }
+    }
+    assert empty.vertices.len() == 0u64
+    assert empty.bounds.is_empty()
+}
+
+test "parse_obj reports 1-based line numbers on malformed inputs" {
+    assert obj_error_line("v 0 0 0\nv 1 bad 0\nv 0 1 0\n") == 2u64
+    assert obj_error_line("# header\n\nv 1 2\n") == 3u64
+    assert obj_error_line("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2\n") == 4u64
+    assert obj_error_line("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 9\n") == 4u64
+    assert obj_error_line("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -4 1 2\n") == 4u64
+    assert obj_error_line("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n") == 4u64
+    assert obj_error_line("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1// 2// 3//\n") == 4u64
+    assert obj_error_line("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1/ 2/ 3/\n") == 4u64
+    assert obj_error_line("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1/1/1/1 2 3\n") == 4u64
+}

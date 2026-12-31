@@ -1,0 +1,13 @@
+Package {
+    name: "dasp_demo"
+    src: "src"
+    entry: "dasp_demo.main"
+    caps: [.Fs, .Stdio, .Clock, .Env]
+    deps: [
+        Dep { name: "dasp" }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "gpu", source: .Blood }
+    ]
+}

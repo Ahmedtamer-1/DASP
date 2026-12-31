@@ -1,0 +1,291 @@
+/// Tests for the in-framebuffer studio GUI primitives, bitmap font, depth PiP, and HUD.
+namespace dasp.gui
+
+priv fn count_diff_pixels(a: dasp.raster.Framebuffer, b: dasp.raster.Framebuffer, x0: u32, y0: u32, x1: u32, y1: u32) -> u64 {
+    let diff = 0u64
+    let ex = if x1 < a.width { x1 } else { a.width }
+    let ey = if y1 < a.height { y1 } else { a.height }
+    for y in y0..ey {
+        for x in x0..ex {
+            if a.get_pixel(x, y) != b.get_pixel(x, y) {
+                diff += 1u64
+            }
+        }
+    }
+    diff
+}
+
+priv fn count_changed_from(fb: dasp.raster.Framebuffer, base: [u8; 4], x0: u32, y0: u32, x1: u32, y1: u32) -> u64 {
+    let count = 0u64
+    let ex = if x1 < fb.width { x1 } else { fb.width }
+    let ey = if y1 < fb.height { y1 } else { fb.height }
+    for y in y0..ey {
+        for x in x0..ex {
+            if fb.get_pixel(x, y) != base {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+test "blend_pixel handles alpha 0 255 128 and oob" {
+    let fb = dasp.raster.Framebuffer.new(8u32, 8u32)?
+    let dst: [u8; 4] = [20u8, 100u8, 200u8, 255u8]
+    fb.set_pixel(1u32, 1u32, dst)
+    fb.set_pixel(2u32, 1u32, dst)
+    fb.set_pixel(3u32, 1u32, dst)
+
+    // Alpha 0 is a no-op.
+    blend_pixel(mut fb, 1u32, 1u32, [255u8, 0u8, 0u8, 0u8])
+    assert fb.get_pixel(1u32, 1u32) == dst
+
+    // Alpha 255 writes directly.
+    let opaque: [u8; 4] = [12u8, 34u8, 56u8, 255u8]
+    blend_pixel(mut fb, 2u32, 1u32, opaque)
+    assert fb.get_pixel(2u32, 1u32) == opaque
+
+    // Alpha 128 Porter-Duff over: (src * 128 + dst * 127 + 127) / 255, alpha preserved at 255.
+    let semi: [u8; 4] = [220u8, 100u8, 0u8, 128u8]
+    blend_pixel(mut fb, 3u32, 1u32, semi)
+    let p = fb.get_pixel(3u32, 1u32)
+    let exp_r = ((220u32 * 128u32 + 20u32 * 127u32 + 127u32) / 255u32).to_u8()
+    let exp_g = ((100u32 * 128u32 + 100u32 * 127u32 + 127u32) / 255u32).to_u8()
+    let exp_b = ((0u32 * 128u32 + 200u32 * 127u32 + 127u32) / 255u32).to_u8()
+    assert p == [exp_r, exp_g, exp_b, 255u8]
+
+    // Out-of-bounds calls do not trap or corrupt neighbors.
+    blend_pixel(mut fb, 8u32, 0u32, [255u8, 255u8, 255u8, 255u8])
+    blend_pixel(mut fb, 0u32, 8u32, [255u8, 255u8, 255u8, 255u8])
+    blend_pixel(mut fb, std.u32.MAX, std.u32.MAX, [255u8, 255u8, 255u8, 255u8])
+    assert fb.get_pixel(0u32, 0u32) == [0u8; 4]
+    assert fb.get_pixel(1u32, 1u32) == dst
+}
+
+test "draw_rect and draw_rect_outline clamp overflow and avoid corner double blend" {
+    let fb = dasp.raster.Framebuffer.new(12u32, 12u32)?
+    let bg: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+    fb.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+
+    // Translucent outline: corners must match edges exactly (no double blend).
+    let edge: [u8; 4] = [255u8, 0u8, 0u8, 128u8]
+    draw_rect_outline(mut fb, 2u32, 2u32, 5u32, 5u32, edge)
+    let corner = fb.get_pixel(2u32, 2u32)
+    let top_mid = fb.get_pixel(4u32, 2u32)
+    let left_mid = fb.get_pixel(2u32, 4u32)
+    let br_corner = fb.get_pixel(6u32, 6u32)
+    assert corner == top_mid
+    assert corner == left_mid
+    assert corner == br_corner
+    assert fb.get_pixel(4u32, 4u32) == bg
+
+    // Degenerate 1x1 outline blends once.
+    draw_rect_outline(mut fb, 9u32, 9u32, 1u32, 1u32, edge)
+    assert fb.get_pixel(9u32, 9u32) == corner
+
+    // Zero-sized rect and outline are no-ops.
+    draw_rect(mut fb, 1u32, 1u32, 0u32, 4u32, [0u8, 255u8, 0u8, 255u8])
+    draw_rect(mut fb, 1u32, 1u32, 4u32, 0u32, [0u8, 255u8, 0u8, 255u8])
+    draw_rect_outline(mut fb, 1u32, 1u32, 0u32, 4u32, [0u8, 255u8, 0u8, 255u8])
+    assert fb.get_pixel(1u32, 1u32) == bg
+
+    // Overflow sizes near u32.MAX clamp safely without wrapping or false far borders.
+    let fill_blue: [u8; 4] = [0u8, 0u8, 255u8, 255u8]
+    draw_rect(mut fb, 10u32, 10u32, std.u32.MAX, std.u32.MAX, fill_blue)
+    assert fb.get_pixel(10u32, 10u32) == fill_blue
+    assert fb.get_pixel(11u32, 11u32) == fill_blue
+    assert fb.get_pixel(9u32, 10u32) == bg
+
+    let green: [u8; 4] = [0u8, 255u8, 0u8, 255u8]
+    draw_rect_outline(mut fb, 8u32, 1u32, std.u32.MAX, std.u32.MAX, green)
+    assert fb.get_pixel(8u32, 1u32) == green
+    assert fb.get_pixel(11u32, 1u32) == green
+    assert fb.get_pixel(8u32, 6u32) == green
+    assert fb.get_pixel(11u32, 6u32) == bg
+    assert fb.get_pixel(10u32, 11u32) == fill_blue
+
+    // Starting at u32.MAX is a clean no-op.
+    draw_rect(mut fb, std.u32.MAX, std.u32.MAX, 10u32, 10u32, green)
+    draw_rect_outline(mut fb, std.u32.MAX, 0u32, std.u32.MAX, std.u32.MAX, green)
+}
+
+test "draw_bar clamps negative nan inf and above one" {
+    let fb = dasp.raster.Framebuffer.new(28u32, 40u32)?
+    fb.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let bg: [u8; 4] = [10u8, 20u8, 30u8, 255u8]
+    let fill: [u8; 4] = [40u8, 220u8, 160u8, 255u8]
+
+    // Negative -> 0% filled (interior row matches bg).
+    draw_bar(mut fb, 2u32, 2u32, 20u32, 5u32, -0.5f32, bg, fill)
+    assert fb.get_pixel(3u32, 4u32) == bg
+    assert fb.get_pixel(20u32, 4u32) == bg
+
+    // NaN -> 0% filled.
+    draw_bar(mut fb, 2u32, 9u32, 20u32, 5u32, std.f32.NAN, bg, fill)
+    assert fb.get_pixel(3u32, 11u32) == bg
+
+    // 50% -> left half filled, right half bg.
+    draw_bar(mut fb, 2u32, 16u32, 20u32, 5u32, 0.5f32, bg, fill)
+    assert fb.get_pixel(4u32, 18u32) == fill
+    assert fb.get_pixel(11u32, 18u32) == fill
+    assert fb.get_pixel(12u32, 18u32) == bg
+    assert fb.get_pixel(20u32, 18u32) == bg
+
+    // > 1.0 -> 100% filled.
+    draw_bar(mut fb, 2u32, 23u32, 20u32, 5u32, 2.5f32, bg, fill)
+    assert fb.get_pixel(3u32, 25u32) == fill
+    assert fb.get_pixel(20u32, 25u32) == fill
+
+    // +Inf -> 100% filled, -Inf -> 0% filled.
+    draw_bar(mut fb, 2u32, 30u32, 20u32, 5u32, std.f32.INFINITY, bg, fill)
+    assert fb.get_pixel(20u32, 32u32) == fill
+    draw_bar(mut fb, 2u32, 30u32, 20u32, 5u32, -std.f32.INFINITY, bg, fill)
+    assert fb.get_pixel(3u32, 32u32) == bg
+
+    // Thin outline was drawn around the bar.
+    assert fb.get_pixel(2u32, 2u32) != bg
+    assert fb.get_pixel(21u32, 6u32) != bg
+
+    // Zero or overflow dims do not trap.
+    draw_bar(mut fb, 2u32, 2u32, 0u32, 5u32, 0.5f32, bg, fill)
+    draw_bar(mut fb, std.u32.MAX, 2u32, std.u32.MAX, 5u32, 0.5f32, bg, fill)
+}
+
+test "draw_text renders glyphs maps lowercase handles scale zero and newline" {
+    let base: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+    let white: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+
+    let fb_upper = dasp.raster.Framebuffer.new(180u32, 48u32)?
+    let fb_lower = dasp.raster.Framebuffer.new(180u32, 48u32)?
+    fb_upper.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    fb_lower.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+
+    draw_text(mut fb_upper, 2u32, 2u32, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", white, 1u32)
+    draw_text(mut fb_lower, 2u32, 2u32, "abcdefghijklmnopqrstuvwxyz", white, 1u32)
+    assert count_changed_from(fb_upper, base, 0u32, 0u32, 180u32, 12u32) > 100u64
+    assert count_diff_pixels(fb_upper, fb_lower, 0u32, 0u32, 180u32, 12u32) == 0u64
+
+    // Digits and punctuation render pixels on separate lines.
+    draw_text(mut fb_upper, 2u32, 14u32, "0123456789\n:./-_=(),%+|!#", white, 1u32)
+    assert count_changed_from(fb_upper, base, 0u32, 14u32, 80u32, 21u32) > 40u64
+    assert count_changed_from(fb_upper, base, 0u32, 23u32, 90u32, 30u32) > 25u64
+
+    // Space and unknown characters produce blank advance only.
+    let fb_blank = dasp.raster.Framebuffer.new(40u32, 16u32)?
+    fb_blank.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    draw_text(mut fb_blank, 2u32, 2u32, " ~`", white, 1u32)
+    assert count_changed_from(fb_blank, base, 0u32, 0u32, 40u32, 16u32) == 0u64
+
+    // scale == 0 behaves identically to scale == 1.
+    let fb_s0 = dasp.raster.Framebuffer.new(32u32, 16u32)?
+    let fb_s1 = dasp.raster.Framebuffer.new(32u32, 16u32)?
+    fb_s0.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    fb_s1.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    draw_text(mut fb_s0, 2u32, 2u32, "A1", white, 0u32)
+    draw_text(mut fb_s1, 2u32, 2u32, "A1", white, 1u32)
+    assert count_changed_from(fb_s0, base, 0u32, 0u32, 32u32, 16u32) > 0u64
+    assert count_diff_pixels(fb_s0, fb_s1, 0u32, 0u32, 32u32, 16u32) == 0u64
+}
+
+test "draw_depth_pip renders depth ramp and handles empty or small inputs" {
+    let fb = dasp.raster.Framebuffer.new(96u32, 96u32)?
+    fb.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+
+    let depth: Vec<f32> = [
+        0.15f32, 0.15f32, 0.85f32, 1.0f32,
+        0.15f32, 0.45f32, 0.85f32, 1.0f32,
+        0.45f32, 0.45f32, 0.85f32, std.f32.NAN,
+        0.85f32, 0.85f32, 1.0f32, 1.0f32,
+    ]
+    draw_depth_pip(mut fb, 8u32, 8u32, 60u32, 60u32, 4u32, 4u32, depth.view_of(), "SHADOW")
+
+    // Near pixel (top-left of inner image) is warmer/brighter gold than far pixel (right edge).
+    let near_px = fb.get_pixel(12u32, 24u32)
+    let far_px = fb.get_pixel(64u32, 24u32)
+    let border_px = fb.get_pixel(8u32, 8u32)
+    assert near_px[0] > far_px[0]
+    assert near_px[1] > far_px[1]
+    assert border_px != [0u8, 0u8, 0u8, 255u8]
+
+    // Header label drew pixels inside top strip over the blended header background.
+    let header_bg_blended = fb.get_pixel(64u32, 13u32)
+    assert count_changed_from(fb, header_bg_blended, 11u32, 10u32, 50u32, 17u32) > 15u64
+
+    // Empty depth buffer and zero/tiny sizes do not trap.
+    let empty: Vec<f32> = []
+    draw_depth_pip(mut fb, 70u32, 8u32, 20u32, 20u32, 0u32, 0u32, empty.view_of(), "EMPTY")
+    draw_depth_pip(mut fb, 70u32, 32u32, 20u32, 20u32, 4u32, 4u32, empty.view_of(), "ZERO")
+    draw_depth_pip(mut fb, 70u32, 56u32, 2u32, 2u32, 4u32, 4u32, depth.view_of(), "TINY")
+    draw_depth_pip(mut fb, std.u32.MAX, 0u32, 40u32, 40u32, 4u32, 4u32, depth.view_of(), "OOB")
+    assert fb.get_pixel(70u32, 8u32) != [0u8, 0u8, 0u8, 255u8]
+}
+
+test "draw_studio_hud renders cleanly at 320x180 and 640x360" {
+    let stats = dasp.raster.RenderStats {
+        meshes_drawn: 12u64,
+        meshes_culled: 4u64,
+        tris_input: 1800u64,
+        tris_clipped: 120u64,
+        tris_drawn: 980u64,
+        pixels_shaded: 42000u64,
+    }
+    let shadow = std.Vec.filled<f32>(256u64, 1.0f32)
+    let sv = shadow.view_of_mut()
+    for y in 4u64..12u64 {
+        for x in 4u64..12u64 {
+            sv[y * 16u64 + x] = 0.2f32 + (x.to_f32() + y.to_f32()) * 0.025f32
+        }
+    }
+
+    let info_on = HudInfo {
+        title: "DASP STUDIO",
+        mode_label: "PBR",
+        frame: 42u64,
+        entities: 18u64,
+        lights: 3u64,
+        shadows_on: true,
+        reflections_on: true,
+        bloom_on: true,
+    }
+    let info_off = HudInfo {
+        title: "DASP STUDIO",
+        mode_label: "PBR",
+        frame: 42u64,
+        entities: 18u64,
+        lights: 3u64,
+        shadows_on: false,
+        reflections_on: false,
+        bloom_on: false,
+    }
+
+    let base: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+
+    // 320x180 layout.
+    let fb_sm = dasp.raster.Framebuffer.new(320u32, 180u32)?
+    fb_sm.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    draw_studio_hud(mut fb_sm, stats, info_on, 16u32, shadow.view_of())
+    assert count_changed_from(fb_sm, base, 0u32, 0u32, 320u32, 16u32) > 4000u64
+    assert count_changed_from(fb_sm, base, 5u32, 106u32, 117u32, 175u32) > 5000u64
+    assert count_changed_from(fb_sm, base, 267u32, 127u32, 315u32, 175u32) > 1500u64
+    // Center viewport remains unobstructed.
+    assert fb_sm.get_pixel(160u32, 90u32) == base
+
+    // 640x360 layout and ON/OFF pill visual difference.
+    let fb_lg_on = dasp.raster.Framebuffer.new(640u32, 360u32)?
+    let fb_lg_off = dasp.raster.Framebuffer.new(640u32, 360u32)?
+    fb_lg_on.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    fb_lg_off.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    draw_studio_hud(mut fb_lg_on, stats, info_on, 16u32, shadow.view_of())
+    draw_studio_hud(mut fb_lg_off, stats, info_off, 16u32, shadow.view_of())
+    assert count_changed_from(fb_lg_on, base, 0u32, 0u32, 640u32, 18u32) > 9000u64
+    assert count_changed_from(fb_lg_on, base, 8u32, 272u32, 160u32, 352u32) > 8000u64
+    assert count_changed_from(fb_lg_on, base, 556u32, 276u32, 632u32, 352u32) > 4000u64
+    assert fb_lg_on.get_pixel(320u32, 180u32) == base
+    assert count_diff_pixels(fb_lg_on, fb_lg_off, 540u32, 0u32, 640u32, 18u32) > 200u64
+
+    // Small viewports skip pills and PiP safely without trapping.
+    let fb_tiny = dasp.raster.Framebuffer.new(120u32, 64u32)?
+    fb_tiny.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    draw_studio_hud(mut fb_tiny, stats, info_on, 16u32, shadow.view_of())
+    assert count_changed_from(fb_tiny, base, 0u32, 0u32, 120u32, 16u32) > 1000u64
+}

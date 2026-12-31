@@ -1,0 +1,632 @@
+/// DASP 3D Studio Showcase Demo:
+/// Golden-hour PBR scene with atmospheric sky & clouds, 3x3 PCF soft shadows,
+/// planar obsidian mirror pool + metallic sphere reflections, emissive cyan beacon
+/// with HDR bloom, ACES filmic tonemapping, in-engine studio HUD + shadow map PiP,
+/// CLI mode/resolution flags, and full multi-format export suite.
+namespace dasp_demo
+
+priv const DEFAULT_WIDTH: u32 = 640u32
+priv const DEFAULT_HEIGHT: u32 = 360u32
+priv const DEMO_DT: f32 = 0.016_666_668
+priv const DEMO_FRAMES: u64 = 52u64
+
+priv struct CliOpts {
+    width: u32 = DEFAULT_WIDTH
+    height: u32 = DEFAULT_HEIGHT
+    mode: dasp.raster.RenderMode = .LitPbr
+    enable_shadows: bool = true
+    enable_reflections: bool = true
+    enable_bloom: bool = true
+    enable_sky: bool = true
+    hud_on_main: bool = false
+    out_dir: str = "out"
+    frames: u64 = DEMO_FRAMES
+    seq_dir: str = ""
+    seq_stride: u64 = 3u64
+}
+
+priv fn parse_mode(s: str) -> Option<dasp.raster.RenderMode> {
+    let low = std.text.ascii_lower_str(s)
+    match low {
+        "lit" => .Some(.LitPbr)
+        "pbr" => .Some(.LitPbr)
+        "albedo" => .Some(.Albedo)
+        "normals" => .Some(.Normals)
+        "depth" => .Some(.Depth)
+        "shadows" => .Some(.Shadows)
+        "reflections" => .Some(.Reflections)
+        "reflect" => .Some(.Reflections)
+        _ => Option<dasp.raster.RenderMode>.None
+    }
+}
+
+priv fn parse_pos_u32(s: str, fallback: u32) -> u32 {
+    let val = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return fallback
+        std.Overflow { .. } => return fallback
+    }
+    if val == 0u64 || val > 4096u64 {
+        fallback
+    } else {
+        val.to_u32()
+    }
+}
+
+priv fn parse_pos_u64(s: str, max_val: u64, fallback: u64) -> u64 {
+    let val = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return fallback
+        std.Overflow { .. } => return fallback
+    }
+    if val == 0u64 {
+        fallback
+    } else if val > max_val {
+        max_val
+    } else {
+        val
+    }
+}
+
+priv fn format_seq_filename(dir: str, index: u64) -> str {
+    let name = std.text.with_capacity(20u64)
+    name.push("frame_")
+    if index < 10u64 {
+        name.push("00")
+    } else if index < 100u64 {
+        name.push("0")
+    }
+    std.text.push_u64(mut name, index)
+    name.push(".png")
+    std.path.join(dir, name)
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliOpts {
+    let opts = CliOpts {}
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--width" && i + 1u64 < n {
+            opts.width = parse_pos_u32(args[i + 1u64], opts.width)
+            i += 2u64
+        } else if a == "--height" && i + 1u64 < n {
+            opts.height = parse_pos_u32(args[i + 1u64], opts.height)
+            i += 2u64
+        } else if a == "--mode" && i + 1u64 < n {
+            if parse_mode(args[i + 1u64]) is .Some(m) {
+                opts.mode = m
+            }
+            i += 2u64
+        } else if a == "--out" && i + 1u64 < n {
+            opts.out_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--frames" && i + 1u64 < n {
+            opts.frames = parse_pos_u64(args[i + 1u64], 600u64, opts.frames)
+            i += 2u64
+        } else if a == "--sequence" && i + 1u64 < n {
+            opts.seq_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--seq-stride" && i + 1u64 < n {
+            opts.seq_stride = parse_pos_u64(args[i + 1u64], 600u64, opts.seq_stride)
+            i += 2u64
+        } else if a == "--no-shadows" {
+            opts.enable_shadows = false
+            i += 1u64
+        } else if a == "--no-reflections" {
+            opts.enable_reflections = false
+            i += 1u64
+        } else if a == "--no-bloom" {
+            opts.enable_bloom = false
+            i += 1u64
+        } else if a == "--no-sky" {
+            opts.enable_sky = false
+            i += 1u64
+        } else if a == "--hud" {
+            opts.hud_on_main = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    opts
+}
+
+priv fn pyramid_obj() -> str {
+    let s = std.text.with_capacity(512u64)
+    s.push("# DASP terracotta pyramid\n")
+    s.push("v -0.95 0.0 0.95\n")
+    s.push("v 0.95 0.0 0.95\n")
+    s.push("v 0.95 0.0 -0.95\n")
+    s.push("v -0.95 0.0 -0.95\n")
+    s.push("v 0.0 2.05 0.0\n")
+    s.push("vt 0.0 0.0\n")
+    s.push("vt 1.0 0.0\n")
+    s.push("vt 0.5 1.0\n")
+    s.push("vt 0.0 1.0\n")
+    s.push("vn 0.0 0.4200 0.9075\n")
+    s.push("vn 0.9075 0.4200 0.0\n")
+    s.push("vn 0.0 0.4200 -0.9075\n")
+    s.push("vn -0.9075 0.4200 0.0\n")
+    s.push("vn 0.0 -1.0 0.0\n")
+    s.push("f 1/1/1 2/2/1 5/3/1\n")
+    s.push("f 2/1/2 3/2/2 5/3/2\n")
+    s.push("f 3/1/3 4/2/3 5/3/3\n")
+    s.push("f 4/1/4 1/2/4 5/3/4\n")
+    s.push("f 4/1/5 3/2/5 2/3/5 1/4/5\n")
+    s
+}
+
+priv fn make_lights(sky: dasp.light.SkyConfig) -> dasp.SceneLights {
+    let sun_dir = sky.sun_dir.normalize_or_zero()
+    let lights: Vec<dasp.Light> = [
+        // Warm low-angle golden-hour key light matching the sky dome sun disc.
+        dasp.Light {
+            kind: .Directional { dir: sun_dir }
+            color: color.Rgb.new(1.0, 0.82, 0.56)
+            intensity: 4.2
+        }
+        // Cool cyan beacon light radiating from the crystal atop the titanium pedestal.
+        dasp.Light {
+            kind: .Point { pos: math.Vec3.new(2.5, 2.25, -0.7), range: 11.0 }
+            color: color.Rgb.new(0.15, 0.85, 1.0)
+            intensity: 8.5
+        }
+        // Subtle warm amber-rose rim bounce light for studio 3-point separation.
+        dasp.Light {
+            kind: .Point { pos: math.Vec3.new(-3.8, 2.2, 2.8), range: 12.0 }
+            color: color.Rgb.new(1.0, 0.46, 0.34)
+            intensity: 4.2
+        }
+    ]
+    dasp.SceneLights {
+        ambient: color.Rgb.new(0.10, 0.12, 0.18)
+        lights
+    }
+}
+
+priv fn mode_name(m: dasp.raster.RenderMode) -> str {
+    match m {
+        .LitPbr => "lit"
+        .Albedo => "albedo"
+        .Normals => "normals"
+        .Depth => "depth"
+        .Shadows => "shadows"
+        .Reflections => "reflections"
+    }
+}
+
+priv fn format_summary(
+    opts: CliOpts,
+    frames: u64,
+    total_contacts: u64,
+    render_stats: dasp.raster.RenderStats,
+    gpu_stats: dasp.gpu_pass.GpuFrameStats,
+    png_bytes: u64,
+    hud_bytes: u64,
+    jpg_bytes: u64,
+    bmp_bytes: u64,
+    obj_bytes: u64,
+    mtl_bytes: u64,
+    json_bytes: u64,
+    wgsl_bytes: u64,
+    html_bytes: u64,
+) -> str {
+    let out = std.text.with_capacity(640u64)
+    out.push("DASP Studio Showcase Summary\n")
+    out.push("  res: ")
+    std.text.push_u64(mut out, opts.width.to_u64())
+    out.push("x")
+    std.text.push_u64(mut out, opts.height.to_u64())
+    out.push("  mode: ")
+    out.push(mode_name(opts.mode))
+    out.push("  frames: ")
+    std.text.push_u64(mut out, frames)
+    out.push("  contacts: ")
+    std.text.push_u64(mut out, total_contacts)
+    out.push("\n")
+    out.push("  features: shadows=")
+    out.push(if opts.enable_shadows { "on" } else { "off" })
+    out.push(" reflections=")
+    out.push(if opts.enable_reflections { "on" } else { "off" })
+    out.push(" bloom=")
+    out.push(if opts.enable_bloom { "on" } else { "off" })
+    out.push(" sky=")
+    out.push(if opts.enable_sky { "on" } else { "off" })
+    out.push("\n")
+    out.push("  meshes: drawn=")
+    std.text.push_u64(mut out, render_stats.meshes_drawn)
+    out.push(" culled=")
+    std.text.push_u64(mut out, render_stats.meshes_culled)
+    out.push("  tris: input=")
+    std.text.push_u64(mut out, render_stats.tris_input)
+    out.push(" clipped=")
+    std.text.push_u64(mut out, render_stats.tris_clipped)
+    out.push(" drawn=")
+    std.text.push_u64(mut out, render_stats.tris_drawn)
+    out.push("  px=")
+    std.text.push_u64(mut out, render_stats.pixels_shaded)
+    out.push("\n")
+    out.push("  gpu: draw_calls=")
+    std.text.push_u64(mut out, gpu_stats.draw_calls)
+    out.push(" indices=")
+    std.text.push_u64(mut out, gpu_stats.indices_submitted)
+    out.push(" vb_bytes=")
+    std.text.push_u64(mut out, gpu_stats.vertex_bytes)
+    out.push(" ib_bytes=")
+    std.text.push_u64(mut out, gpu_stats.index_bytes)
+    out.push("\n")
+    out.push("  exports (")
+    out.push(opts.out_dir)
+    out.push("):\n")
+    out.push("    dasp_frame.png:  ")
+    std.text.push_u64(mut out, png_bytes)
+    out.push(" B\n")
+    out.push("    dasp_hud.png:    ")
+    std.text.push_u64(mut out, hud_bytes)
+    out.push(" B\n")
+    out.push("    dasp_frame.jpg:  ")
+    std.text.push_u64(mut out, jpg_bytes)
+    out.push(" B\n")
+    out.push("    dasp_frame.bmp:  ")
+    std.text.push_u64(mut out, bmp_bytes)
+    out.push(" B\n")
+    out.push("    dasp_scene.obj:  ")
+    std.text.push_u64(mut out, obj_bytes)
+    out.push(" B\n")
+    out.push("    dasp_scene.mtl:  ")
+    std.text.push_u64(mut out, mtl_bytes)
+    out.push(" B\n")
+    out.push("    dasp_scene.json: ")
+    std.text.push_u64(mut out, json_bytes)
+    out.push(" B\n")
+    out.push("    dasp_pbr.wgsl:   ")
+    std.text.push_u64(mut out, wgsl_bytes)
+    out.push(" B\n")
+    out.push("    dasp_studio.html:")
+    std.text.push_u64(mut out, html_bytes)
+    out.push(" B\n")
+    out
+}
+
+priv fn run_demo() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, dasp.engine.Input, gpu.Gpu } fails { dasp.DaspError, image.Error, std.sys.IoError, gpu.Error } {
+    let opts = parse_cli(std.os.args())
+    let sky = dasp.light.SkyConfig.golden_hour()
+    let config = dasp.engine.EngineConfig {
+        width: opts.width
+        height: opts.height
+        fixed_dt: DEMO_DT
+        gravity: math.Vec3.new(0.0, -9.81, 0.0)
+        render: dasp.raster.RenderOptions {
+            clear_color: color.Rgba.new(0.03, 0.05, 0.12, 1.0)
+            backface_cull: true
+            fog_density: 0.012
+            fog_color: color.Rgb.new(0.32, 0.22, 0.18)
+            exposure: 0.96
+            mode: opts.mode
+            enable_shadows: opts.enable_shadows
+            enable_reflections: opts.enable_reflections
+            enable_sky: opts.enable_sky
+            enable_bloom: opts.enable_bloom
+            bloom_threshold: 1.15
+            bloom_strength: 0.36
+            vignette: 0.22
+        }
+        sky
+        shadow_map_size: 384u32
+        shadow_extent: 10.5
+        shadow_focus: math.Vec3.new(0.0, 0.8, -0.5)
+    }
+    let eng = dasp.engine.Engine.new(config)
+    eng.lights = make_lights(eng.config.sky)
+
+    // 1. Dark obsidian mirror pool / platform reflecting sky, beacon, and spheres.
+    let pool_mesh = dasp.geom.plane(12.0, 12.0, 10u32, 10u32)
+    let pool_mesh_id = eng.world.add_mesh(move pool_mesh)
+    let pool_mat_id = eng.world.add_material(dasp.Material {
+        albedo: color.Rgb.new(0.015, 0.022, 0.04)
+        metallic: 0.15
+        roughness: 0.05
+        reflectivity: 0.56
+        bump_strength: 0.0
+    })
+    let pool_ent = eng.world.spawn("obsidian_pool", dasp.Transform3D.identity())
+    let _p1 = eng.world.set_renderable(pool_ent, .Some(dasp.Renderable { mesh: pool_mesh_id, material: pool_mat_id, visible: true, cast_shadow: false }))
+    let _p2 = eng.world.set_body(pool_ent, .Some(dasp.RigidBody.static_body(0.75)))
+    let _p3 = eng.world.set_collider(pool_ent, .Some(dasp.Collider.Plane { normal: math.Vec3.Y, offset: 0.0 }))
+
+    // 2. Procedural terraced perimeter terrain framing the mirror pool.
+    let terrain_mesh = dasp.geom.terrain(28.0, 28.0, 24u32, 24u32, 1.5, 0.12, 42u32)
+    let terrain_mesh_id = eng.world.add_mesh(move terrain_mesh)
+    let terrain_tex = dasp.raster.noise_texture(
+        64u32,
+        6.0,
+        42u32,
+        color.Rgb.new(0.11, 0.13, 0.12),
+        color.Rgb.new(0.32, 0.24, 0.18),
+    )
+    let terrain_tex_id = eng.world.add_texture(move terrain_tex)
+    let terrain_mat_id = eng.world.add_material(dasp.Material {
+        albedo: color.Rgb.new(1.0, 1.0, 1.0)
+        metallic: 0.0
+        roughness: 0.90
+        bump_strength: 0.35
+        texture: .Some(terrain_tex_id)
+    })
+    let terrain_ent = eng.world.spawn("perimeter_terrain", dasp.Transform3D.from_pos(math.Vec3.new(0.0, -0.88, -1.5)))
+    let _t1 = eng.world.set_renderable(terrain_ent, .Some(dasp.Renderable { mesh: terrain_mesh_id, material: terrain_mat_id, visible: true, cast_shadow: true }))
+
+    // 3. Gleaming brushed gold sphere bouncing above the mirror pool.
+    let gold_mesh = dasp.geom.uv_sphere(0.75, 24u32, 36u32)
+    let gold_mesh_id = eng.world.add_mesh(move gold_mesh)
+    let gold_mat_id = eng.world.add_material(dasp.Material.mirror(color.Rgb.new(1.0, 0.78, 0.30), 0.14, 0.65))
+    let gold_ent = eng.world.spawn("gold_sphere", dasp.Transform3D.from_pos(math.Vec3.new(0.35, 3.6, 0.65)))
+    let _g1 = eng.world.set_renderable(gold_ent, .Some(dasp.Renderable { mesh: gold_mesh_id, material: gold_mat_id, visible: true, cast_shadow: true }))
+    let _g2 = eng.world.set_body(gold_ent, .Some(dasp.RigidBody.dynamic(1.0, 0.72)))
+    let _g3 = eng.world.set_collider(gold_ent, .Some(dasp.Collider.Sphere { radius: 0.75 }))
+
+    // 4. Mirror chrome orb reflecting sky, sun, gold sphere, and obsidian floor.
+    let chrome_mesh = dasp.geom.uv_sphere(0.55, 24u32, 36u32)
+    let chrome_mesh_id = eng.world.add_mesh(move chrome_mesh)
+    let chrome_mat_id = eng.world.add_material(dasp.Material.mirror(color.Rgb.new(0.95, 0.96, 0.98), 0.05, 0.95))
+    let chrome_ent = eng.world.spawn("chrome_orb", dasp.Transform3D.from_pos(math.Vec3.new(-0.95, 0.55, 1.55)))
+    let _ch1 = eng.world.set_renderable(chrome_ent, .Some(dasp.Renderable { mesh: chrome_mesh_id, material: chrome_mat_id, visible: true, cast_shadow: true }))
+    let _ch2 = eng.world.set_collider(chrome_ent, .Some(dasp.Collider.Sphere { radius: 0.55 }))
+
+    // 5. Checkerboard cube mounted on a spinning parent pivot (scene hierarchy).
+    let cube_mesh = dasp.geom.cube(1.25)
+    let cube_mesh_id = eng.world.add_mesh(move cube_mesh)
+    let checker_tex = dasp.raster.checker_texture(
+        64u32,
+        8u32,
+        color.Rgb.new(0.95, 0.92, 0.86),
+        color.Rgb.new(0.14, 0.30, 0.62),
+    )
+    let checker_tex_id = eng.world.add_texture(move checker_tex)
+    let cube_mat_id = eng.world.add_material(dasp.Material {
+        albedo: color.Rgb.new(1.0, 1.0, 1.0)
+        metallic: 0.12
+        roughness: 0.30
+        reflectivity: 0.15
+        texture: .Some(checker_tex_id)
+    })
+    let pivot_pos = math.Vec3.new(-2.55, 1.45, -1.0)
+    let cube_offset = math.Vec3.new(0.55, 0.2, 0.0)
+    let pivot_ent = eng.world.spawn("cube_pivot", dasp.Transform3D.from_pos(pivot_pos))
+    let cube_ent = eng.world.spawn("checker_cube", dasp.Transform3D.from_pos(cube_offset))
+    eng.world.set_parent(cube_ent, .Some(pivot_ent))?
+    let _c1 = eng.world.set_renderable(cube_ent, .Some(dasp.Renderable { mesh: cube_mesh_id, material: cube_mat_id, visible: true, cast_shadow: true }))
+
+    // 6. Terracotta Wavefront OBJ pyramid with subtle procedural bump grain.
+    let pyr_mesh = dasp.geom.parse_obj(pyramid_obj())?
+    let pyr_mesh_id = eng.world.add_mesh(move pyr_mesh)
+    let pyr_mat_id = eng.world.add_material(dasp.Material {
+        albedo: color.Rgb.new(0.84, 0.36, 0.22)
+        emissive: color.Rgb.new(0.06, 0.02, 0.01)
+        metallic: 0.06
+        roughness: 0.62
+        bump_strength: 0.25
+    })
+    let pyr_ent = eng.world.spawn("obj_pyramid", dasp.Transform3D.from_pos(math.Vec3.new(1.15, 0.0, -2.55)))
+    let _py1 = eng.world.set_renderable(pyr_ent, .Some(dasp.Renderable { mesh: pyr_mesh_id, material: pyr_mat_id, visible: true, cast_shadow: true }))
+
+    // 7. Brushed titanium pedestal topped by a glowing cyan energy crystal (HDR bloom).
+    let ped_mesh = dasp.geom.cylinder(0.45, 1.8, 28u32)
+    let ped_mesh_id = eng.world.add_mesh(move ped_mesh)
+    let ped_mat_id = eng.world.add_material(dasp.Material.mirror(color.Rgb.new(0.68, 0.72, 0.78), 0.24, 0.35))
+    let ped_ent = eng.world.spawn("titanium_pedestal", dasp.Transform3D.from_pos(math.Vec3.new(2.5, 0.9, -0.7)))
+    let _pd1 = eng.world.set_renderable(ped_ent, .Some(dasp.Renderable { mesh: ped_mesh_id, material: ped_mat_id, visible: true, cast_shadow: true }))
+    let _pd2 = eng.world.set_body(ped_ent, .Some(dasp.RigidBody.static_body(0.4)))
+    let _pd3 = eng.world.set_collider(ped_ent, .Some(dasp.Collider.Box { half_extents: math.Vec3.new(0.45, 0.9, 0.45) }))
+
+    let crystal_mesh = dasp.geom.cube(0.46)
+    let crystal_mesh_id = eng.world.add_mesh(move crystal_mesh)
+    let crystal_mat_id = eng.world.add_material(dasp.Material.emissive_glow(
+        color.Rgb.new(0.20, 0.92, 1.0),
+        color.Rgb.new(0.25, 2.2, 3.0),
+    ))
+    let crystal_ent = eng.world.spawn("energy_crystal", dasp.Transform3D.from_pos(math.Vec3.new(2.5, 2.22, -0.7)))
+    let _cr1 = eng.world.set_renderable(crystal_ent, .Some(dasp.Renderable { mesh: crystal_mesh_id, material: crystal_mat_id, visible: true, cast_shadow: false }))
+
+    let aspect = opts.width.to_f32() / opts.height.to_f32()
+    let orbit = dasp.cam.OrbitController {
+        target: math.Vec3.new(0.0, 0.95, -0.6)
+        yaw: -0.14
+        pitch: 0.14
+        distance: 8.4
+    }
+    eng.camera = orbit.to_camera(52.0, aspect, 0.1, 120.0)
+    eng.world.update_transforms()
+
+    let save_seq = !opts.seq_dir.is_empty()
+    let seq_fb = if save_seq {
+        std.sys.Fs.make_dir_all(opts.seq_dir)?
+        dasp.raster.Framebuffer.new(opts.width, opts.height)?
+    } else {
+        dasp.raster.Framebuffer.new(1u32, 1u32)?
+    }
+    let orbit_step: f32 = if save_seq { 0.018 } else { 0.006 }
+    let seq_index: u64 = 0u64
+
+    let total_contacts: u64 = 0u64
+    let angle: f32 = 0.0
+    for frame_i in 0u64..opts.frames {
+        angle = angle + 0.028
+        let pivot_rot = math.Quat.from_rotation_y(angle)
+        let _pr = eng.world.set_local_transform(pivot_ent, dasp.Transform3D.from_pos_rot(pivot_pos, pivot_rot))
+        let cube_rot = math.Quat.from_rotation_y(-angle * 1.9).mul(math.Quat.from_rotation_x(angle * 0.55))
+        let _crot = eng.world.set_local_transform(cube_ent, dasp.Transform3D.from_pos_rot(cube_offset, cube_rot))
+        let crys_rot = math.Quat.from_rotation_y(angle * 1.8).mul(math.Quat.from_rotation_z(0.62)).mul(math.Quat.from_rotation_x(0.52))
+        let crys_pos = math.Vec3.new(2.5, 2.22 + std.f32.sin(angle * 2.5) * 0.08, -0.7)
+        let _cryr = eng.world.set_local_transform(crystal_ent, dasp.Transform3D.from_pos_rot(crys_pos, crys_rot))
+        orbit.rotate(orbit_step, 0.0)
+        eng.camera = orbit.to_camera(52.0, aspect, 0.1, 120.0)
+        let (_substeps, contacts) = eng.step(DEMO_DT)
+        total_contacts += contacts
+        if save_seq && (frame_i % opts.seq_stride) == 0u64 {
+            let _sr = eng.render_into(mut seq_fb)
+            let seq_png = dasp.export.export_png(seq_fb)?
+            let seq_path = format_seq_filename(opts.seq_dir, seq_index)
+            std.sys.Fs.write(seq_path, seq_png)?
+            seq_index += 1u64
+        }
+    }
+
+    // Main hero frame render.
+    let fb = dasp.raster.Framebuffer.new(opts.width, opts.height)?
+    let render_stats = if opts.hud_on_main {
+        eng.render_with_hud(mut fb, "DASP STUDIO")
+    } else {
+        eng.render_into(mut fb)
+    }
+
+    // Studio HUD + Shadow Map PiP render.
+    let hud_fb = dasp.raster.Framebuffer.new(opts.width, opts.height)?
+    let _hud_stats = eng.render_with_hud(mut hud_fb, "DASP STUDIO")
+
+    std.sys.Fs.make_dir_all(opts.out_dir)?
+
+    let png_bytes = dasp.export.export_png(fb)?
+    let hud_bytes = dasp.export.export_png(hud_fb)?
+    let jpg_bytes = dasp.export.export_jpeg(fb, 90u32)?
+    let bmp_bytes = dasp.export.export_bmp(fb)?
+    let (obj_text, mtl_text) = dasp.export.export_world_obj(eng.world)
+    let scene_json = dasp.export.export_scene_json(eng.world, eng.camera, eng.lights, opts.width, opts.height)
+    let wgsl_text = dasp.export.export_wgsl_shader()
+    let html_text = dasp.export.export_studio_html("DASP 3D Studio", scene_json, obj_text, mtl_text, wgsl_text, png_bytes.view_of())
+
+    let png_len = png_bytes.len()
+    let hud_len = hud_bytes.len()
+    let jpg_len = jpg_bytes.len()
+    let bmp_len = bmp_bytes.len()
+    let obj_len = obj_text.len()
+    let mtl_len = mtl_text.len()
+    let json_len = scene_json.len()
+    let wgsl_len = wgsl_text.len()
+    let html_len = html_text.len()
+
+    std.sys.Fs.write(std.path.join(opts.out_dir, "dasp_frame.png"), png_bytes)?
+    std.sys.Fs.write(std.path.join(opts.out_dir, "dasp_hud.png"), hud_bytes)?
+    std.sys.Fs.write(std.path.join(opts.out_dir, "dasp_frame.jpg"), jpg_bytes)?
+    std.sys.Fs.write(std.path.join(opts.out_dir, "dasp_frame.bmp"), bmp_bytes)?
+    std.sys.write_text(std.path.join(opts.out_dir, "dasp_scene.obj"), obj_text)?
+    std.sys.write_text(std.path.join(opts.out_dir, "dasp_scene.mtl"), mtl_text)?
+    std.sys.write_text(std.path.join(opts.out_dir, "dasp_scene.json"), scene_json)?
+    std.sys.write_text(std.path.join(opts.out_dir, "dasp_pbr.wgsl"), wgsl_text)?
+    std.sys.write_text(std.path.join(opts.out_dir, "dasp_studio.html"), html_text)?
+
+    let gpu_stats = eng.submit_gpu()?
+    let summary = format_summary(
+        opts,
+        eng.frame_index,
+        total_contacts,
+        render_stats,
+        gpu_stats,
+        png_len,
+        hud_len,
+        jpg_len,
+        bmp_len,
+        obj_len,
+        mtl_len,
+        json_len,
+        wgsl_len,
+        html_len,
+    )
+    std.sys.Stdio.write_out(summary)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, dasp.engine.Input.Idle, gpu.Gpu.Sim } {
+        try {
+            run_demo()?
+            0u8
+        } catch {
+            dasp.DaspError.InvalidEntity => {
+                std.sys.Stdio.eprintln("dasp error: invalid entity")
+                1u8
+            }
+            dasp.DaspError.CycleDetected => {
+                std.sys.Stdio.eprintln("dasp error: scene-graph cycle detected")
+                1u8
+            }
+            dasp.DaspError.InvalidMesh => {
+                std.sys.Stdio.eprintln("dasp error: invalid mesh")
+                1u8
+            }
+            dasp.DaspError.InvalidObj { line } => {
+                std.sys.Stdio.eprintln("dasp error: invalid Wavefront OBJ at line $line")
+                1u8
+            }
+            dasp.DaspError.InvalidTexture => {
+                std.sys.Stdio.eprintln("dasp error: invalid texture")
+                1u8
+            }
+            dasp.DaspError.InvalidDimensions => {
+                std.sys.Stdio.eprintln("dasp error: invalid dimensions")
+                1u8
+            }
+            image.Error.Malformed => {
+                std.sys.Stdio.eprintln("image error: malformed image data")
+                1u8
+            }
+            image.Error.Unsupported => {
+                std.sys.Stdio.eprintln("image error: unsupported image format")
+                1u8
+            }
+            image.Error.PixelLimit { w, h } => {
+                std.sys.Stdio.eprintln("image error: pixel limit exceeded (${w}x${h})")
+                1u8
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("io error ($kind): $path")
+                1u8
+            }
+            gpu.Error.NoDevice => {
+                std.sys.Stdio.eprintln("gpu error: no device")
+                1u8
+            }
+            gpu.Error.DeviceLost => {
+                std.sys.Stdio.eprintln("gpu error: device lost")
+                1u8
+            }
+            gpu.Error.OutOfMemory => {
+                std.sys.Stdio.eprintln("gpu error: out of memory")
+                1u8
+            }
+            gpu.Error.InvalidDesc => {
+                std.sys.Stdio.eprintln("gpu error: invalid descriptor")
+                1u8
+            }
+            gpu.Error.InvalidUsage => {
+                std.sys.Stdio.eprintln("gpu error: invalid usage flags")
+                1u8
+            }
+            gpu.Error.OutOfBounds => {
+                std.sys.Stdio.eprintln("gpu error: out of bounds")
+                1u8
+            }
+            gpu.Error.Unaligned => {
+                std.sys.Stdio.eprintln("gpu error: unaligned offset or size")
+                1u8
+            }
+            gpu.Error.InvalidShader => {
+                std.sys.Stdio.eprintln("gpu error: invalid shader")
+                1u8
+            }
+            gpu.Error.InvalidPipeline => {
+                std.sys.Stdio.eprintln("gpu error: invalid pipeline")
+                1u8
+            }
+            gpu.Error.InvalidHandle => {
+                std.sys.Stdio.eprintln("gpu error: invalid handle")
+                1u8
+            }
+            gpu.Error.EncoderFailed => {
+                std.sys.Stdio.eprintln("gpu error: command encoder failed")
+                1u8
+            }
+            gpu.Error.SubmitFailed => {
+                std.sys.Stdio.eprintln("gpu error: queue submit failed")
+                1u8
+            }
+        }
+    }
+}

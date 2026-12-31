@@ -1,0 +1,223 @@
+/// Unit tests for atmospheric sky, IBL, analytic scene reflections, and PCF shadow maps.
+namespace dasp.light
+
+priv fn luminance(c: color.Rgb) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+priv fn is_finite_rgb(c: color.Rgb) -> bool {
+    std.f32.is_finite(c.r) && std.f32.is_finite(c.g) && std.f32.is_finite(c.b)
+}
+
+priv fn make_quad_y(x0: f32, x1: f32, z0: f32, z1: f32, y: f32, reverse_winding: bool) -> dasp.Mesh {
+    let vertices: Vec<dasp.Vertex> = [
+        dasp.Vertex.new(math.Vec3.new(x0, y, z0), math.Vec3.Y, math.Vec2.new(0.0, 0.0)),
+        dasp.Vertex.new(math.Vec3.new(x1, y, z0), math.Vec3.Y, math.Vec2.new(1.0, 0.0)),
+        dasp.Vertex.new(math.Vec3.new(x1, y, z1), math.Vec3.Y, math.Vec2.new(1.0, 1.0)),
+        dasp.Vertex.new(math.Vec3.new(x0, y, z1), math.Vec3.Y, math.Vec2.new(0.0, 1.0)),
+    ]
+    let indices: Vec<u32> = if reverse_winding {
+        [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    } else {
+        [0u32, 2u32, 1u32, 0u32, 3u32, 2u32]
+    }
+    dasp.Mesh { vertices, indices }
+}
+
+test "sky presets distinguish zenith horizon ground and hdr sun disc" {
+    let golden = SkyConfig.golden_hour()
+    let day = SkyConfig.daylight()
+    let night = SkyConfig.studio_night()
+
+    let g_zenith = golden.sample_sky(math.Vec3.Y)
+    let g_horizon = golden.sample_sky(math.Vec3.new(1.0, 0.0, 0.0))
+    let g_ground = golden.sample_sky(math.Vec3.new(0.0, -1.0, 0.0))
+    let g_sun = golden.sample_sky(golden.sun_dir.neg())
+    assert is_finite_rgb(g_zenith) && is_finite_rgb(g_horizon) && is_finite_rgb(g_ground) && is_finite_rgb(g_sun)
+    // Deep cobalt zenith vs warm sunset horizon.
+    assert g_zenith.b > g_zenith.r
+    assert g_horizon.r > g_horizon.b
+    assert luminance(g_sun) > 4.0
+    assert luminance(g_sun) > luminance(g_horizon) * 4.0
+    assert luminance(g_ground) < luminance(g_horizon)
+
+    let d_sun = day.sample_sky(day.sun_dir.neg())
+    let d_zenith = day.sample_sky(math.Vec3.Y)
+    assert is_finite_rgb(d_sun) && is_finite_rgb(d_zenith)
+    assert luminance(d_sun) > 4.0
+    assert d_zenith.b > d_zenith.r
+
+    let n_zenith = night.sample_sky(math.Vec3.Y)
+    let n_sun = night.sample_sky(night.sun_dir.neg())
+    assert is_finite_rgb(n_zenith) && is_finite_rgb(n_sun)
+    assert luminance(n_zenith) < luminance(d_zenith)
+    assert luminance(n_sun) > luminance(n_zenith) * 4.0
+
+    // Degenerate direction falls back safely to +Y.
+    let g_zero = golden.sample_sky(math.Vec3.ZERO)
+    assert is_finite_rgb(g_zero)
+    assert std.f32.abs(g_zero.b - g_zenith.b) < 1e-4
+}
+
+test "sky clouds and ibl roughness falloff" {
+    let sky = SkyConfig.golden_hour()
+    let clear_sky = SkyConfig {
+        zenith: sky.zenith
+        horizon: sky.horizon
+        ground: sky.ground
+        sun_dir: sky.sun_dir
+        sun_color: sky.sun_color
+        sun_intensity: sky.sun_intensity
+        sun_size: sky.sun_size
+        cloud_coverage: 0.0
+        cloud_seed: sky.cloud_seed
+    }
+    let cloud_sky = SkyConfig {
+        zenith: sky.zenith
+        horizon: sky.horizon
+        ground: sky.ground
+        sun_dir: sky.sun_dir
+        sun_color: sky.sun_color
+        sun_intensity: sky.sun_intensity
+        sun_size: sky.sun_size
+        cloud_coverage: 0.65
+        cloud_seed: sky.cloud_seed
+    }
+    let diff_seen = false
+    for i in 0u64..8u64 {
+        let x = (i.to_f32() - 3.5) * 0.45
+        let dir = math.Vec3.new(x, 0.45, -0.65)
+        let a = clear_sky.sample_sky(dir)
+        let b = cloud_sky.sample_sky(dir)
+        if std.f32.abs(a.r - b.r) > 0.005 || std.f32.abs(a.b - b.b) > 0.005 {
+            diff_seen = true
+        }
+    }
+    assert diff_seen
+
+    let up_diff = sky.sample_ibl_diffuse(math.Vec3.Y)
+    let down_diff = sky.sample_ibl_diffuse(math.Vec3.new(0.0, -1.0, 0.0))
+    let horiz_diff = sky.sample_ibl_diffuse(math.Vec3.X)
+    assert is_finite_rgb(up_diff) && is_finite_rgb(down_diff) && is_finite_rgb(horiz_diff)
+    assert up_diff.b > down_diff.b
+    assert luminance(horiz_diff) > luminance(down_diff)
+
+    let to_sun = sky.sun_dir.neg().normalize_or_zero()
+    let spec_smooth = sky.sample_ibl_specular(to_sun, 0.0)
+    let spec_mid = sky.sample_ibl_specular(to_sun, 0.5)
+    let spec_rough = sky.sample_ibl_specular(to_sun, 0.95)
+    assert is_finite_rgb(spec_smooth) && is_finite_rgb(spec_mid) && is_finite_rgb(spec_rough)
+    assert luminance(spec_smooth) > luminance(spec_mid)
+    assert luminance(spec_mid) > luminance(spec_rough)
+}
+
+test "reflection scene traces sphere box plane checker skip_tag and miss" {
+    let sky = SkyConfig.golden_hour()
+    let lights = dasp.SceneLights.default_sun()
+    let scene = ReflectionScene.empty()
+    scene.add(Reflector {
+        tag: 1u64
+        shape: .Sphere { center: math.Vec3.new(0.0, 1.0, -4.0), radius: 1.0 }
+        albedo: color.Rgb.new(0.95, 0.1, 0.1)
+        metallic: 0.0
+        roughness: 0.6
+    })
+    scene.add(Reflector {
+        tag: 2u64
+        shape: .Box {
+            bounds: math.Aabb.new(math.Vec3.new(3.0, 0.0, -5.0), math.Vec3.new(5.0, 2.0, -3.0))
+        }
+        albedo: color.Rgb.new(0.1, 0.95, 0.15)
+        metallic: 0.0
+        roughness: 0.5
+    })
+    scene.add(Reflector {
+        tag: 3u64
+        shape: .Plane { y: 0.0 }
+        albedo: color.Rgb.new(0.9, 0.9, 0.9)
+        metallic: 0.0
+        roughness: 0.8
+        checkered: true
+    })
+    scene.add(Reflector {
+        tag: 4u64
+        shape: .Sphere { center: math.Vec3.new(-4.0, 1.0, -4.0), radius: 0.8 }
+        albedo: color.Rgb.new(0.0, 0.0, 0.0)
+        emissive: color.Rgb.new(0.0, 2.5, 0.0)
+    })
+
+    // Hit red sphere.
+    let origin = math.Vec3.new(0.0, 1.0, 0.0)
+    let hit_sphere = scene.trace(origin, math.Vec3.new(0.0, 0.0, -1.0), 0u64, sky, lights, 0.0)
+    assert hit_sphere.r > hit_sphere.g * 2.0 && hit_sphere.r > hit_sphere.b * 2.0
+
+    // Skip red sphere -> misses to sky IBL.
+    let skipped = scene.trace(origin, math.Vec3.new(0.0, 0.0, -1.0), 1u64, sky, lights, 0.0)
+    let expected_sky = sky.sample_ibl_specular(math.Vec3.new(0.0, 0.0, -1.0), 0.0)
+    assert std.f32.abs(skipped.r - expected_sky.r) < 1e-4
+    assert std.f32.abs(skipped.g - expected_sky.g) < 1e-4
+    assert std.f32.abs(skipped.b - expected_sky.b) < 1e-4
+
+    // Hit green box.
+    let hit_box = scene.trace(math.Vec3.new(4.0, 1.0, 0.0), math.Vec3.new(0.0, 0.0, -1.0), 0u64, sky, lights, 0.0)
+    assert hit_box.g > hit_box.r * 2.0 && hit_box.g > hit_box.b * 2.0
+
+    // Direct miss straight up returns sky IBL.
+    let miss_up = scene.trace(origin, math.Vec3.Y, 0u64, sky, lights, 0.25)
+    let expected_up = sky.sample_ibl_specular(math.Vec3.Y, 0.25)
+    assert std.f32.abs(miss_up.r - expected_up.r) < 1e-4
+    assert std.f32.abs(miss_up.b - expected_up.b) < 1e-4
+
+    // Checkered plane alternates luminance across unit XZ tiles.
+    let tile_a = scene.trace(math.Vec3.new(0.5, 2.0, 0.5), math.Vec3.new(0.0, -1.0, 0.0), 0u64, sky, lights, 0.0)
+    let tile_b = scene.trace(math.Vec3.new(1.5, 2.0, 0.5), math.Vec3.new(0.0, -1.0, 0.0), 0u64, sky, lights, 0.0)
+    assert std.f32.abs(luminance(tile_a) - luminance(tile_b)) > 0.1
+
+    // Smooth reflection of emissive green sphere is brighter than rough reflection blended toward sky.
+    let em_smooth = scene.trace(math.Vec3.new(-4.0, 1.0, 0.0), math.Vec3.new(0.0, 0.0, -1.0), 0u64, sky, lights, 0.0)
+    let em_rough = scene.trace(math.Vec3.new(-4.0, 1.0, 0.0), math.Vec3.new(0.0, 0.0, -1.0), 0u64, sky, lights, 0.9)
+    assert em_smooth.g > 2.0
+    assert em_smooth.g > em_rough.g
+}
+
+test "shadow map rasterize double sided pcf occlusion and clear" {
+    let sun_dir = math.Vec3.new(0.0, -1.0, 0.0)
+    let to_sun = sun_dir.neg()
+    let sm = ShadowMap.for_sun(64u32, sun_dir, math.Vec3.ZERO, 8.0, 0.5, 30.0)
+    assert sm.size == 64u32
+    assert sm.depth.len() == 4096u64
+    assert sm.sample_pcf(math.Vec3.ZERO, math.Vec3.Y, to_sun) > 0.9
+
+    let caster_front = make_quad_y(-2.0, 2.0, -2.0, 2.0, 2.0, false)
+    let caster_back = make_quad_y(3.0, 5.0, -1.5, 1.5, 2.0, true)
+    sm.rasterize_mesh(caster_front, math.Mat4.IDENTITY)
+    sm.rasterize_mesh(caster_back, math.Mat4.IDENTITY)
+
+    // Directly behind front-wound and reverse-wound casters -> occluded.
+    assert sm.sample_pcf(math.Vec3.new(0.0, 0.0, 0.0), math.Vec3.Y, to_sun) < 0.2
+    assert sm.sample_pcf(math.Vec3.new(4.0, 0.0, 0.0), math.Vec3.Y, to_sun) < 0.2
+    // Outside casters or in front of caster -> lit.
+    assert sm.sample_pcf(math.Vec3.new(-5.0, 0.0, 0.0), math.Vec3.Y, to_sun) > 0.9
+    assert sm.sample_pcf(math.Vec3.new(0.0, 3.5, 0.0), math.Vec3.Y, to_sun) > 0.9
+    // Outside shadow frustum -> unoccluded.
+    assert sm.sample_pcf(math.Vec3.new(100.0, 0.0, 100.0), math.Vec3.Y, to_sun) == 1.0
+
+    sm.clear()
+    for d in sm.depth {
+        assert d == 1.0f32
+    }
+    assert sm.sample_pcf(math.Vec3.ZERO, math.Vec3.Y, to_sun) > 0.9
+}
+
+test "shadow map empty and zero size guards" {
+    let empty = ShadowMap.empty()
+    assert empty.size == 0u32 && empty.depth.len() == 0u64
+    assert empty.sample_pcf(math.Vec3.ZERO, math.Vec3.Y, math.Vec3.Y) == 1.0
+
+    let zero = ShadowMap.for_sun(0u32, math.Vec3.new(0.0, -1.0, 0.0), math.Vec3.ZERO, 10.0, 0.1, 20.0)
+    assert zero.size == 0u32 && zero.depth.len() == 0u64
+    let quad = make_quad_y(-1.0, 1.0, -1.0, 1.0, 1.0, false)
+    zero.rasterize_mesh(quad, math.Mat4.IDENTITY)
+    zero.clear()
+    assert zero.sample_pcf(math.Vec3.ZERO, math.Vec3.Y, math.Vec3.Y) == 1.0
+}

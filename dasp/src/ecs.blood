@@ -1,0 +1,383 @@
+/// Generational ECS and hierarchical scene graph for DASP.
+namespace dasp.ecs
+
+priv struct EntitySlot {
+    gen: u32 = 0u32
+    alive: bool = false
+    name: str = ""
+    local: dasp.Transform3D = dasp.Transform3D.identity()
+    world_mat: math.Mat4 = math.Mat4.IDENTITY
+    parent: Option<dasp.EntityId> = .None
+    renderable: Option<dasp.Renderable> = .None
+    body: Option<dasp.RigidBody> = .None
+    collider: Option<dasp.Collider> = .None
+}
+
+pub struct World {
+    priv slots: Vec<EntitySlot>
+    priv free_list: Vec<u32>
+    priv alive_count: u64
+    priv meshes: Vec<dasp.Mesh>
+    priv materials: Vec<dasp.Material>
+    priv textures: Vec<dasp.Texture2D>
+}
+
+priv fn slot_index_if_alive(w: World, id: dasp.EntityId) -> Option<u64> {
+    if !id.is_valid() {
+        return .None
+    }
+    let idx = id.index.to_u64()
+    if idx >= w.slots.len() {
+        return .None
+    }
+    if !w.slots[idx].alive || w.slots[idx].gen != id.gen {
+        return .None
+    }
+    .Some(idx)
+}
+
+pub fn World.new() -> World {
+    World {
+        slots: []
+        free_list: []
+        alive_count: 0u64
+        meshes: []
+        materials: []
+        textures: []
+    }
+}
+
+// --- Asset registries ---
+
+pub fn World.add_mesh(mut w: World, move m: dasp.Mesh) -> dasp.MeshId {
+    let raw = w.meshes.len().to_u32()
+    w.meshes.push(move m)
+    dasp.MeshId { raw }
+}
+
+pub fn World.add_material(mut w: World, m: dasp.Material) -> dasp.MaterialId {
+    let raw = w.materials.len().to_u32()
+    w.materials.push(m)
+    dasp.MaterialId { raw }
+}
+
+pub fn World.add_texture(mut w: World, move t: dasp.Texture2D) -> dasp.TextureId {
+    let raw = w.textures.len().to_u32()
+    w.textures.push(move t)
+    dasp.TextureId { raw }
+}
+
+pub fn World.mesh_view(w: World, id: dasp.MeshId) -> Option<view dasp.Mesh> {
+    w.meshes.get_view(id.raw.to_u64())
+}
+
+pub fn World.material(w: World, id: dasp.MaterialId) -> Option<dasp.Material> {
+    let idx = id.raw.to_u64()
+    if idx >= w.materials.len() {
+        return .None
+    }
+    .Some(w.materials[idx])
+}
+
+pub fn World.texture_view(w: World, id: dasp.TextureId) -> Option<view dasp.Texture2D> {
+    w.textures.get_view(id.raw.to_u64())
+}
+
+pub fn World.mesh_count(w: World) -> u64 {
+    w.meshes.len()
+}
+
+pub fn World.material_count(w: World) -> u64 {
+    w.materials.len()
+}
+
+pub fn World.texture_count(w: World) -> u64 {
+    w.textures.len()
+}
+
+// --- Entity lifecycle ---
+
+pub fn World.spawn(mut w: World, name: str, local: dasp.Transform3D) -> dasp.EntityId {
+    let world_mat = local.to_mat4()
+    let flen = w.free_list.len()
+    if flen > 0u64 {
+        let last = flen - 1u64
+        let reuse_idx = w.free_list[last]
+        w.free_list.truncate(last)
+        let slot_i = reuse_idx.to_u64()
+        let gen = w.slots[slot_i].gen
+        w.slots[slot_i].alive = true
+        w.slots[slot_i].name = name.clone()
+        w.slots[slot_i].local = local
+        w.slots[slot_i].world_mat = world_mat
+        w.slots[slot_i].parent = .None
+        w.slots[slot_i].renderable = .None
+        w.slots[slot_i].body = .None
+        w.slots[slot_i].collider = .None
+        w.alive_count += 1u64
+        return dasp.EntityId { index: reuse_idx, gen }
+    }
+    let idx = w.slots.len().to_u32()
+    w.slots.push(EntitySlot {
+        gen: 0u32
+        alive: true
+        name: name.clone()
+        local
+        world_mat
+        parent: .None
+        renderable: .None
+        body: .None
+        collider: .None
+    })
+    w.alive_count += 1u64
+    dasp.EntityId { index: idx, gen: 0u32 }
+}
+
+pub fn World.despawn(mut w: World, id: dasp.EntityId) -> bool {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return false
+    }
+    let n = w.slots.len()
+    for i in 0u64..n {
+        if w.slots[i].alive {
+            let is_child = match w.slots[i].parent {
+                .Some(p) => p.index == id.index && p.gen == id.gen
+                .None => false
+            }
+            if is_child {
+                w.slots[i].parent = .None
+            }
+        }
+    }
+    let old_gen = w.slots[idx].gen
+    let next_gen = if old_gen == 0xFFFF_FFFFu32 { 0u32 } else { old_gen + 1u32 }
+    w.slots[idx].gen = next_gen
+    w.slots[idx].alive = false
+    w.slots[idx].name = ""
+    w.slots[idx].local = dasp.Transform3D.identity()
+    w.slots[idx].world_mat = math.Mat4.IDENTITY
+    w.slots[idx].parent = .None
+    w.slots[idx].renderable = .None
+    w.slots[idx].body = .None
+    w.slots[idx].collider = .None
+    w.free_list.push(id.index)
+    w.alive_count -= 1u64
+    true
+}
+
+pub fn World.is_alive(w: World, id: dasp.EntityId) -> bool {
+    slot_index_if_alive(w, id).is_some()
+}
+
+pub fn World.entity_count(w: World) -> u64 {
+    w.alive_count
+}
+
+pub fn World.alive_entities(w: World) -> Vec<dasp.EntityId> {
+    let out: Vec<dasp.EntityId> = Vec.with_capacity(w.alive_count)
+    let n = w.slots.len()
+    for i in 0u64..n {
+        if w.slots[i].alive {
+            out.push(dasp.EntityId { index: i.to_u32(), gen: w.slots[i].gen })
+        }
+    }
+    out
+}
+
+// --- Scene graph hierarchy ---
+
+pub fn World.set_parent(mut w: World, child: dasp.EntityId, parent: Option<dasp.EntityId>) fails { dasp.DaspError } {
+    let .Some(child_idx) = slot_index_if_alive(w, child) else {
+        fail .InvalidEntity
+    }
+    if parent is .Some(parent_id) {
+        let .Some(start_parent_idx) = slot_index_if_alive(w, parent_id) else {
+            fail .InvalidEntity
+        }
+        if parent_id.index == child.index && parent_id.gen == child.gen {
+            fail .CycleDetected
+        }
+        let max_steps = w.slots.len()
+        let cur_idx = start_parent_idx
+        let steps: u64 = 0u64
+        while steps <= max_steps {
+            if cur_idx == child_idx {
+                fail .CycleDetected
+            }
+            let next_opt = match w.slots[cur_idx].parent {
+                .Some(next_id) => slot_index_if_alive(w, next_id)
+                .None => Option<u64>.None
+            }
+            if next_opt is .Some(next_idx) {
+                cur_idx = next_idx
+                steps += 1u64
+            } else {
+                break
+            }
+        }
+        if steps > max_steps {
+            fail .CycleDetected
+        }
+    }
+    w.slots[child_idx].parent = parent
+}
+
+pub fn World.parent_of(w: World, id: dasp.EntityId) -> Option<dasp.EntityId> {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return .None
+    }
+    w.slots[idx].parent
+}
+
+pub fn World.update_transforms(mut w: World) {
+    let n = w.slots.len()
+    if n == 0u64 {
+        return
+    }
+    let computed: Vec<bool> = Vec.filled(n, false)
+    let chain: Vec<u64> = []
+    for i in 0u64..n {
+        if w.slots[i].alive && !computed[i] {
+            chain.clear()
+            let cur_idx = i
+            let depth: u64 = 0u64
+            let base_mat = math.Mat4.IDENTITY
+            while depth < n {
+                if computed[cur_idx] {
+                    base_mat = w.slots[cur_idx].world_mat
+                    break
+                }
+                chain.push(cur_idx)
+                let parent_idx_opt = match w.slots[cur_idx].parent {
+                    .Some(pid) => slot_index_if_alive(w, pid)
+                    .None => Option<u64>.None
+                }
+                if parent_idx_opt is .Some(pidx) {
+                    if pidx == cur_idx {
+                        break
+                    }
+                    cur_idx = pidx
+                    depth += 1u64
+                } else {
+                    break
+                }
+            }
+            let acc = base_mat
+            let remaining = chain.len()
+            while remaining > 0u64 {
+                remaining -= 1u64
+                let node_idx = chain[remaining]
+                let local_mat = w.slots[node_idx].local.to_mat4()
+                acc = acc.mul(local_mat)
+                w.slots[node_idx].world_mat = acc
+                computed[node_idx] = true
+            }
+        }
+    }
+}
+
+pub fn World.world_matrix(w: World, id: dasp.EntityId) -> Option<math.Mat4> {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return .None
+    }
+    .Some(w.slots[idx].world_mat)
+}
+
+// --- Component accessors ---
+
+pub fn World.local_transform(w: World, id: dasp.EntityId) -> Option<dasp.Transform3D> {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return .None
+    }
+    .Some(w.slots[idx].local)
+}
+
+pub fn World.set_local_transform(mut w: World, id: dasp.EntityId, t: dasp.Transform3D) -> bool {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return false
+    }
+    w.slots[idx].local = t
+    true
+}
+
+pub fn World.set_renderable(mut w: World, id: dasp.EntityId, r: Option<dasp.Renderable>) -> bool {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return false
+    }
+    w.slots[idx].renderable = r
+    true
+}
+
+pub fn World.renderable(w: World, id: dasp.EntityId) -> Option<dasp.Renderable> {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return .None
+    }
+    w.slots[idx].renderable
+}
+
+pub fn World.set_body(mut w: World, id: dasp.EntityId, b: Option<dasp.RigidBody>) -> bool {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return false
+    }
+    w.slots[idx].body = b
+    true
+}
+
+pub fn World.body(w: World, id: dasp.EntityId) -> Option<dasp.RigidBody> {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return .None
+    }
+    w.slots[idx].body
+}
+
+pub fn World.set_collider(mut w: World, id: dasp.EntityId, c: Option<dasp.Collider>) -> bool {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return false
+    }
+    w.slots[idx].collider = c
+    true
+}
+
+pub fn World.collider(w: World, id: dasp.EntityId) -> Option<dasp.Collider> {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return .None
+    }
+    w.slots[idx].collider
+}
+
+pub fn World.name_of(w: World, id: dasp.EntityId) -> Option<str> {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return .None
+    }
+    .Some(w.slots[idx].name.clone())
+}
+
+// --- Spatial helpers ---
+
+pub fn World.world_aabb(w: World, id: dasp.EntityId) -> Option<math.Aabb> {
+    let .Some(idx) = slot_index_if_alive(w, id) else {
+        return .None
+    }
+    let .Some(ren) = w.slots[idx].renderable else {
+        return .None
+    }
+    let .Some(mesh) = w.meshes.get_view(ren.mesh.raw.to_u64()) else {
+        return .None
+    }
+    if mesh.bounds.is_empty() || !mesh.bounds.is_finite() {
+        return .None
+    }
+    let lo = mesh.bounds.min
+    let hi = mesh.bounds.max
+    let mat = w.slots[idx].world_mat
+    let out = math.Aabb.EMPTY
+    out = out.expand(mat.transform_point3(math.Vec3.new(lo.x, lo.y, lo.z)))
+    out = out.expand(mat.transform_point3(math.Vec3.new(hi.x, lo.y, lo.z)))
+    out = out.expand(mat.transform_point3(math.Vec3.new(lo.x, hi.y, lo.z)))
+    out = out.expand(mat.transform_point3(math.Vec3.new(hi.x, hi.y, lo.z)))
+    out = out.expand(mat.transform_point3(math.Vec3.new(lo.x, lo.y, hi.z)))
+    out = out.expand(mat.transform_point3(math.Vec3.new(hi.x, lo.y, hi.z)))
+    out = out.expand(mat.transform_point3(math.Vec3.new(lo.x, hi.y, hi.z)))
+    out = out.expand(mat.transform_point3(math.Vec3.new(hi.x, hi.y, hi.z)))
+    .Some(out)
+}

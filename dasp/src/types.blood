@@ -1,0 +1,336 @@
+/// Shared core types for the DASP 3D game engine.
+/// Right-handed coordinate system: +X right, +Y up, -Z forward, clip depth [0, 1].
+namespace dasp
+
+@derive(Eq, Copy, Show)
+pub enum DaspError {
+    InvalidEntity
+    CycleDetected
+    InvalidMesh
+    InvalidObj { line: u64 }
+    InvalidTexture
+    InvalidDimensions
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EntityId {
+    pub index: u32
+    pub gen: u32
+}
+
+pub const EntityId.INVALID: EntityId = EntityId { index: 0xFFFF_FFFFu32, gen: 0u32 }
+
+pub fn EntityId.is_valid(id: EntityId) -> bool {
+    id.index != 0xFFFF_FFFFu32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MeshId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MaterialId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TextureId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq)
+pub struct Transform3D {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub scale: math.Vec3 = math.Vec3.ONE
+}
+
+pub fn Transform3D.identity() -> Transform3D {
+    Transform3D {
+        pos: math.Vec3.ZERO
+        rot: math.Quat.IDENTITY
+        scale: math.Vec3.ONE
+    }
+}
+
+pub fn Transform3D.from_pos(pos: math.Vec3) -> Transform3D {
+    Transform3D {
+        pos
+        rot: math.Quat.IDENTITY
+        scale: math.Vec3.ONE
+    }
+}
+
+pub fn Transform3D.from_pos_rot(pos: math.Vec3, rot: math.Quat) -> Transform3D {
+    Transform3D {
+        pos
+        rot
+        scale: math.Vec3.ONE
+    }
+}
+
+pub fn Transform3D.to_mat4(t: Transform3D) -> math.Mat4 {
+    math.Mat4.from_scale_rotation_translation(t.scale, t.rot, t.pos)
+}
+
+pub fn Transform3D.to_affine(t: Transform3D) -> math.Transform {
+    math.Transform.from_scale_rotation_translation(t.scale, t.rot, t.pos)
+}
+
+pub fn Transform3D.forward(t: Transform3D) -> math.Vec3 {
+    t.rot.mul_vec3(math.Vec3.NEG_Z)
+}
+
+pub fn Transform3D.right(t: Transform3D) -> math.Vec3 {
+    t.rot.mul_vec3(math.Vec3.X)
+}
+
+pub fn Transform3D.up(t: Transform3D) -> math.Vec3 {
+    t.rot.mul_vec3(math.Vec3.Y)
+}
+
+/// 32-byte tightly packed vertex shared by CPU rasterizer and GPU backend.
+@repr(C)
+@derive(Copy, Eq)
+pub struct Vertex {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub normal: math.Vec3 = math.Vec3.Y
+    pub uv: math.Vec2 = math.Vec2.ZERO
+}
+
+pub fn Vertex.new(pos: math.Vec3, normal: math.Vec3, uv: math.Vec2) -> Vertex {
+    Vertex { pos, normal, uv }
+}
+
+pub struct Mesh {
+    pub vertices: Vec<Vertex>
+    pub indices: Vec<u32>
+    pub bounds: math.Aabb = math.Aabb.EMPTY
+}
+
+pub fn Mesh.triangle_count(m: Mesh) -> u64 {
+    m.indices.len() / 3u64
+}
+
+@derive(Copy, Eq)
+pub struct Material {
+    pub albedo: color.Rgb = color.Rgb.new(0.8, 0.8, 0.8)
+    pub emissive: color.Rgb = color.Rgb.new(0.0, 0.0, 0.0)
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.5
+    pub reflectivity: f32 = 0.0
+    pub bump_strength: f32 = 0.0
+    pub texture: Option<TextureId> = .None
+    pub unlit: bool = false
+}
+
+pub fn Material.matte(albedo: color.Rgb) -> Material {
+    Material {
+        albedo
+        metallic: 0.0
+        roughness: 0.85
+    }
+}
+
+pub fn Material.metal(albedo: color.Rgb, roughness: f32) -> Material {
+    Material {
+        albedo
+        metallic: 1.0
+        roughness
+    }
+}
+
+pub fn Material.mirror(albedo: color.Rgb, roughness: f32, reflectivity: f32) -> Material {
+    Material {
+        albedo
+        metallic: 1.0
+        roughness
+        reflectivity
+    }
+}
+
+pub fn Material.emissive_glow(albedo: color.Rgb, emissive: color.Rgb) -> Material {
+    Material {
+        albedo
+        emissive
+        metallic: 0.0
+        roughness: 0.2
+        unlit: true
+    }
+}
+
+/// RGBA8 sRGB 2D texture.
+pub struct Texture2D {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+pub fn Texture2D.new(width: u32, height: u32, move pixels: Vec<u8>) -> Texture2D fails { DaspError } {
+    if width == 0u32 || height == 0u32 {
+        fail .InvalidDimensions
+    }
+    let expected = width.to_u64() * height.to_u64() * 4u64
+    if pixels.len() != expected {
+        fail .InvalidTexture
+    }
+    Texture2D { width, height, pixels }
+}
+
+priv fn wrap_unit(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return 0.0 }
+    let f = x - std.f32.floor(x)
+    if f < 0.0 { f + 1.0 } else if f >= 1.0 { 0.0 } else { f }
+}
+
+priv fn fetch_pixel_rgb(tex: Texture2D, x: u32, y: u32) -> color.Rgb {
+    let idx = (y.to_u64() * tex.width.to_u64() + x.to_u64()) * 4u64
+    let r = color.from_srgb_u8(tex.pixels[idx])
+    let g = color.from_srgb_u8(tex.pixels[idx + 1u64])
+    let b = color.from_srgb_u8(tex.pixels[idx + 2u64])
+    color.Rgb.new(r, g, b)
+}
+
+pub fn Texture2D.sample_nearest(tex: Texture2D, u: f32, v: f32) -> color.Rgb {
+    if tex.width == 0u32 || tex.height == 0u32 {
+        return color.Rgb.new(1.0, 0.0, 1.0)
+    }
+    let wu = wrap_unit(u)
+    let wv = wrap_unit(v)
+    let max_x = tex.width - 1u32
+    let max_y = tex.height - 1u32
+    let px = (wu * tex.width.to_f32()).to_u32()
+    let py = (wv * tex.height.to_f32()).to_u32()
+    let x = if px > max_x { max_x } else { px }
+    let y = if py > max_y { max_y } else { py }
+    fetch_pixel_rgb(tex, x, y)
+}
+
+pub fn Texture2D.sample_bilinear(tex: Texture2D, u: f32, v: f32) -> color.Rgb {
+    if tex.width == 0u32 || tex.height == 0u32 {
+        return color.Rgb.new(1.0, 0.0, 1.0)
+    }
+    let wu = wrap_unit(u)
+    let wv = wrap_unit(v)
+    let fx = wu * tex.width.to_f32() - 0.5
+    let fy = wv * tex.height.to_f32() - 0.5
+    let ix0 = std.f32.floor(fx).to_i64()
+    let iy0 = std.f32.floor(fy).to_i64()
+    let tx = fx - std.f32.floor(fx)
+    let ty = fy - std.f32.floor(fy)
+    let w = tex.width.to_i64()
+    let h = tex.height.to_i64()
+    let x0 = (((ix0 % w) + w) % w).to_u32()
+    let y0 = (((iy0 % h) + h) % h).to_u32()
+    let x1 = (x0 + 1u32) % tex.width
+    let y1 = (y0 + 1u32) % tex.height
+    let c00 = fetch_pixel_rgb(tex, x0, y0)
+    let c10 = fetch_pixel_rgb(tex, x1, y0)
+    let c01 = fetch_pixel_rgb(tex, x0, y1)
+    let c11 = fetch_pixel_rgb(tex, x1, y1)
+    let r0 = c00.r + (c10.r - c00.r) * tx
+    let g0 = c00.g + (c10.g - c00.g) * tx
+    let b0 = c00.b + (c10.b - c00.b) * tx
+    let r1 = c01.r + (c11.r - c01.r) * tx
+    let g1 = c01.g + (c11.g - c01.g) * tx
+    let b1 = c01.b + (c11.b - c01.b) * tx
+    color.Rgb.new(r0 + (r1 - r0) * ty, g0 + (g1 - g0) * ty, b0 + (b1 - b0) * ty)
+}
+
+@derive(Copy, Eq)
+pub enum LightKind {
+    Directional { dir: math.Vec3 }
+    Point { pos: math.Vec3, range: f32 }
+}
+
+@derive(Copy, Eq)
+pub struct Light {
+    pub kind: LightKind
+    pub color: color.Rgb
+    pub intensity: f32 = 1.0
+}
+
+pub struct SceneLights {
+    pub ambient: color.Rgb = color.Rgb.new(0.08, 0.09, 0.12)
+    pub lights: Vec<Light> = []
+}
+
+pub fn SceneLights.default_sun() -> SceneLights {
+    let dir = math.Vec3.new(-0.4, -0.8, -0.35).normalize_or_zero()
+    let lights: Vec<Light> = [
+        Light {
+            kind: .Directional { dir }
+            color: color.Rgb.new(1.0, 0.96, 0.88)
+            intensity: 2.8
+        }
+    ]
+    SceneLights {
+        ambient: color.Rgb.new(0.10, 0.12, 0.16)
+        lights
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Renderable {
+    pub mesh: MeshId
+    pub material: MaterialId
+    pub visible: bool = true
+    pub cast_shadow: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum Collider {
+    Sphere { radius: f32 }
+    Box { half_extents: math.Vec3 }
+    Plane { normal: math.Vec3, offset: f32 }
+}
+
+@derive(Copy, Eq)
+pub struct RigidBody {
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub angular_velocity: math.Vec3 = math.Vec3.ZERO
+    pub inv_mass: f32 = 1.0
+    pub restitution: f32 = 0.4
+    pub linear_damping: f32 = 0.02
+    pub use_gravity: bool = true
+}
+
+pub fn RigidBody.dynamic(mass: f32, restitution: f32) -> RigidBody {
+    if mass <= 0.0 {
+        RigidBody {
+            inv_mass: 0.0
+            restitution
+            use_gravity: false
+        }
+    } else {
+        RigidBody {
+            inv_mass: 1.0 / mass
+            restitution
+            use_gravity: true
+        }
+    }
+}
+
+pub fn RigidBody.static_body(restitution: f32) -> RigidBody {
+    RigidBody {
+        inv_mass: 0.0
+        restitution
+        use_gravity: false
+    }
+}
+
+@derive(Copy, Eq)
+pub struct InputState {
+    pub move_x: f32 = 0.0
+    pub move_y: f32 = 0.0
+    pub move_z: f32 = 0.0
+    pub look_dx: f32 = 0.0
+    pub look_dy: f32 = 0.0
+    pub jump: bool = false
+    pub action: bool = false
+}
+
+pub fn InputState.empty() -> InputState {
+    InputState {}
+}

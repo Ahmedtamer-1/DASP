@@ -1,0 +1,512 @@
+/// Integration tests for the DASP engine loop, physics stepping, culling, sky/shadows/reflections/bloom, HUD, and GPU submission.
+namespace dasp.engine
+
+priv fn assert_no_gpu_leaks() needs { gpu.SimGpuTape } {
+    assert gpu.SimGpuTape.live_buffers() == 0u64
+    assert gpu.SimGpuTape.live_textures() == 0u64
+    assert gpu.SimGpuTape.live_shaders() == 0u64
+    assert gpu.SimGpuTape.live_pipelines() == 0u64
+    assert gpu.SimGpuTape.live_bind_builders() == 0u64
+    assert gpu.SimGpuTape.live_bind_groups() == 0u64
+    assert gpu.SimGpuTape.live_encoders() == 0u64
+}
+
+priv fn has_non_clear_pixel(fb: dasp.raster.Framebuffer, clear_rgba: color.Rgba) -> bool {
+    let cr = color.to_srgb_u8(clear_rgba.r)
+    let cg = color.to_srgb_u8(clear_rgba.g)
+    let cb = color.to_srgb_u8(clear_rgba.b)
+    for y in 0u64..fb.height.to_u64() {
+        for x in 0u64..fb.width.to_u64() {
+            let px = fb.get_pixel(x.to_u32(), y.to_u32())
+            if px[0] != cr || px[1] != cg || px[2] != cb {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn count_diff_pixels(
+    a: dasp.raster.Framebuffer,
+    b: dasp.raster.Framebuffer,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> u64 {
+    let diff: u64 = 0u64
+    for y in y0.to_u64()..y1.to_u64() {
+        for x in x0.to_u64()..x1.to_u64() {
+            let pa = a.get_pixel(x.to_u32(), y.to_u32())
+            let pb = b.get_pixel(x.to_u32(), y.to_u32())
+            if pa[0] != pb[0] || pa[1] != pb[1] || pa[2] != pb[2] {
+                diff += 1u64
+            }
+        }
+    }
+    diff
+}
+
+priv fn build_showcase_engine(
+    width: u32,
+    height: u32,
+    shadow_map_size: u32,
+    render_opts: dasp.raster.RenderOptions,
+) -> Engine {
+    let config = EngineConfig {
+        width
+        height
+        fixed_dt: 0.016_666_668
+        gravity: math.Vec3.new(0.0, -9.81, 0.0)
+        render: render_opts
+        sky: dasp.light.SkyConfig.golden_hour()
+        shadow_map_size
+        shadow_extent: 8.0
+        shadow_focus: math.Vec3.ZERO
+    }
+    let eng = Engine.new(config)
+    let aspect = width.to_f32() / height.to_f32()
+    eng.camera = dasp.cam.Camera.perspective(
+        math.Vec3.new(0.0, 1.8, 6.0),
+        math.Vec3.new(0.0, 0.7, 0.0),
+        50.0,
+        aspect,
+        0.1,
+        100.0,
+    )
+    let sun_dir = math.Vec3.new(0.55, -0.75, -0.15).normalize_or_zero()
+    eng.lights = dasp.SceneLights {
+        ambient: color.Rgb.new(0.06, 0.07, 0.10)
+        lights: [
+            dasp.Light {
+                kind: .Directional { dir: sun_dir }
+                color: color.Rgb.new(1.0, 0.94, 0.84)
+                intensity: 4.5
+            }
+        ]
+    }
+
+    let floor_tex = dasp.raster.checker_texture(
+        8u32,
+        2u32,
+        color.Rgb.new(0.75, 0.72, 0.68),
+        color.Rgb.new(0.28, 0.30, 0.34),
+    )
+    let floor_tex_id = eng.world.add_texture(move floor_tex)
+    let floor_mesh = dasp.geom.plane(20.0, 20.0, 4u32, 4u32)
+    let floor_mesh_id = eng.world.add_mesh(move floor_mesh)
+    let floor_mat = dasp.Material {
+        albedo: color.Rgb.new(0.85, 0.85, 0.85)
+        metallic: 0.0
+        roughness: 0.75
+        texture: .Some(floor_tex_id)
+    }
+    let floor_mat_id = eng.world.add_material(floor_mat)
+    let floor = eng.world.spawn("floor", dasp.Transform3D.identity())
+    assert eng.world.set_renderable(
+        floor,
+        .Some(dasp.Renderable {
+            mesh: floor_mesh_id
+            material: floor_mat_id
+            visible: true
+            cast_shadow: false
+        }),
+    )
+    assert eng.world.set_collider(floor, .Some(dasp.Collider.Plane { normal: math.Vec3.Y, offset: 0.0 }))
+
+    let sphere_mesh = dasp.geom.uv_sphere(0.9, 12u32, 16u32)
+    let sphere_mesh_id = eng.world.add_mesh(move sphere_mesh)
+    let mirror_mat_id = eng.world.add_material(dasp.Material.mirror(color.Rgb.new(0.95, 0.95, 0.98), 0.04, 0.95))
+    let mirror_sphere = eng.world.spawn("mirror_sphere", dasp.Transform3D.from_pos(math.Vec3.new(-1.2, 1.0, 0.0)))
+    assert eng.world.set_renderable(
+        mirror_sphere,
+        .Some(dasp.Renderable {
+            mesh: sphere_mesh_id
+            material: mirror_mat_id
+            visible: true
+            cast_shadow: true
+        }),
+    )
+    assert eng.world.set_collider(mirror_sphere, .Some(dasp.Collider.Sphere { radius: 0.9 }))
+
+    let cube_mesh = dasp.geom.cube(1.2)
+    let cube_mesh_id = eng.world.add_mesh(move cube_mesh)
+    let glow_mat_id = eng.world.add_material(
+        dasp.Material.emissive_glow(color.Rgb.new(1.0, 0.4, 0.1), color.Rgb.new(12.0, 2.0, 0.5)),
+    )
+    let glow_cube = eng.world.spawn("glow_cube", dasp.Transform3D.from_pos(math.Vec3.new(1.4, 1.0, 2.2)))
+    assert eng.world.set_renderable(
+        glow_cube,
+        .Some(dasp.Renderable {
+            mesh: cube_mesh_id
+            material: glow_mat_id
+            visible: true
+            cast_shadow: true
+        }),
+    )
+
+    eng.world.update_transforms()
+    eng
+}
+
+test "engine tick_and_render runs physics, culls behind camera, shades pixels, and submits gpu cleanly" {
+    let clear_rgba = color.Rgba.new(0.06, 0.08, 0.14, 1.0)
+    let config = EngineConfig {
+        width: 96u32
+        height: 64u32
+        fixed_dt: 0.016_666_668
+        gravity: math.Vec3.new(0.0, -9.81, 0.0)
+        render: dasp.raster.RenderOptions {
+            clear_color: clear_rgba
+        }
+    }
+    let eng = Engine.new(config)
+
+    let floor_mesh = dasp.geom.plane(20.0, 20.0, 4u32, 4u32)
+    let floor_mesh_id = eng.world.add_mesh(move floor_mesh)
+    let floor_mat_id = eng.world.add_material(dasp.Material.matte(color.Rgb.new(0.32, 0.36, 0.42)))
+    let floor = eng.world.spawn("floor", dasp.Transform3D.identity())
+    assert eng.world.set_renderable(floor, .Some(dasp.Renderable { mesh: floor_mesh_id, material: floor_mat_id }))
+    assert eng.world.set_body(floor, .Some(dasp.RigidBody.static_body(0.5)))
+    assert eng.world.set_collider(floor, .Some(dasp.Collider.Plane { normal: math.Vec3.Y, offset: 0.0 }))
+
+    let sphere_mesh = dasp.geom.uv_sphere(0.5, 10u32, 14u32)
+    let sphere_mesh_id = eng.world.add_mesh(move sphere_mesh)
+    let sphere_mat_id = eng.world.add_material(dasp.Material.metal(color.Rgb.new(0.95, 0.72, 0.25), 0.25))
+    let sphere = eng.world.spawn("falling_sphere", dasp.Transform3D.from_pos(math.Vec3.new(-0.8, 1.1, 0.0)))
+    assert eng.world.set_renderable(sphere, .Some(dasp.Renderable { mesh: sphere_mesh_id, material: sphere_mat_id }))
+    assert eng.world.set_body(sphere, .Some(dasp.RigidBody.dynamic(1.0, 0.5)))
+    assert eng.world.set_collider(sphere, .Some(dasp.Collider.Sphere { radius: 0.5 }))
+
+    let cube_mesh = dasp.geom.cube(1.0)
+    let cube_mesh_id = eng.world.add_mesh(move cube_mesh)
+    let cube_mat_id = eng.world.add_material(dasp.Material.matte(color.Rgb.new(0.82, 0.34, 0.28)))
+    let front_cube = eng.world.spawn("front_cube", dasp.Transform3D.from_pos(math.Vec3.new(1.6, 0.5, 0.0)))
+    assert eng.world.set_renderable(front_cube, .Some(dasp.Renderable { mesh: cube_mesh_id, material: cube_mat_id }))
+
+    let behind_cube = eng.world.spawn("behind_cube", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 0.0, 50.0)))
+    assert eng.world.set_renderable(behind_cube, .Some(dasp.Renderable { mesh: cube_mesh_id, material: cube_mat_id }))
+
+    eng.world.update_transforms()
+
+    let fb = dasp.raster.Framebuffer.new(config.width, config.height)?
+    let total_contacts: u64 = 0u64
+    let last_report = FrameReport {
+        frame_index: 0u64
+        substeps: 0u32
+        contacts: 0u64
+        render: dasp.raster.RenderStats {}
+    }
+
+    provide { Input.Idle } {
+        for _ in 0u64..30u64 {
+            let report = eng.tick_and_render(config.fixed_dt, mut fb)
+            total_contacts += report.contacts
+            last_report = report
+        }
+    }
+
+    assert last_report.frame_index == 30u64
+    assert total_contacts > 0u64
+    assert last_report.render.meshes_culled >= 1u64
+    assert last_report.render.meshes_drawn >= 2u64
+    assert last_report.render.pixels_shaded > 0u64
+    assert has_non_clear_pixel(fb, clear_rgba)
+
+    provide { gpu.Gpu.Sim } {
+        let gpu_stats = eng.submit_gpu()?
+        assert gpu_stats.draw_calls >= 2u64
+        assert gpu_stats.indices_submitted > 0u64
+        assert gpu_stats.vertex_bytes > 0u64
+        assert gpu_stats.index_bytes > 0u64
+        assert_no_gpu_leaks()
+    }
+}
+
+test "engine render_shadow_map records occluded depths and respects flags" {
+    let eng = Engine.new(EngineConfig {
+        width: 96u32
+        height: 64u32
+        shadow_map_size: 64u32
+        shadow_extent: 8.0
+        shadow_focus: math.Vec3.ZERO
+    })
+    let cube_mesh = dasp.geom.cube(2.0)
+    let cube_mesh_id = eng.world.add_mesh(move cube_mesh)
+    let mat_id = eng.world.add_material(dasp.Material.matte(color.Rgb.new(0.7, 0.7, 0.7)))
+
+    let caster = eng.world.spawn("caster", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 1.0, 0.0)))
+    assert eng.world.set_renderable(
+        caster,
+        .Some(dasp.Renderable { mesh: cube_mesh_id, material: mat_id, visible: true, cast_shadow: true }),
+    )
+    let hidden = eng.world.spawn("hidden", dasp.Transform3D.from_pos(math.Vec3.new(2.0, 1.0, 0.0)))
+    assert eng.world.set_renderable(
+        hidden,
+        .Some(dasp.Renderable { mesh: cube_mesh_id, material: mat_id, visible: false, cast_shadow: true }),
+    )
+    eng.world.update_transforms()
+
+    let sm = eng.render_shadow_map()
+    assert sm.size == 64u32
+    assert sm.depth.len() == 64u64 * 64u64
+    let occluded: u64 = 0u64
+    let min_d: f32 = 1.0
+    for d in sm.depth {
+        if d < 0.9999 {
+            occluded += 1u64
+        }
+        if d < min_d {
+            min_d = d
+        }
+    }
+    assert occluded > 0u64
+    assert min_d >= 0.0 && min_d < 1.0
+
+    // Fallback to sky.sun_dir when no directional light is present.
+    eng.lights = dasp.SceneLights { ambient: color.Rgb.new(0.1, 0.1, 0.1), lights: [] }
+    let sm_fallback = eng.render_shadow_map()
+    assert sm_fallback.size == 64u32
+    let fb_occ: u64 = 0u64
+    for d in sm_fallback.depth {
+        if d < 0.9999 {
+            fb_occ += 1u64
+        }
+    }
+    assert fb_occ > 0u64
+
+    // Disabling shadows or setting size 0 returns an empty shadow map.
+    eng.config.render.enable_shadows = false
+    let sm_disabled = eng.render_shadow_map()
+    assert sm_disabled.size == 0u32 && sm_disabled.depth.len() == 0u64
+
+    eng.config.render.enable_shadows = true
+    eng.config.shadow_map_size = 0u32
+    let sm_zero = eng.render_shadow_map()
+    assert sm_zero.size == 0u32 && sm_zero.depth.len() == 0u64
+}
+
+test "engine build_reflection_scene populates sphere plane and box reflectors" {
+    let eng = Engine.new(EngineConfig { width: 96u32, height: 64u32 })
+    let checker = dasp.raster.checker_texture(
+        4u32,
+        2u32,
+        color.Rgb.new(0.9, 0.9, 0.9),
+        color.Rgb.new(0.2, 0.2, 0.2),
+    )
+    let tex_id = eng.world.add_texture(move checker)
+
+    let plane_mesh = dasp.geom.plane(12.0, 12.0, 2u32, 2u32)
+    let plane_mesh_id = eng.world.add_mesh(move plane_mesh)
+    let sphere_mesh = dasp.geom.uv_sphere(0.5, 8u32, 10u32)
+    let sphere_mesh_id = eng.world.add_mesh(move sphere_mesh)
+    let cube_mesh = dasp.geom.cube(1.0)
+    let cube_mesh_id = eng.world.add_mesh(move cube_mesh)
+
+    let matte_tex_id = eng.world.add_material(dasp.Material {
+        albedo: color.Rgb.new(0.8, 0.8, 0.8)
+        metallic: 0.1
+        roughness: 0.7
+        texture: .Some(tex_id)
+    })
+    let metal_tex_id = eng.world.add_material(dasp.Material {
+        albedo: color.Rgb.new(0.9, 0.9, 0.95)
+        metallic: 0.9
+        roughness: 0.1
+        texture: .Some(tex_id)
+    })
+    let glow_id = eng.world.add_material(
+        dasp.Material.emissive_glow(color.Rgb.new(1.0, 0.2, 0.2), color.Rgb.new(3.0, 0.5, 0.2)),
+    )
+
+    let floor = eng.world.spawn("floor", dasp.Transform3D.identity())
+    assert eng.world.set_renderable(floor, .Some(dasp.Renderable { mesh: plane_mesh_id, material: matte_tex_id }))
+    assert eng.world.set_collider(floor, .Some(dasp.Collider.Plane { normal: math.Vec3.Y, offset: 0.25 }))
+
+    let sphere_tf = dasp.Transform3D {
+        pos: math.Vec3.new(1.0, 2.0, -1.0)
+        rot: math.Quat.IDENTITY
+        scale: math.Vec3.new(2.0, 1.0, 1.5)
+    }
+    let sphere = eng.world.spawn("sphere", sphere_tf)
+    assert eng.world.set_renderable(sphere, .Some(dasp.Renderable { mesh: sphere_mesh_id, material: metal_tex_id }))
+    assert eng.world.set_collider(sphere, .Some(dasp.Collider.Sphere { radius: 0.5 }))
+
+    let cube = eng.world.spawn("cube", dasp.Transform3D.from_pos(math.Vec3.new(-2.0, 0.5, 0.0)))
+    assert eng.world.set_renderable(cube, .Some(dasp.Renderable { mesh: cube_mesh_id, material: glow_id }))
+
+    let wall = eng.world.spawn("wall", dasp.Transform3D.from_pos(math.Vec3.new(3.0, 1.0, 0.0)))
+    assert eng.world.set_renderable(wall, .Some(dasp.Renderable { mesh: cube_mesh_id, material: matte_tex_id }))
+    assert eng.world.set_collider(wall, .Some(dasp.Collider.Plane { normal: math.Vec3.X, offset: 3.0 }))
+
+    let invisible = eng.world.spawn("invisible", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 5.0, 0.0)))
+    assert eng.world.set_renderable(
+        invisible,
+        .Some(dasp.Renderable { mesh: cube_mesh_id, material: glow_id, visible: false, cast_shadow: false }),
+    )
+
+    eng.world.update_transforms()
+
+    let scene = eng.build_reflection_scene()
+    assert scene.items.len() == 4u64
+
+    let floor_tag = floor.index.to_u64() + 1u64
+    let sphere_tag = sphere.index.to_u64() + 1u64
+    let cube_tag = cube.index.to_u64() + 1u64
+    let wall_tag = wall.index.to_u64() + 1u64
+    let seen_floor = false
+    let seen_sphere = false
+    let seen_cube = false
+    let seen_wall = false
+
+    for item in scene.items {
+        if item.tag == floor_tag {
+            seen_floor = true
+            assert item.checkered
+            let is_plane = match item.shape {
+                .Plane { y } => std.f32.abs(y - 0.25) < 0.0001,
+                .Sphere { center, radius } => {
+                    let _c = center
+                    let _r = radius
+                    false
+                },
+                .Box { bounds } => {
+                    let _b = bounds
+                    false
+                },
+            }
+            assert is_plane
+        } else if item.tag == sphere_tag {
+            seen_sphere = true
+            assert !item.checkered
+            let is_sphere = match item.shape {
+                .Sphere { center, radius } => {
+                    std.f32.abs(center.x - 1.0) < 0.0001
+                        && std.f32.abs(center.y - 2.0) < 0.0001
+                        && std.f32.abs(center.z + 1.0) < 0.0001
+                        && std.f32.abs(radius - 1.0) < 0.0001
+                },
+                .Plane { y } => {
+                    let _y = y
+                    false
+                },
+                .Box { bounds } => {
+                    let _b = bounds
+                    false
+                },
+            }
+            assert is_sphere
+        } else if item.tag == cube_tag {
+            seen_cube = true
+            assert item.emissive.r > 2.0
+            let is_box = match item.shape {
+                .Box { bounds } => bounds.is_finite() && !bounds.is_empty(),
+                .Sphere { center, radius } => {
+                    let _c = center
+                    let _r = radius
+                    false
+                },
+                .Plane { y } => {
+                    let _y = y
+                    false
+                },
+            }
+            assert is_box
+        } else if item.tag == wall_tag {
+            seen_wall = true
+            let is_wall_box = match item.shape {
+                .Box { bounds } => bounds.is_finite() && !bounds.is_empty(),
+                .Sphere { center, radius } => {
+                    let _c = center
+                    let _r = radius
+                    false
+                },
+                .Plane { y } => {
+                    let _y = y
+                    false
+                },
+            }
+            assert is_wall_box
+        }
+    }
+    assert seen_floor && seen_sphere && seen_cube && seen_wall
+}
+
+test "engine render_into renders sky, shadows, reflections, bloom, and alternate modes cleanly" {
+    let opts_full = dasp.raster.RenderOptions {
+        mode: .LitPbr
+        enable_sky: true
+        enable_shadows: true
+        enable_reflections: true
+        enable_bloom: true
+        bloom_threshold: 1.05
+        bloom_strength: 0.45
+    }
+    let eng = build_showcase_engine(96u32, 64u32, 64u32, opts_full)
+
+    let fb_full = dasp.raster.Framebuffer.new(96u32, 64u32)?
+    let st_full = eng.render_into(mut fb_full)
+    assert st_full.meshes_drawn == 3u64
+    assert st_full.pixels_shaded > 0u64
+    assert has_non_clear_pixel(fb_full, opts_full.clear_color)
+
+    eng.config.render.enable_sky = false
+    let fb_nosky = dasp.raster.Framebuffer.new(96u32, 64u32)?
+    let st_nosky = eng.render_into(mut fb_nosky)
+    assert st_nosky.pixels_shaded > 0u64
+    assert count_diff_pixels(fb_full, fb_nosky, 0u32, 0u32, 96u32, 8u32) > 0u64
+
+    eng.config.render.enable_sky = true
+    eng.config.render.enable_shadows = false
+    let fb_noshd = dasp.raster.Framebuffer.new(96u32, 64u32)?
+    let st_noshd = eng.render_into(mut fb_noshd)
+    assert st_noshd.pixels_shaded > 0u64
+    assert count_diff_pixels(fb_full, fb_noshd, 0u32, 0u32, 96u32, 64u32) > 0u64
+
+    eng.config.render.enable_shadows = true
+    eng.config.render.enable_reflections = false
+    let fb_norefl = dasp.raster.Framebuffer.new(96u32, 64u32)?
+    let st_norefl = eng.render_into(mut fb_norefl)
+    assert st_norefl.pixels_shaded > 0u64
+    assert count_diff_pixels(fb_full, fb_norefl, 0u32, 0u32, 96u32, 64u32) > 0u64
+
+    eng.config.render.enable_reflections = true
+    eng.config.render.enable_bloom = false
+    let fb_nobloom = dasp.raster.Framebuffer.new(96u32, 64u32)?
+    let st_nobloom = eng.render_into(mut fb_nobloom)
+    assert st_nobloom.pixels_shaded > 0u64
+    assert count_diff_pixels(fb_full, fb_nobloom, 0u32, 0u32, 96u32, 64u32) > 0u64
+
+    eng.config.render.enable_bloom = true
+    eng.config.render.mode = .Reflections
+    let fb_refl = dasp.raster.Framebuffer.new(96u32, 64u32)?
+    let st_refl = eng.render_into(mut fb_refl)
+    assert st_refl.pixels_shaded > 0u64
+
+    eng.config.render.mode = .Albedo
+    let fb_alb = dasp.raster.Framebuffer.new(96u32, 64u32)?
+    let st_alb = eng.render_into(mut fb_alb)
+    assert st_alb.pixels_shaded > 0u64
+}
+
+test "engine render_with_hud draws top bar telemetry panel and shadow map pip" {
+    let eng = build_showcase_engine(240u32, 135u32, 64u32, dasp.raster.RenderOptions {})
+    let fb_scene = dasp.raster.Framebuffer.new(240u32, 135u32)?
+    let fb_hud = dasp.raster.Framebuffer.new(240u32, 135u32)?
+    let st_scene = eng.render_into(mut fb_scene)
+    let st_hud = eng.render_with_hud(mut fb_hud, "DASP STUDIO")
+    assert st_hud.meshes_drawn == st_scene.meshes_drawn
+    assert st_hud.pixels_shaded == st_scene.pixels_shaded
+    assert st_hud.pixels_shaded > 0u64
+    // Compact layout for 240x135: top bar [0..16), panel [5..117, 61..130), shadow PiP [187..235, 82..130).
+    assert count_diff_pixels(fb_scene, fb_hud, 0u32, 0u32, 240u32, 16u32) > 500u64
+    assert count_diff_pixels(fb_scene, fb_hud, 5u32, 61u32, 117u32, 130u32) > 500u64
+    assert count_diff_pixels(fb_scene, fb_hud, 187u32, 82u32, 235u32, 130u32) > 500u64
+
+    // Alternate mode with shadows disabled skips PiP cleanly without trapping.
+    eng.config.render.mode = .Normals
+    eng.config.render.enable_shadows = false
+    let fb_norm = dasp.raster.Framebuffer.new(240u32, 135u32)?
+    let st_norm = eng.render_with_hud(mut fb_norm, "NORMALS VIEW")
+    assert st_norm.pixels_shaded > 0u64
+}

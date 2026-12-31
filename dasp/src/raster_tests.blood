@@ -1,0 +1,502 @@
+/// Tests for the pure-Blood 3D PBR software rasterizer.
+namespace dasp.raster
+
+priv fn make_tri_mesh(p0: math.Vec3, p1: math.Vec3, p2: math.Vec3, normal: math.Vec3) -> dasp.Mesh {
+    let vertices: Vec<dasp.Vertex> = [
+        dasp.Vertex.new(p0, normal, math.Vec2.new(0.0, 0.0)),
+        dasp.Vertex.new(p1, normal, math.Vec2.new(1.0, 0.0)),
+        dasp.Vertex.new(p2, normal, math.Vec2.new(0.5, 1.0)),
+    ]
+    let indices: Vec<u32> = [0u32, 1u32, 2u32]
+    dasp.Mesh { vertices, indices }
+}
+
+priv fn make_test_vp(eye: math.Vec3, target: math.Vec3, z_near: f32, z_far: f32) -> math.Mat4 {
+    let view = math.Mat4.look_at_rh(eye, target, math.Vec3.Y)
+    let proj = math.Mat4.perspective_rh_zo(std.f32.HALF_PI, 1.0, z_near, z_far)
+    proj.mul(view)
+}
+
+test "framebuffer rejects zero dimensions" {
+    let err_w = try {
+        let fb = Framebuffer.new(0u32, 8u32)?
+        let _w = fb.width
+        false
+    } catch {
+        err => err is .InvalidDimensions
+    }
+    let err_h = try {
+        let fb = Framebuffer.new(8u32, 0u32)?
+        let _h = fb.height
+        false
+    } catch {
+        err => err is .InvalidDimensions
+    }
+    let err_both = try {
+        let fb = Framebuffer.new(0u32, 0u32)?
+        let _w = fb.width
+        false
+    } catch {
+        err => err is .InvalidDimensions
+    }
+    assert err_w && err_h && err_both
+    let ok = Framebuffer.new(4u32, 3u32)?
+    assert ok.width == 4u32 && ok.height == 3u32
+    assert ok.color.len() == 48u64 && ok.depth.len() == 12u64
+    assert ok.depth[0] == 1.0f32
+}
+
+test "clear writes srgb pixels and resets depth" {
+    let fb = Framebuffer.new(4u32, 4u32)?
+    fb.set_pixel(1u32, 1u32, [10u8, 20u8, 30u8, 40u8])
+    let depths = fb.depth.view_of_mut()
+    depths[5] = 0.25f32
+    fb.clear(color.Rgba.new(0.5, 0.25, 0.0, 0.5))
+    let expected: [u8; 4] = [color.to_srgb_u8(0.5), color.to_srgb_u8(0.25), color.to_srgb_u8(0.0), 128u8]
+    assert fb.get_pixel(0u32, 0u32) == expected
+    assert fb.get_pixel(1u32, 1u32) == expected
+    assert fb.get_pixel(3u32, 3u32) == expected
+    assert fb.get_pixel(4u32, 0u32) == [0u8; 4]
+    assert fb.get_pixel(0u32, 4u32) == [0u8; 4]
+    for d in fb.depth {
+        assert d == 1.0f32
+    }
+}
+
+test "front-facing ccw triangle draws lit pixels" {
+    let fb = Framebuffer.new(32u32, 32u32)?
+    fb.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let eye = math.Vec3.new(0.0, 0.0, 3.0)
+    let vp = make_test_vp(eye, math.Vec3.ZERO, 0.1, 100.0)
+    let mesh = make_tri_mesh(math.Vec3.new(-1.0, -1.0, 0.0), math.Vec3.new(1.0, -1.0, 0.0), math.Vec3.new(0.0, 1.0, 0.0), math.Vec3.Z)
+    let mat = dasp.Material.matte(color.Rgb.new(0.9, 0.1, 0.1))
+    let lights = dasp.SceneLights.default_sun()
+    let opts = RenderOptions { backface_cull: true }
+    let stats = RenderStats {}
+    draw_mesh(mut fb, mut stats, mesh, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, opts)
+    assert stats.meshes_drawn == 1u64
+    assert stats.tris_input == 1u64
+    assert stats.tris_clipped == 0u64
+    assert stats.tris_drawn == 1u64
+    assert stats.pixels_shaded > 0u64
+    let center = fb.get_pixel(16u32, 16u32)
+    assert center[0] > center[1] && center[0] > center[2] && center[3] == 255u8
+}
+
+test "backface culling skips cw triangle" {
+    let fb = Framebuffer.new(32u32, 32u32)?
+    fb.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let eye = math.Vec3.new(0.0, 0.0, 3.0)
+    let vp = make_test_vp(eye, math.Vec3.ZERO, 0.1, 100.0)
+    let mesh = make_tri_mesh(math.Vec3.new(-1.0, -1.0, 0.0), math.Vec3.new(0.0, 1.0, 0.0), math.Vec3.new(1.0, -1.0, 0.0), math.Vec3.Z)
+    let mat = dasp.Material.matte(color.Rgb.new(0.2, 0.9, 0.2))
+    let lights = dasp.SceneLights.default_sun()
+    let stats_cull = RenderStats {}
+    draw_mesh(mut fb, mut stats_cull, mesh, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, RenderOptions { backface_cull: true })
+    assert stats_cull.tris_input == 1u64
+    assert stats_cull.tris_drawn == 0u64
+    assert stats_cull.pixels_shaded == 0u64
+    assert fb.get_pixel(16u32, 16u32) == [0u8, 0u8, 0u8, 255u8]
+    let stats_nocull = RenderStats {}
+    draw_mesh(mut fb, mut stats_nocull, mesh, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, RenderOptions { backface_cull: false })
+    assert stats_nocull.tris_drawn == 1u64
+    assert stats_nocull.pixels_shaded > 0u64
+}
+
+test "z-buffer occlusion keeps closer red over farther blue" {
+    let eye = math.Vec3.new(0.0, 0.0, 3.0)
+    let vp = make_test_vp(eye, math.Vec3.ZERO, 0.1, 100.0)
+    let near_red = make_tri_mesh(math.Vec3.new(-1.0, -1.0, 0.0), math.Vec3.new(1.0, -1.0, 0.0), math.Vec3.new(0.0, 1.0, 0.0), math.Vec3.Z)
+    let far_blue = make_tri_mesh(math.Vec3.new(-2.0, -2.0, -2.0), math.Vec3.new(2.0, -2.0, -2.0), math.Vec3.new(0.0, 2.0, -2.0), math.Vec3.Z)
+    let mat_red = dasp.Material { albedo: color.Rgb.new(1.0, 0.0, 0.0), unlit: true }
+    let mat_blue = dasp.Material { albedo: color.Rgb.new(0.0, 0.0, 1.0), unlit: true }
+    let lights = dasp.SceneLights { ambient: color.Rgb.new(0.0, 0.0, 0.0), lights: [] }
+    let opts = RenderOptions { backface_cull: true }
+
+    let fb_a = Framebuffer.new(32u32, 32u32)?
+    fb_a.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let stats_a = RenderStats {}
+    draw_mesh(mut fb_a, mut stats_a, near_red, math.Mat4.IDENTITY, mat_red, .None, vp, eye, lights, opts)
+    draw_mesh(mut fb_a, mut stats_a, far_blue, math.Mat4.IDENTITY, mat_blue, .None, vp, eye, lights, opts)
+    let px_a = fb_a.get_pixel(16u32, 16u32)
+    assert px_a[0] > 180u8 && px_a[1] == 0u8 && px_a[2] == 0u8 && px_a[3] == 255u8
+
+    let fb_b = Framebuffer.new(32u32, 32u32)?
+    fb_b.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let stats_b = RenderStats {}
+    draw_mesh(mut fb_b, mut stats_b, far_blue, math.Mat4.IDENTITY, mat_blue, .None, vp, eye, lights, opts)
+    draw_mesh(mut fb_b, mut stats_b, near_red, math.Mat4.IDENTITY, mat_red, .None, vp, eye, lights, opts)
+    let px_b = fb_b.get_pixel(16u32, 16u32)
+    assert px_b[0] > 180u8 && px_b[1] == 0u8 && px_b[2] == 0u8 && px_b[3] == 255u8
+}
+
+test "near-plane clipping handles straddling triangle without nan" {
+    let fb = Framebuffer.new(32u32, 32u32)?
+    fb.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let eye = math.Vec3.ZERO
+    let vp = make_test_vp(eye, math.Vec3.NEG_Z, 1.0, 50.0)
+    let straddle = make_tri_mesh(math.Vec3.new(-2.0, -2.0, -3.0), math.Vec3.new(2.0, -2.0, -3.0), math.Vec3.new(0.0, 2.0, 0.5), math.Vec3.Z)
+    let mat = dasp.Material { albedo: color.Rgb.new(0.8, 0.6, 0.2), unlit: true }
+    let lights = dasp.SceneLights { ambient: color.Rgb.new(0.0, 0.0, 0.0), lights: [] }
+    let stats = RenderStats {}
+    draw_mesh(mut fb, mut stats, straddle, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, RenderOptions { backface_cull: true })
+    assert stats.tris_input == 1u64
+    assert stats.tris_clipped == 1u64
+    assert stats.tris_drawn == 2u64
+    assert stats.pixels_shaded > 0u64
+    for d in fb.depth {
+        assert std.f32.is_finite(d) && d >= 0.0 && d <= 1.0
+    }
+
+    let behind = make_tri_mesh(math.Vec3.new(-1.0, -1.0, 2.0), math.Vec3.new(1.0, -1.0, 2.0), math.Vec3.new(0.0, 1.0, -0.5), math.Vec3.Z)
+    let stats_behind = RenderStats {}
+    draw_mesh(mut fb, mut stats_behind, behind, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, RenderOptions { backface_cull: true })
+    assert stats_behind.tris_input == 1u64
+    assert stats_behind.tris_clipped == 0u64
+    assert stats_behind.tris_drawn == 0u64
+    assert stats_behind.pixels_shaded == 0u64
+}
+
+test "encode_png produces valid png signature" {
+    let fb = Framebuffer.new(8u32, 8u32)?
+    fb.clear(color.Rgba.new(0.2, 0.4, 0.8, 1.0))
+    let png = fb.encode_png()?
+    assert png.len() > 8u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+    assert png[4] == 13u8 && png[5] == 10u8 && png[6] == 26u8 && png[7] == 10u8
+}
+
+test "to_ansi emits truecolor escape sequences and reset" {
+    let fb = Framebuffer.new(8u32, 6u32)?
+    fb.clear(color.Rgba.new(0.1, 0.7, 0.9, 1.0))
+    let ansi = fb.to_ansi(4u32, 3u32)
+    let csi = std.text.from_scalar(27u32)
+    csi.push("[")
+    let reset = std.text.from_scalar(27u32)
+    reset.push("[0m")
+    assert ansi.len() > 0u64
+    assert ansi.contains(csi)
+    assert ansi.contains(reset)
+    assert ansi.contains("▀")
+    assert fb.to_ansi(0u32, 4u32) == ""
+}
+
+test "checker and noise textures have valid dimensions and pixels" {
+    let chk = checker_texture(8u32, 4u32, color.Rgb.new(1.0, 0.0, 0.0), color.Rgb.new(0.0, 0.0, 1.0))
+    assert chk.width == 8u32 && chk.height == 8u32 && chk.pixels.len() == 256u64
+    assert chk.pixels[0] == 255u8 && chk.pixels[1] == 0u8 && chk.pixels[2] == 0u8 && chk.pixels[3] == 255u8
+    let c10 = (2u64 * 4u64)
+    assert chk.pixels[c10] == 0u8 && chk.pixels[c10 + 1u64] == 0u8 && chk.pixels[c10 + 2u64] == 255u8 && chk.pixels[c10 + 3u64] == 255u8
+    let c11 = (2u64 * 8u64 + 2u64) * 4u64
+    assert chk.pixels[c11] == 255u8 && chk.pixels[c11 + 1u64] == 0u8 && chk.pixels[c11 + 2u64] == 0u8 && chk.pixels[c11 + 3u64] == 255u8
+
+    let chk_min = checker_texture(0u32, 0u32, color.Rgb.new(0.0, 1.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))
+    assert chk_min.width == 1u32 && chk_min.height == 1u32 && chk_min.pixels.len() == 4u64
+
+    let ntex = noise_texture(8u32, 4.0, 42u32, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))
+    assert ntex.width == 8u32 && ntex.height == 8u32 && ntex.pixels.len() == 256u64
+    let first_r = ntex.pixels[0]
+    let varied = false
+    for p in 0..64u64 {
+        let base = p * 4u64
+        assert ntex.pixels[base + 3u64] == 255u8
+        if ntex.pixels[base] != first_r {
+            varied = true
+        }
+    }
+    assert varied
+
+    let ntex_same = noise_texture(8u32, 4.0, 42u32, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))
+    assert ntex_same.pixels[0] == ntex.pixels[0]
+}
+
+test "shade_pbr and aces_tonemap handle unlit, point light, and extreme hdr" {
+    let mat_unlit = dasp.Material { albedo: color.Rgb.new(0.2, 0.3, 0.4), emissive: color.Rgb.new(0.5, 0.1, 0.0), unlit: true }
+    let empty_lights = dasp.SceneLights { ambient: color.Rgb.new(0.0, 0.0, 0.0), lights: [] }
+    let unlit_out = shade_pbr(math.Vec3.ZERO, math.Vec3.Z, math.Vec3.Z, mat_unlit.albedo, mat_unlit, empty_lights)
+    assert std.f32.abs(unlit_out.r - 0.7) < 1e-4 && std.f32.abs(unlit_out.g - 0.4) < 1e-4 && std.f32.abs(unlit_out.b - 0.4) < 1e-4
+
+    let pt_light = dasp.Light { kind: .Point { pos: math.Vec3.new(0.0, 0.0, 2.0), range: 5.0 }, color: color.Rgb.new(1.0, 1.0, 1.0), intensity: 4.0 }
+    let pt_scene = dasp.SceneLights { ambient: color.Rgb.new(0.0, 0.0, 0.0), lights: [pt_light] }
+    let matte = dasp.Material.matte(color.Rgb.new(0.8, 0.8, 0.8))
+    let near_lit = shade_pbr(math.Vec3.ZERO, math.Vec3.Z, math.Vec3.Z, matte.albedo, matte, pt_scene)
+    let far_lit = shade_pbr(math.Vec3.new(0.0, 0.0, -10.0), math.Vec3.Z, math.Vec3.Z, matte.albedo, matte, pt_scene)
+    assert near_lit.r > 0.01 && far_lit.r == 0.0
+
+    let tm_zero = aces_tonemap(color.Rgb.new(0.0, 0.0, 0.0), 1.0)
+    assert tm_zero.r == 0.0 && tm_zero.g == 0.0 && tm_zero.b == 0.0
+    let tm_huge = aces_tonemap(color.Rgb.new(1e9, 100.0, -5.0), 2.0)
+    assert std.f32.is_finite(tm_huge.r) && tm_huge.r <= 1.0 && tm_huge.r > 0.99
+    assert std.f32.is_finite(tm_huge.g) && tm_huge.g <= 1.0 && tm_huge.g > 0.9
+    assert tm_huge.b == 0.0
+}
+
+priv fn make_quad_y_mesh(x0: f32, x1: f32, z0: f32, z1: f32, y: f32) -> dasp.Mesh {
+    let vertices: Vec<dasp.Vertex> = [
+        dasp.Vertex.new(math.Vec3.new(x0, y, z1), math.Vec3.Y, math.Vec2.new(0.0, 0.0)),
+        dasp.Vertex.new(math.Vec3.new(x1, y, z1), math.Vec3.Y, math.Vec2.new(1.0, 0.0)),
+        dasp.Vertex.new(math.Vec3.new(x1, y, z0), math.Vec3.Y, math.Vec2.new(1.0, 1.0)),
+        dasp.Vertex.new(math.Vec3.new(x0, y, z0), math.Vec3.Y, math.Vec2.new(0.0, 1.0)),
+    ]
+    let indices: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    dasp.Mesh { vertices, indices }
+}
+
+priv fn rgb_luma(c: color.Rgb) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u32 {
+    if a > b { (a - b).to_u32() } else { (b - a).to_u32() }
+}
+
+test "framebuffer hdr buffer initializes to zero and resets on clear" {
+    let fb = Framebuffer.new(4u32, 3u32)?
+    assert fb.hdr.len() == 36u64
+    assert fb.hdr[0] == 0.0f32 && fb.hdr[35] == 0.0f32
+    fb.clear(color.Rgba.new(0.25, 0.5, 0.75, 1.0))
+    assert std.f32.abs(fb.hdr[0] - 0.25) < 1e-5
+    assert std.f32.abs(fb.hdr[1] - 0.5) < 1e-5
+    assert std.f32.abs(fb.hdr[2] - 0.75) < 1e-5
+    assert std.f32.abs(fb.hdr[33] - 0.25) < 1e-5
+    assert std.f32.abs(fb.hdr[34] - 0.5) < 1e-5
+    assert std.f32.abs(fb.hdr[35] - 0.75) < 1e-5
+}
+
+test "render_sky draws bright sun and sky pixels without altering depth" {
+    let fb = Framebuffer.new(32u32, 32u32)?
+    fb.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    // Maps NDC (nx, ny, 0..1) -> near (nx, ny, -1), far (2*nx, 2*ny, -2).
+    let inv_vp = math.Mat4.from_cols(
+        math.Vec4.new(1.0, 0.0, 0.0, 0.0),
+        math.Vec4.new(0.0, 1.0, 0.0, 0.0),
+        math.Vec4.new(0.0, 0.0, 0.0, -0.5),
+        math.Vec4.new(0.0, 0.0, -1.0, 1.0),
+    )
+    let sky = dasp.light.SkyConfig {
+        zenith: color.Rgb.new(0.10, 0.26, 0.68)
+        horizon: color.Rgb.new(0.85, 0.72, 0.58)
+        ground: color.Rgb.new(0.06, 0.06, 0.08)
+        sun_dir: math.Vec3.new(0.0, -0.2136, 0.9764)
+        sun_color: color.Rgb.new(1.0, 0.92, 0.75)
+        sun_intensity: 4.5
+        sun_size: 0.08
+        cloud_coverage: 0.0
+        cloud_seed: 17u32
+    }
+    fb.render_sky(sky, inv_vp, math.Vec3.ZERO)
+    for d in fb.depth {
+        assert d == 1.0f32
+    }
+    let sun_idx = (12u64 * 32u64 + 15u64) * 3u64
+    let gnd_idx = (28u64 * 32u64 + 15u64) * 3u64
+    let hor_idx = (14u64 * 32u64 + 15u64) * 3u64
+    let sun_hdr = color.Rgb.new(fb.hdr[sun_idx], fb.hdr[sun_idx + 1u64], fb.hdr[sun_idx + 2u64])
+    let gnd_hdr = color.Rgb.new(fb.hdr[gnd_idx], fb.hdr[gnd_idx + 1u64], fb.hdr[gnd_idx + 2u64])
+    let hor_hdr = color.Rgb.new(fb.hdr[hor_idx], fb.hdr[hor_idx + 1u64], fb.hdr[hor_idx + 2u64])
+    assert std.f32.is_finite(sun_hdr.r) && std.f32.is_finite(gnd_hdr.r)
+    assert rgb_luma(sun_hdr) > 4.0
+    assert rgb_luma(sun_hdr) > rgb_luma(hor_hdr)
+    assert rgb_luma(hor_hdr) > rgb_luma(gnd_hdr)
+    let sun_px = fb.get_pixel(15u32, 12u32)
+    let gnd_px = fb.get_pixel(15u32, 28u32)
+    assert sun_px[0] > 200u8 && sun_px[3] == 255u8
+    assert sun_px[0] > gnd_px[0]
+}
+
+test "draw_mesh_lit darkens pixels inside directional shadow map" {
+    let sun_dir = math.Vec3.new(0.0, -1.0, 0.0)
+    let lights = dasp.SceneLights {
+        ambient: color.Rgb.new(0.0, 0.0, 0.0)
+        lights: [
+            dasp.Light {
+                kind: .Directional { dir: sun_dir }
+                color: color.Rgb.new(1.0, 1.0, 1.0)
+                intensity: 4.0
+            }
+        ]
+    }
+    let sky = dasp.light.SkyConfig {
+        zenith: color.Rgb.new(0.05, 0.06, 0.08)
+        horizon: color.Rgb.new(0.08, 0.09, 0.10)
+        ground: color.Rgb.new(0.02, 0.02, 0.02)
+        sun_dir
+        sun_color: color.Rgb.new(1.0, 1.0, 1.0)
+        sun_intensity: 0.2
+        cloud_coverage: 0.0
+    }
+    let refl = dasp.light.ReflectionScene.empty()
+    let floor_mesh = make_quad_y_mesh(-3.0, 3.0, -3.0, 3.0, 0.0)
+    let caster_mesh = make_quad_y_mesh(-2.0, 2.0, -2.0, 2.0, 2.0)
+    let mat = dasp.Material.matte(color.Rgb.new(0.8, 0.8, 0.8))
+    let eye = math.Vec3.new(0.0, 4.0, 4.0)
+    let vp = make_test_vp(eye, math.Vec3.ZERO, 0.5, 50.0)
+    let opts = RenderOptions { backface_cull: true, enable_shadows: true, mode: .LitPbr }
+
+    let sm_empty = dasp.light.ShadowMap.for_sun(64u32, sun_dir, math.Vec3.ZERO, 6.0, 0.5, 20.0)
+    let fb_lit = Framebuffer.new(32u32, 32u32)?
+    fb_lit.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let st_lit = RenderStats {}
+    draw_mesh_lit(mut fb_lit, mut st_lit, floor_mesh, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, sky, sm_empty, refl, 1u64, opts)
+
+    let sm_occ = dasp.light.ShadowMap.for_sun(64u32, sun_dir, math.Vec3.ZERO, 6.0, 0.5, 20.0)
+    sm_occ.rasterize_mesh(caster_mesh, math.Mat4.IDENTITY)
+    let fb_shd = Framebuffer.new(32u32, 32u32)?
+    fb_shd.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let st_shd = RenderStats {}
+    draw_mesh_lit(mut fb_shd, mut st_shd, floor_mesh, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, sky, sm_occ, refl, 1u64, opts)
+
+    let c_idx = (16u64 * 32u64 + 16u64) * 3u64
+    let lit_px = fb_lit.get_pixel(16u32, 16u32)
+    let shd_px = fb_shd.get_pixel(16u32, 16u32)
+    assert st_lit.pixels_shaded > 0u64 && st_shd.pixels_shaded > 0u64
+    assert fb_lit.hdr[c_idx] > fb_shd.hdr[c_idx] * 3.0
+    assert lit_px[0] > shd_px[0]
+
+    let fb_off = Framebuffer.new(32u32, 32u32)?
+    fb_off.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let st_off = RenderStats {}
+    let opts_off = RenderOptions { backface_cull: true, enable_shadows: false, mode: .LitPbr }
+    draw_mesh_lit(mut fb_off, mut st_off, floor_mesh, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, sky, sm_occ, refl, 1u64, opts_off)
+    assert std.f32.abs(fb_off.hdr[c_idx] - fb_lit.hdr[c_idx]) < 1e-4
+}
+
+test "metallic mirror reflects brighter than matte dark surface and micro-bump perturbs normal" {
+    let sky = dasp.light.SkyConfig.daylight()
+    let empty_lights = dasp.SceneLights { ambient: color.Rgb.new(0.0, 0.0, 0.0), lights: [] }
+    let refl = dasp.light.ReflectionScene.empty()
+    refl.add(dasp.light.Reflector {
+        tag: 10u64
+        shape: .Sphere { center: math.Vec3.new(0.0, 0.0, 4.0), radius: 1.5 }
+        albedo: color.Rgb.new(0.0, 0.0, 0.0)
+        emissive: color.Rgb.new(3.5, 2.5, 1.0)
+    })
+    let mirror = dasp.Material.mirror(color.Rgb.new(0.95, 0.95, 0.98), 0.05, 0.95)
+    let matte_dark = dasp.Material.matte(color.Rgb.new(0.05, 0.05, 0.05))
+    let c_mirror = shade_pbr_env(math.Vec3.ZERO, math.Vec3.Z, math.Vec3.Z, mirror.albedo, mirror, empty_lights, sky, refl, 1u64, 1.0, true)
+    let c_matte = shade_pbr_env(math.Vec3.ZERO, math.Vec3.Z, math.Vec3.Z, matte_dark.albedo, matte_dark, empty_lights, sky, refl, 1u64, 1.0, true)
+    assert rgb_luma(c_mirror) > rgb_luma(c_matte) * 4.0
+    assert c_mirror.r > c_mirror.b
+
+    let c_no_refl = shade_pbr_env(math.Vec3.ZERO, math.Vec3.Z, math.Vec3.Z, mirror.albedo, mirror, empty_lights, sky, refl, 1u64, 1.0, false)
+    assert std.f32.abs(c_mirror.r - c_no_refl.r) > 0.2
+
+    let dir_lights = dasp.SceneLights.default_sun()
+    let flat_mat = dasp.Material { albedo: color.Rgb.new(0.7, 0.7, 0.7), roughness: 0.35, bump_strength: 0.0 }
+    let bump_mat = dasp.Material { albedo: color.Rgb.new(0.7, 0.7, 0.7), roughness: 0.35, bump_strength: 0.85 }
+    let pos = math.Vec3.new(0.2, 0.3, 0.1)
+    let c_flat = shade_pbr_env(pos, math.Vec3.Y, math.Vec3.new(0.3, 0.9, 0.3), flat_mat.albedo, flat_mat, dir_lights, sky, refl, 1u64, 1.0, false)
+    let c_bump = shade_pbr_env(pos, math.Vec3.Y, math.Vec3.new(0.3, 0.9, 0.3), bump_mat.albedo, bump_mat, dir_lights, sky, refl, 1u64, 1.0, false)
+    assert std.f32.abs(c_flat.r - c_bump.r) > 0.001 || std.f32.abs(c_flat.g - c_bump.g) > 0.001
+}
+
+test "resolve_post bloom spreads single bright hdr pixel to neighbors" {
+    let fb = Framebuffer.new(16u32, 16u32)?
+    fb.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let hot_base = (8u64 * 16u64 + 8u64) * 3u64
+    let hdr_v = fb.hdr.view_of_mut()
+    hdr_v[hot_base] = 12.0f32
+    hdr_v[hot_base + 1u64] = 6.0f32
+    hdr_v[hot_base + 2u64] = 2.0f32
+
+    let opts_nobloom = RenderOptions { enable_bloom: false, vignette: 0.0, mode: .LitPbr }
+    fb.resolve_post(opts_nobloom)
+    assert fb.get_pixel(9u32, 8u32) == [0u8, 0u8, 0u8, 255u8]
+    assert fb.get_pixel(10u32, 8u32) == [0u8, 0u8, 0u8, 255u8]
+
+    let opts_bloom = RenderOptions { enable_bloom: true, bloom_threshold: 1.05, bloom_strength: 0.28, vignette: 0.0, mode: .LitPbr }
+    fb.resolve_post(opts_bloom)
+    let n1 = fb.get_pixel(9u32, 8u32)
+    let n2 = fb.get_pixel(10u32, 8u32)
+    assert n1[0] > 0u8 && n1[0] > n1[1] && n1[1] > n1[2] && n1[3] == 255u8
+    assert n2[0] > 0u8 && n2[3] == 255u8
+    // Linear HDR buffer remains unmodified by post-processing.
+    let nb_base = (8u64 * 16u64 + 9u64) * 3u64
+    assert fb.hdr[nb_base] == 0.0f32
+}
+
+test "draw_mesh_lit supports all six render modes" {
+    let eye = math.Vec3.new(0.0, 0.0, 3.0)
+    let vp = make_test_vp(eye, math.Vec3.ZERO, 1.0, 10.0)
+    let quad_near = make_tri_mesh(math.Vec3.new(-2.0, -2.0, 1.0), math.Vec3.new(2.0, -2.0, 1.0), math.Vec3.new(0.0, 2.0, 1.0), math.Vec3.Z)
+    let quad_far = make_tri_mesh(math.Vec3.new(-4.0, -4.0, -2.0), math.Vec3.new(4.0, -4.0, -2.0), math.Vec3.new(0.0, 4.0, -2.0), math.Vec3.Z)
+    let mat = dasp.Material { albedo: color.Rgb.new(0.2, 0.6, 0.8), metallic: 0.9, roughness: 0.05, reflectivity: 0.9 }
+    let lights = dasp.SceneLights.default_sun()
+    let sky = dasp.light.SkyConfig.daylight()
+    let refl = dasp.light.ReflectionScene.empty()
+    refl.add(dasp.light.Reflector {
+        tag: 20u64
+        shape: .Sphere { center: math.Vec3.new(0.0, 0.0, 4.0), radius: 2.0 }
+        albedo: color.Rgb.new(0.0, 0.0, 0.0)
+        emissive: color.Rgb.new(3.0, 0.1, 0.1)
+    })
+    let sm_empty = dasp.light.ShadowMap.empty()
+
+    let fb_lit = Framebuffer.new(32u32, 32u32)?
+    fb_lit.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let st = RenderStats {}
+    draw_mesh_lit(mut fb_lit, mut st, quad_near, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, sky, sm_empty, refl, 1u64, RenderOptions { mode: .LitPbr })
+    let p_lit = fb_lit.get_pixel(16u32, 16u32)
+    assert st.pixels_shaded > 0u64 && p_lit[3] == 255u8 && (p_lit[0] > 0u8 || p_lit[1] > 0u8 || p_lit[2] > 0u8)
+
+    let fb_alb = Framebuffer.new(32u32, 32u32)?
+    fb_alb.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let st_alb = RenderStats {}
+    draw_mesh_lit(mut fb_alb, mut st_alb, quad_near, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, sky, sm_empty, refl, 1u64, RenderOptions { mode: .Albedo })
+    let p_alb = fb_alb.get_pixel(16u32, 16u32)
+    assert abs_diff_u8(p_alb[0], color.to_srgb_u8(0.2)) <= 1u32
+    assert abs_diff_u8(p_alb[1], color.to_srgb_u8(0.6)) <= 1u32
+    assert abs_diff_u8(p_alb[2], color.to_srgb_u8(0.8)) <= 1u32
+
+    let fb_nrm = Framebuffer.new(32u32, 32u32)?
+    fb_nrm.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let st_nrm = RenderStats {}
+    draw_mesh_lit(mut fb_nrm, mut st_nrm, quad_near, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, sky, sm_empty, refl, 1u64, RenderOptions { mode: .Normals })
+    let p_nrm = fb_nrm.get_pixel(16u32, 16u32)
+    assert p_nrm[2] > p_nrm[0] && p_nrm[2] > p_nrm[1] && abs_diff_u8(p_nrm[0], p_nrm[1]) <= 1u32
+
+    let fb_dn = Framebuffer.new(32u32, 32u32)?
+    let fb_df = Framebuffer.new(32u32, 32u32)?
+    fb_dn.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    fb_df.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let st_dn = RenderStats {}
+    let st_df = RenderStats {}
+    draw_mesh_lit(mut fb_dn, mut st_dn, quad_near, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, sky, sm_empty, refl, 1u64, RenderOptions { mode: .Depth })
+    draw_mesh_lit(mut fb_df, mut st_df, quad_far, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, sky, sm_empty, refl, 1u64, RenderOptions { mode: .Depth })
+    let p_dn = fb_dn.get_pixel(16u32, 16u32)
+    let p_df = fb_df.get_pixel(16u32, 16u32)
+    assert p_dn[0] == p_dn[1] && p_dn[1] == p_dn[2]
+    assert p_dn[0] > 0u8 && p_dn[0] < 255u8 && p_dn[0] > p_df[0]
+
+    let fb_sh = Framebuffer.new(32u32, 32u32)?
+    fb_sh.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let st_sh = RenderStats {}
+    let sun_dir = math.Vec3.new(0.0, -1.0, 0.0)
+    let floor_mesh = make_quad_y_mesh(-3.0, 3.0, -3.0, 3.0, 0.0)
+    let caster_mesh = make_quad_y_mesh(-2.0, 2.0, -2.0, 2.0, 2.0)
+    let sm_occ = dasp.light.ShadowMap.for_sun(64u32, sun_dir, math.Vec3.ZERO, 6.0, 0.5, 20.0)
+    sm_occ.rasterize_mesh(caster_mesh, math.Mat4.IDENTITY)
+    let eye_sh = math.Vec3.new(0.0, 4.0, 4.0)
+    let vp_sh = make_test_vp(eye_sh, math.Vec3.ZERO, 0.5, 50.0)
+    let sun_only = dasp.SceneLights {
+        ambient: color.Rgb.new(0.0, 0.0, 0.0)
+        lights: [dasp.Light { kind: .Directional { dir: sun_dir }, color: color.Rgb.new(1.0, 1.0, 1.0), intensity: 2.0 }]
+    }
+    draw_mesh_lit(mut fb_sh, mut st_sh, floor_mesh, math.Mat4.IDENTITY, mat, .None, vp_sh, eye_sh, sun_only, sky, sm_occ, refl, 1u64, RenderOptions { mode: .Shadows })
+    let p_sh = fb_sh.get_pixel(16u32, 16u32)
+    assert p_sh[0] == p_sh[1] && p_sh[1] == p_sh[2] && p_sh[0] < 60u8
+
+    let fb_sh_lit = Framebuffer.new(32u32, 32u32)?
+    fb_sh_lit.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let st_sh_lit = RenderStats {}
+    draw_mesh_lit(mut fb_sh_lit, mut st_sh_lit, floor_mesh, math.Mat4.IDENTITY, mat, .None, vp_sh, eye_sh, sun_only, sky, sm_empty, refl, 1u64, RenderOptions { mode: .Shadows })
+    assert fb_sh_lit.get_pixel(16u32, 16u32) == [255u8, 255u8, 255u8, 255u8]
+
+    let fb_rf = Framebuffer.new(32u32, 32u32)?
+    fb_rf.clear(color.Rgba.new(0.0, 0.0, 0.0, 1.0))
+    let st_rf = RenderStats {}
+    draw_mesh_lit(mut fb_rf, mut st_rf, quad_near, math.Mat4.IDENTITY, mat, .None, vp, eye, lights, sky, sm_empty, refl, 1u64, RenderOptions { mode: .Reflections })
+    let p_rf = fb_rf.get_pixel(16u32, 16u32)
+    assert p_rf[0].to_u32() > p_rf[1].to_u32() * 2u32 && p_rf[0].to_u32() > p_rf[2].to_u32() * 2u32 && p_rf[3] == 255u8
+}
+

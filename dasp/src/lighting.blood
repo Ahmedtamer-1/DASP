@@ -1,0 +1,765 @@
+/// Atmospheric sky, analytic image-based lighting, scene reflection proxies,
+/// and 3x3 PCF directional shadow mapping for the DASP 3D engine.
+/// Right-handed world space: +X right, +Y up, -Z forward, clip depth [0, 1].
+namespace dasp.light
+
+/// Procedural atmospheric sky and sun configuration.
+/// Kept non-Copy because its size exceeds 64 bytes.
+@derive(Eq)
+pub struct SkyConfig {
+    pub zenith: color.Rgb = color.Rgb.new(0.10, 0.24, 0.56)
+    pub horizon: color.Rgb = color.Rgb.new(0.76, 0.84, 0.94)
+    pub ground: color.Rgb = color.Rgb.new(0.12, 0.13, 0.15)
+    pub sun_dir: math.Vec3 = math.Vec3 { x: -0.45, y: -0.78, z: -0.42 }
+    pub sun_color: color.Rgb = color.Rgb.new(1.0, 0.86, 0.64)
+    pub sun_intensity: f32 = 4.0
+    pub sun_size: f32 = 0.032
+    pub cloud_coverage: f32 = 0.35
+    pub cloud_seed: u32 = 17u32
+}
+
+/// Analytic proxy shape used for fast secondary scene reflections.
+@derive(Copy, Eq)
+pub enum ReflectorShape {
+    Sphere { center: math.Vec3, radius: f32 }
+    Box { bounds: math.Aabb }
+    Plane { y: f32 }
+}
+
+/// Surface proxy entry inside a `ReflectionScene`.
+@derive(Copy, Eq)
+pub struct Reflector {
+    pub tag: u64
+    pub shape: ReflectorShape
+    pub albedo: color.Rgb
+    pub emissive: color.Rgb = color.Rgb.new(0.0, 0.0, 0.0)
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.5
+    pub checkered: bool = false
+}
+
+/// Collection of analytic scene proxies queried by mirror and glossy surfaces.
+pub struct ReflectionScene {
+    pub items: Vec<Reflector> = []
+}
+
+/// Orthographic directional shadow map storing normalized depth in `[0, 1]`.
+pub struct ShadowMap {
+    pub size: u32
+    pub light_vp: math.Mat4
+    pub depth: Vec<f32>
+    pub bias: f32 = 0.003
+    pub normal_bias: f32 = 0.045
+}
+
+@derive(Copy)
+priv struct RayHitInfo {
+    t: f32
+    pos: math.Vec3
+    normal: math.Vec3
+}
+
+priv fn clean_f32(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0 }
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        return lo
+    }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span = max_f32(edge1 - edge0, 1e-6)
+    let t = clamp_f32((clean_f32(x) - edge0) / span, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn safe_pow(base: f32, exp: f32) -> f32 {
+    if !std.f32.is_finite(base) || !std.f32.is_finite(exp) || base <= 0.0 {
+        return 0.0
+    }
+    let val = std.f32.pow(base, exp)
+    if std.f32.is_finite(val) && val > 0.0 { val } else { 0.0 }
+}
+
+priv fn non_neg_rgb(c: color.Rgb) -> color.Rgb {
+    color.Rgb.new(
+        max_f32(clean_f32(c.r), 0.0),
+        max_f32(clean_f32(c.g), 0.0),
+        max_f32(clean_f32(c.b), 0.0),
+    )
+}
+
+priv fn rgb_add(a: color.Rgb, b: color.Rgb) -> color.Rgb {
+    color.Rgb.new(a.r + b.r, a.g + b.g, a.b + b.b)
+}
+
+priv fn rgb_mul(a: color.Rgb, b: color.Rgb) -> color.Rgb {
+    color.Rgb.new(a.r * b.r, a.g * b.g, a.b * b.b)
+}
+
+priv fn rgb_scale(a: color.Rgb, s: f32) -> color.Rgb {
+    color.Rgb.new(a.r * s, a.g * s, a.b * s)
+}
+
+priv fn rgb_lerp(a: color.Rgb, b: color.Rgb, t: f32) -> color.Rgb {
+    color.Rgb.new(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+    )
+}
+
+priv fn safe_normalize(v: math.Vec3) -> math.Vec3 {
+    if !v.is_finite() {
+        return math.Vec3.ZERO
+    }
+    v.normalize_or_zero()
+}
+
+priv fn safe_normalize_or(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    let n = safe_normalize(v)
+    if n.length_sq() > 1e-6 { n } else { fallback }
+}
+
+priv fn sun_to_dir(sun_dir: math.Vec3) -> math.Vec3 {
+    safe_normalize_or(sun_dir.neg(), math.Vec3.Y)
+}
+
+priv fn reflect_dir_vec(incident: math.Vec3, normal: math.Vec3) -> math.Vec3 {
+    let d = 2.0 * incident.dot(normal)
+    safe_normalize_or(incident.sub(normal.scale(d)), normal)
+}
+
+priv fn axis_face_sign(rel_axis: f32, dir_axis: f32) -> f32 {
+    if rel_axis > 0.0 {
+        1.0
+    } else if rel_axis < 0.0 {
+        -1.0
+    } else if dir_axis > 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+priv fn sample_hemisphere_band(sky: SkyConfig, dir_y: f32, horizon_scale: f32) -> color.Rgb {
+    let g_col = non_neg_rgb(sky.ground)
+    let h_col = rgb_scale(non_neg_rgb(sky.horizon), horizon_scale)
+    let z_col = non_neg_rgb(sky.zenith)
+    if dir_y >= 0.0 {
+        rgb_lerp(h_col, z_col, clamp_f32(dir_y, 0.0, 1.0))
+    } else {
+        rgb_lerp(h_col, g_col, clamp_f32(-dir_y, 0.0, 1.0))
+    }
+}
+
+/// Low-angle warm sunset sky with deep cobalt zenith and golden Mie glow.
+pub fn SkyConfig.golden_hour() -> SkyConfig {
+    SkyConfig {
+        zenith: color.Rgb.new(0.03, 0.09, 0.32)
+        horizon: color.Rgb.new(0.88, 0.38, 0.16)
+        ground: color.Rgb.new(0.04, 0.04, 0.07)
+        sun_dir: math.Vec3 { x: 0.44, y: -0.24, z: 0.86 }
+        sun_color: color.Rgb.new(1.0, 0.78, 0.42)
+        sun_intensity: 4.5
+        sun_size: 0.045
+        cloud_coverage: 0.38
+        cloud_seed: 17u32
+    }
+}
+
+/// Crisp high-sun daylight sky with cool blue zenith and bright horizon haze.
+pub fn SkyConfig.daylight() -> SkyConfig {
+    SkyConfig {
+        zenith: color.Rgb.new(0.12, 0.34, 0.78)
+        horizon: color.Rgb.new(0.78, 0.88, 0.98)
+        ground: color.Rgb.new(0.16, 0.18, 0.17)
+        sun_dir: math.Vec3 { x: -0.35, y: -0.84, z: -0.42 }
+        sun_color: color.Rgb.new(1.0, 0.96, 0.88)
+        sun_intensity: 4.2
+        sun_size: 0.030
+        cloud_coverage: 0.30
+        cloud_seed: 42u32
+    }
+}
+
+/// Dark studio night sky lit by a cool soft moon key light.
+pub fn SkyConfig.studio_night() -> SkyConfig {
+    SkyConfig {
+        zenith: color.Rgb.new(0.02, 0.03, 0.08)
+        horizon: color.Rgb.new(0.09, 0.12, 0.22)
+        ground: color.Rgb.new(0.03, 0.03, 0.04)
+        sun_dir: math.Vec3 { x: -0.42, y: -0.66, z: -0.62 }
+        sun_color: color.Rgb.new(0.72, 0.82, 1.0)
+        sun_intensity: 1.4
+        sun_size: 0.026
+        cloud_coverage: 0.16
+        cloud_seed: 99u32
+    }
+}
+
+/// Evaluates HDR sky radiance along `dir`, including Rayleigh gradient,
+/// Mie scatter glow, procedural fBm clouds, and HDR sun disc.
+pub fn SkyConfig.sample_sky(sky: SkyConfig, dir: math.Vec3) -> color.Rgb {
+    let d = safe_normalize_or(dir, math.Vec3.Y)
+    let to_sun = sun_to_dir(sky.sun_dir)
+    let zenith_c = non_neg_rgb(sky.zenith)
+    let horizon_c = non_neg_rgb(sky.horizon)
+    let ground_c = non_neg_rgb(sky.ground)
+    let sun_col = non_neg_rgb(sky.sun_color)
+    let sun_int = max_f32(clean_f32(sky.sun_intensity), 0.0)
+
+    if d.y < 0.0 {
+        let down_t = safe_pow(clamp_f32(-d.y, 0.0, 1.0), 0.55)
+        let horizon_ground = rgb_scale(horizon_c, 0.45)
+        return non_neg_rgb(rgb_lerp(horizon_ground, ground_c, down_t))
+    }
+
+    let y = clamp_f32(d.y, 0.0, 1.0)
+    let grad_t = safe_pow(1.0 - y, 5.5)
+    let sky_col = rgb_lerp(zenith_c, horizon_c, grad_t)
+
+    let raw_sun_dot = clean_f32(d.dot(to_sun))
+    let sun_dot = max_f32(raw_sun_dot, 0.0)
+    let mie = safe_pow(sun_dot, 8.0) * 0.45 + safe_pow(sun_dot, 64.0) * 1.4
+    let mie_scale = sun_int * 0.25
+    sky_col = rgb_add(sky_col, rgb_scale(sun_col, mie * mie_scale))
+
+    let cov = clamp_f32(sky.cloud_coverage, 0.0, 1.0)
+    let cloud_mask: f32 = 0.0
+    if cov > 0.001 && y > 0.02 {
+        let denom = y + 0.15
+        let cu = (d.x / denom) * 1.4
+        let cv = (d.z / denom) * 1.4
+        let gen = noise.Noise { seed: sky.cloud_seed }
+        let spec = noise.Fractal {
+            basis: .Perlin
+            kind: .Fbm
+            octaves: 4u32
+            lacunarity: 2.0
+            gain: 0.5
+        }
+        let n_val = clean_f32(gen.fractal2(cu, cv, spec).value)
+        let n01 = clamp_f32(n_val * 0.5 + 0.5, 0.0, 1.0)
+        let edge_lo = clamp_f32(0.72 - cov * 0.55, 0.05, 0.90)
+        let edge_hi = clamp_f32(edge_lo + 0.24, edge_lo + 0.01, 1.0)
+        let horizon_fade = smoothstep_f32(0.02, 0.25, y)
+        cloud_mask = smoothstep_f32(edge_lo, edge_hi, n01) * horizon_fade * 0.75
+        if cloud_mask > 0.001 {
+            let cloud_base = rgb_add(rgb_scale(horizon_c, 0.7), rgb_scale(zenith_c, 0.3))
+            let warm_term = (0.28 + 0.55 * safe_pow(sun_dot, 6.0)) * (sun_int * 0.18)
+            let depth_shade = 0.78 + 0.22 * (1.0 - n01)
+            let cloud_lit = rgb_scale(rgb_add(cloud_base, rgb_scale(sun_col, warm_term)), depth_shade)
+            sky_col = rgb_lerp(sky_col, cloud_lit, cloud_mask)
+        }
+    }
+
+    let sun_rad = clamp_f32(sky.sun_size, 0.002, 0.5)
+    let cos_outer = std.f32.cos(sun_rad)
+    let cos_inner = max_f32(std.f32.cos(sun_rad * 0.72), cos_outer + 1e-5)
+    if raw_sun_dot > cos_outer {
+        let edge = smoothstep_f32(cos_outer, cos_inner, raw_sun_dot)
+        let disc_atten = 1.0 - cloud_mask * 0.35
+        let disc_hdr = sun_int * 3.0 * edge * disc_atten
+        sky_col = rgb_add(sky_col, rgb_scale(sun_col, disc_hdr))
+    }
+
+    non_neg_rgb(sky_col)
+}
+
+/// Evaluates roughness-filtered specular sky IBL along reflection direction `refl_dir`.
+pub fn SkyConfig.sample_ibl_specular(sky: SkyConfig, refl_dir: math.Vec3, roughness: f32) -> color.Rgb {
+    let r = clamp_f32(roughness, 0.0, 1.0)
+    let d = safe_normalize_or(refl_dir, math.Vec3.Y)
+    let sharp = sky.sample_sky(d)
+    if r <= 0.001 {
+        return sharp
+    }
+    let band = sample_hemisphere_band(sky, d.y, 0.72)
+    let to_sun = sun_to_dir(sky.sun_dir)
+    let sun_dot = max_f32(clean_f32(d.dot(to_sun)), 0.0)
+    let sun_int = max_f32(clean_f32(sky.sun_intensity), 0.0)
+    let lobe_exp = max_f32(2.0 + (1.0 - r) * 18.0, 2.0)
+    let lobe_gain = (0.35 + 0.55 * (1.0 - r)) * sun_int * 0.25
+    let rough_env = rgb_add(band, rgb_scale(non_neg_rgb(sky.sun_color), safe_pow(sun_dot, lobe_exp) * lobe_gain))
+    let blend = smoothstep_f32(0.0, 1.0, r)
+    non_neg_rgb(rgb_lerp(sharp, rough_env, blend))
+}
+
+/// Evaluates soft 3-band diffuse irradiance with a gentle sun-direction warm fill.
+pub fn SkyConfig.sample_ibl_diffuse(sky: SkyConfig, normal: math.Vec3) -> color.Rgb {
+    let n = safe_normalize_or(normal, math.Vec3.Y)
+    let band = sample_hemisphere_band(sky, n.y, 0.55)
+    let to_sun = sun_to_dir(sky.sun_dir)
+    let sun_wrap = clamp_f32(clean_f32(n.dot(to_sun)) * 0.5 + 0.5, 0.0, 1.0)
+    let sun_int = max_f32(clean_f32(sky.sun_intensity), 0.0)
+    let fill_weight = safe_pow(sun_wrap, 2.0) * sun_int * 0.06
+    non_neg_rgb(rgb_add(band, rgb_scale(non_neg_rgb(sky.sun_color), fill_weight)))
+}
+
+/// Creates an empty reflection proxy scene.
+pub fn ReflectionScene.empty() -> ReflectionScene {
+    ReflectionScene { items: [] }
+}
+
+/// Appends an analytic reflector proxy to the scene.
+pub fn ReflectionScene.add(mut s: ReflectionScene, r: Reflector) {
+    s.items.push(r)
+}
+
+priv fn intersect_sphere(ray: math.Ray, center: math.Vec3, radius: f32) -> Option<RayHitInfo> {
+    if !center.is_finite() || !std.f32.is_finite(radius) || radius <= 0.0 {
+        return .None
+    }
+    let ocx = ray.origin.x.to_f64() - center.x.to_f64()
+    let ocy = ray.origin.y.to_f64() - center.y.to_f64()
+    let ocz = ray.origin.z.to_f64() - center.z.to_f64()
+    let dx = ray.dir.x.to_f64()
+    let dy = ray.dir.y.to_f64()
+    let dz = ray.dir.z.to_f64()
+    let r = radius.to_f64()
+    let a = dx * dx + dy * dy + dz * dz
+    if a <= 1e-12 {
+        return .None
+    }
+    let b = ocx * dx + ocy * dy + ocz * dz
+    let c = ocx * ocx + ocy * ocy + ocz * ocz - r * r
+    let disc = b * b - a * c
+    if disc < 0.0 {
+        return .None
+    }
+    let sq = std.f64.sqrt(disc)
+    let t0 = (-b - sq) / a
+    let t1 = (-b + sq) / a
+    let t_f64 = if t0 > 0.001 {
+        t0
+    } else if t1 > 0.001 {
+        t1
+    } else {
+        return .None
+    }
+    let t = t_f64.to_f32()
+    if !std.f32.is_finite(t) || t <= 0.001 {
+        return .None
+    }
+    let pos = ray.at(t)
+    let n = safe_normalize_or(pos.sub(center), ray.dir.neg())
+    let normal = if n.dot(ray.dir) > 0.0 { n.neg() } else { n }
+    .Some(RayHitInfo { t, pos, normal })
+}
+
+priv fn intersect_box(ray: math.Ray, bounds: math.Aabb) -> Option<RayHitInfo> {
+    if !bounds.is_finite() || bounds.is_empty() {
+        return .None
+    }
+    let .Some(t) = math.Ray.intersect_aabb(ray, bounds) else {
+        return .None
+    }
+    if !std.f32.is_finite(t) || t <= 0.001 {
+        return .None
+    }
+    let pos = ray.at(t)
+    let center = bounds.center()
+    let half = bounds.max.sub(bounds.min).scale(0.5)
+    let rel = pos.sub(center)
+    let n = if half.x <= 0.0 && half.y <= 0.0 && half.z <= 0.0 {
+        ray.dir.neg()
+    } else {
+        let nx = if half.x > 0.0 { std.f32.abs(rel.x) / half.x } else { std.f32.INFINITY }
+        let ny = if half.y > 0.0 { std.f32.abs(rel.y) / half.y } else { std.f32.INFINITY }
+        let nz = if half.z > 0.0 { std.f32.abs(rel.z) / half.z } else { std.f32.INFINITY }
+        if nx >= ny && nx >= nz {
+            math.Vec3.new(axis_face_sign(rel.x, ray.dir.x), 0.0, 0.0)
+        } else if ny >= nz {
+            math.Vec3.new(0.0, axis_face_sign(rel.y, ray.dir.y), 0.0)
+        } else {
+            math.Vec3.new(0.0, 0.0, axis_face_sign(rel.z, ray.dir.z))
+        }
+    }
+    let normal = if n.dot(ray.dir) > 0.0 { n.neg() } else { n }
+    .Some(RayHitInfo { t, pos, normal })
+}
+
+priv fn intersect_plane_y(ray: math.Ray, y: f32) -> Option<RayHitInfo> {
+    if !std.f32.is_finite(y) || std.f32.abs(ray.dir.y) <= 1e-6 {
+        return .None
+    }
+    let t = (y - ray.origin.y) / ray.dir.y
+    if !std.f32.is_finite(t) || t <= 0.001 {
+        return .None
+    }
+    let pos = ray.at(t)
+    let normal = if ray.dir.y < 0.0 { math.Vec3.Y } else { math.Vec3.new(0.0, -1.0, 0.0) }
+    .Some(RayHitInfo { t, pos, normal })
+}
+
+priv fn apply_checker(base: color.Rgb, pos: math.Vec3, normal: math.Vec3) -> color.Rgb {
+    // Bias slightly inward along the normal so flat box faces never flicker on tile borders.
+    let p = pos.sub(normal.scale(0.002))
+    let parity = if std.f32.abs(normal.y) > 0.7 {
+        std.f32.floor(p.x).to_i64() + std.f32.floor(p.z).to_i64()
+    } else {
+        std.f32.floor(p.x * 2.0).to_i64()
+            + std.f32.floor(p.y * 2.0).to_i64()
+            + std.f32.floor(p.z * 2.0).to_i64()
+    }
+    let even = (((parity % 2i64) + 2i64) % 2i64) == 0i64
+    if even { base } else { rgb_scale(base, 0.35) }
+}
+
+priv fn shade_reflector_hit(
+    pos: math.Vec3,
+    normal: math.Vec3,
+    view_dir: math.Vec3,
+    albedo_in: color.Rgb,
+    emissive_in: color.Rgb,
+    metallic_in: f32,
+    roughness_in: f32,
+    checkered: bool,
+    sky: SkyConfig,
+    lights: dasp.SceneLights,
+) -> color.Rgb {
+    let metallic = clamp_f32(metallic_in, 0.0, 1.0)
+    let roughness = clamp_f32(roughness_in, 0.045, 1.0)
+    let base_raw = non_neg_rgb(albedo_in)
+    let albedo = if checkered { apply_checker(base_raw, pos, normal) } else { base_raw }
+    let emissive = non_neg_rgb(emissive_in)
+    let diff_albedo = rgb_scale(albedo, 1.0 - metallic * 0.85)
+    let f0 = rgb_lerp(color.Rgb.new(0.04, 0.04, 0.04), albedo, metallic)
+    let shininess = max_f32(4.0 + (1.0 - roughness) * (1.0 - roughness) * 96.0, 4.0)
+    let spec_weight = 0.25 + (1.0 - roughness) * 0.75
+
+    let direct = color.Rgb.new(0.0, 0.0, 0.0)
+    for light in lights.lights {
+        let l_dir = math.Vec3.ZERO
+        let att: f32 = 0.0
+        match light.kind {
+            .Directional { dir } => {
+                l_dir = safe_normalize(dir.neg())
+                att = 1.0
+            }
+            .Point { pos: lpos, range } => {
+                let to_light = lpos.sub(pos)
+                let dist_sq = to_light.length_sq()
+                let dist = std.f32.sqrt(max_f32(clean_f32(dist_sq), 0.0))
+                if std.f32.is_finite(range) && range > 0.0 && dist < range && dist > 1e-5 {
+                    let ratio = dist / range
+                    let r2 = ratio * ratio
+                    let win = clamp_f32(1.0 - r2 * r2, 0.0, 1.0)
+                    att = (win * win) / max_f32(dist_sq, 0.01)
+                    l_dir = to_light.scale(1.0 / dist)
+                }
+            }
+        }
+        let intensity = max_f32(clean_f32(light.intensity), 0.0)
+        let n_dot_l = max_f32(clean_f32(normal.dot(l_dir)), 0.0)
+        if att > 0.0 && intensity > 0.0 && n_dot_l > 0.0 {
+            let h = safe_normalize_or(view_dir.add(l_dir), normal)
+            let n_dot_h = max_f32(clean_f32(normal.dot(h)), 0.0)
+            let spec_lobe = safe_pow(n_dot_h, shininess) * spec_weight
+            let diff_term = rgb_scale(diff_albedo, std.f32.INV_PI)
+            let spec_term = rgb_scale(f0, spec_lobe)
+            let radiance = rgb_scale(non_neg_rgb(light.color), intensity * att * n_dot_l)
+            direct = rgb_add(direct, rgb_mul(rgb_add(diff_term, spec_term), radiance))
+        }
+    }
+
+    let ibl_diff = rgb_mul(diff_albedo, rgb_scale(sky.sample_ibl_diffuse(normal), 0.75))
+    let total = rgb_add(rgb_add(direct, ibl_diff), emissive)
+    if metallic > 0.01 {
+        let rdir = reflect_dir_vec(view_dir.neg(), normal)
+        let env_refl = rgb_mul(albedo, sky.sample_ibl_specular(rdir, roughness))
+        total = rgb_add(total, rgb_scale(env_refl, metallic * 0.65))
+    }
+    non_neg_rgb(total)
+}
+
+/// Traces a single analytic reflection ray against `s`, ignoring `skip_tag`.
+/// Smooth surfaces return sharp hits; rough surfaces blend into blurred sky IBL.
+pub fn ReflectionScene.trace(
+    s: ReflectionScene,
+    origin: math.Vec3,
+    dir: math.Vec3,
+    skip_tag: u64,
+    sky: SkyConfig,
+    lights: dasp.SceneLights,
+    roughness: f32,
+) -> color.Rgb {
+    let ndir = safe_normalize_or(dir, math.Vec3.Y)
+    let r = clamp_f32(roughness, 0.0, 1.0)
+    let env = sky.sample_ibl_specular(ndir, r)
+    if !origin.is_finite() {
+        return env
+    }
+    let ray = math.Ray.new(origin.add(ndir.scale(0.015)), ndir)
+    let found = false
+    let best_t: f32 = 80.0
+    let best_pos = math.Vec3.ZERO
+    let best_n = math.Vec3.Y
+    let best_albedo = color.Rgb.new(0.0, 0.0, 0.0)
+    let best_emissive = color.Rgb.new(0.0, 0.0, 0.0)
+    let best_metallic: f32 = 0.0
+    let best_roughness: f32 = 0.5
+    let best_checkered = false
+
+    for item in s.items {
+        if item.tag == skip_tag {
+            continue
+        }
+        let hit_opt: Option<RayHitInfo> = match item.shape {
+            .Sphere { center, radius } => intersect_sphere(ray, center, radius)
+            .Box { bounds } => intersect_box(ray, bounds)
+            .Plane { y } => intersect_plane_y(ray, y)
+        }
+        if hit_opt is .Some(hit) {
+            if hit.t > 0.001 && hit.t < best_t {
+                found = true
+                best_t = hit.t
+                best_pos = hit.pos
+                best_n = hit.normal
+                best_albedo = item.albedo
+                best_emissive = item.emissive
+                best_metallic = item.metallic
+                best_roughness = item.roughness
+                best_checkered = item.checkered
+            }
+        }
+    }
+
+    if !found {
+        return env
+    }
+    let hit_col = shade_reflector_hit(
+        best_pos,
+        best_n,
+        ndir.neg(),
+        best_albedo,
+        best_emissive,
+        best_metallic,
+        best_roughness,
+        best_checkered,
+        sky,
+        lights,
+    )
+    let clarity = safe_pow(1.0 - r, 1.5)
+    non_neg_rgb(rgb_lerp(env, hit_col, clarity))
+}
+
+/// Returns an empty disabled shadow map.
+pub fn ShadowMap.empty() -> ShadowMap {
+    ShadowMap {
+        size: 0u32
+        light_vp: math.Mat4.IDENTITY
+        depth: []
+        bias: 0.003
+        normal_bias: 0.045
+    }
+}
+
+/// Allocates an orthographic directional shadow map framed around `focus`.
+pub fn ShadowMap.for_sun(
+    size: u32,
+    sun_dir: math.Vec3,
+    focus: math.Vec3,
+    extent: f32,
+    near: f32,
+    far: f32,
+) -> ShadowMap {
+    if size == 0u32 {
+        return ShadowMap.empty()
+    }
+    let ext = if std.f32.is_finite(extent) && extent > 0.0 { extent } else { 12.0 }
+    let z_near = if std.f32.is_finite(near) && near > 0.0 { near } else { 0.1 }
+    let z_far = if std.f32.is_finite(far) && far > z_near { far } else { z_near + 40.0 }
+    let sun_n = safe_normalize_or(sun_dir, math.Vec3.new(0.0, -1.0, 0.0))
+    let center = if focus.is_finite() { focus } else { math.Vec3.ZERO }
+    let up = if std.f32.abs(sun_n.y) > 0.98 { math.Vec3.X } else { math.Vec3.Y }
+    let dist = (z_near + z_far) * 0.5
+    let eye = center.sub(sun_n.scale(dist))
+    let view = math.Mat4.look_at_rh(eye, center, up)
+    let proj = math.Mat4.orthographic_rh_zo(-ext, ext, -ext, ext, z_near, z_far)
+    let count = size.to_u64() * size.to_u64()
+    ShadowMap {
+        size
+        light_vp: proj.mul(view)
+        depth: std.Vec.filled<f32>(count, 1.0f32)
+        bias: 0.003
+        normal_bias: 0.045
+    }
+}
+
+/// Resets every shadow depth texel to `1.0`.
+pub fn ShadowMap.clear(mut sm: ShadowMap) {
+    for d in mut sm.depth {
+        d = 1.0f32
+    }
+}
+
+priv fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+priv fn write_shadow_depth(mut sm: ShadowMap, idx: u64, z: f32) {
+    let depths = sm.depth.view_of_mut()
+    depths[idx] = z
+}
+
+/// Rasterizes depth-only triangles into the shadow map (double-sided so thin casters block light).
+pub fn ShadowMap.rasterize_mesh(mut sm: ShadowMap, mesh: view dasp.Mesh, model: math.Mat4) {
+    if sm.size == 0u32 {
+        return
+    }
+    let size_u64 = sm.size.to_u64()
+    if sm.depth.len() < size_u64 * size_u64 {
+        return
+    }
+    let mvp = sm.light_vp.mul(model)
+    let sf = sm.size.to_f32()
+    let max_coord_f = (sm.size - 1u32).to_f32()
+    let tri_count = mesh.indices.len() / 3u64
+    let vert_count = mesh.vertices.len()
+
+    for t in 0..tri_count {
+        let base = t * 3u64
+        let i0 = mesh.indices[base].to_u64()
+        let i1 = mesh.indices[base + 1u64].to_u64()
+        let i2 = mesh.indices[base + 2u64].to_u64()
+        if i0 >= vert_count || i1 >= vert_count || i2 >= vert_count {
+            continue
+        }
+        let c0 = mvp.mul_vec4(mesh.vertices[i0].pos.extend(1.0))
+        let c1 = mvp.mul_vec4(mesh.vertices[i1].pos.extend(1.0))
+        let c2 = mvp.mul_vec4(mesh.vertices[i2].pos.extend(1.0))
+        if !c0.is_finite() || !c1.is_finite() || !c2.is_finite() {
+            continue
+        }
+        if c0.w <= 1e-5 || c1.w <= 1e-5 || c2.w <= 1e-5 {
+            continue
+        }
+        let inv_w0 = 1.0 / c0.w
+        let inv_w1 = 1.0 / c1.w
+        let inv_w2 = 1.0 / c2.w
+        let s0x = (c0.x * inv_w0 * 0.5 + 0.5) * sf
+        let s0y = (1.0 - (c0.y * inv_w0 * 0.5 + 0.5)) * sf
+        let s0z = c0.z * inv_w0
+        let s1x = (c1.x * inv_w1 * 0.5 + 0.5) * sf
+        let s1y = (1.0 - (c1.y * inv_w1 * 0.5 + 0.5)) * sf
+        let s1z = c1.z * inv_w1
+        let s2x = (c2.x * inv_w2 * 0.5 + 0.5) * sf
+        let s2y = (1.0 - (c2.y * inv_w2 * 0.5 + 0.5)) * sf
+        let s2z = c2.z * inv_w2
+        if !std.f32.is_finite(s0x) || !std.f32.is_finite(s0y) || !std.f32.is_finite(s0z) {
+            continue
+        }
+        if !std.f32.is_finite(s1x) || !std.f32.is_finite(s1y) || !std.f32.is_finite(s1z) {
+            continue
+        }
+        if !std.f32.is_finite(s2x) || !std.f32.is_finite(s2y) || !std.f32.is_finite(s2z) {
+            continue
+        }
+        let area = (s1x - s0x) * (s2y - s0y) - (s1y - s0y) * (s2x - s0x)
+        if !std.f32.is_finite(area) || std.f32.abs(area) < 1e-5 {
+            continue
+        }
+        let min_xf = std.f32.floor(min_f32(s0x, min_f32(s1x, s2x)))
+        let max_xf = std.f32.ceil(max_f32(s0x, max_f32(s1x, s2x)))
+        let min_yf = std.f32.floor(min_f32(s0y, min_f32(s1y, s2y)))
+        let max_yf = std.f32.ceil(max_f32(s0y, max_f32(s1y, s2y)))
+        if max_xf < 0.0 || max_yf < 0.0 || min_xf >= sf || min_yf >= sf {
+            continue
+        }
+        let min_x = clamp_f32(min_xf, 0.0, max_coord_f).to_u64()
+        let max_x = clamp_f32(max_xf, 0.0, max_coord_f).to_u64()
+        let min_y = clamp_f32(min_yf, 0.0, max_coord_f).to_u64()
+        let max_y = clamp_f32(max_yf, 0.0, max_coord_f).to_u64()
+        let inv_area = 1.0 / area
+
+        for y in min_y..(max_y + 1u64) {
+            let py = y.to_f32() + 0.5
+            let row_base = y * size_u64
+            for x in min_x..(max_x + 1u64) {
+                let px = x.to_f32() + 0.5
+                let w0 = edge_fn(s1x, s1y, s2x, s2y, px, py) * inv_area
+                let w1 = edge_fn(s2x, s2y, s0x, s0y, px, py) * inv_area
+                let w2 = edge_fn(s0x, s0y, s1x, s1y, px, py) * inv_area
+                if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+                    let z = w0 * s0z + w1 * s1z + w2 * s2z
+                    let idx = row_base + x
+                    if std.f32.is_finite(z) && z >= 0.0 && z <= 1.0 && z < sm.depth[idx] {
+                        write_shadow_depth(mut sm, idx, z)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates 3x3 PCF shadow visibility in `[0.0, 1.0]` (1.0 = fully lit, 0.0 = shadowed).
+pub fn ShadowMap.sample_pcf(
+    sm: ShadowMap,
+    world_pos: math.Vec3,
+    world_normal: math.Vec3,
+    to_sun: math.Vec3,
+) -> f32 {
+    if sm.size == 0u32 {
+        return 1.0
+    }
+    let size_u64 = sm.size.to_u64()
+    if sm.depth.len() < size_u64 * size_u64 || !world_pos.is_finite() {
+        return 1.0
+    }
+    let n = safe_normalize(world_normal)
+    let l = safe_normalize(to_sun)
+    let n_dot_l = clamp_f32(clean_f32(n.dot(l)), 0.0, 1.0)
+    let n_offset = sm.normal_bias * (1.0 - n_dot_l) + sm.normal_bias * 0.25
+    let biased_pos = world_pos.add(n.scale(n_offset))
+    let clip = sm.light_vp.mul_vec4(biased_pos.extend(1.0))
+    if !clip.is_finite() || std.f32.abs(clip.w) <= 1e-5 {
+        return 1.0
+    }
+    let inv_w = 1.0 / clip.w
+    let u = clip.x * inv_w * 0.5 + 0.5
+    let v = 1.0 - (clip.y * inv_w * 0.5 + 0.5)
+    let z = clip.z * inv_w
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) || !std.f32.is_finite(z) {
+        return 1.0
+    }
+    if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 || z < 0.0 || z > 1.0 {
+        return 1.0
+    }
+    let slope_bias = sm.bias * (1.0 + 2.0 * (1.0 - n_dot_l))
+    let ref_z = z - slope_bias
+    let max_coord = (sm.size - 1u32).to_i64()
+    let sf = sm.size.to_f32()
+    let cx = std.f32.floor(u * sf).to_i64()
+    let cy = std.f32.floor(v * sf).to_i64()
+    let lit: f32 = 0.0
+    for dy_i in 0u64..3u64 {
+        let dy = dy_i.to_i64() - 1i64
+        let ty = clamp_i64(cy + dy, 0i64, max_coord).to_u64()
+        let row_base = ty * size_u64
+        for dx_i in 0u64..3u64 {
+            let dx = dx_i.to_i64() - 1i64
+            let tx = clamp_i64(cx + dx, 0i64, max_coord).to_u64()
+            if ref_z <= sm.depth[row_base + tx] {
+                lit += 1.0
+            }
+        }
+    }
+    lit / 9.0
+}

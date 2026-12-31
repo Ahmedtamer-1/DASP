@@ -1,0 +1,144 @@
+<div align="center">
+
+# DASP
+
+**Pure-Blood 3D Game Engine — Zero FFI, PBR, Soft Shadows, Reflections, Bloom, Studio HUD & Multi-Format Export**
+
+[Features](#features) · [Gallery](#gallery) · [Architecture](#architecture) · [Quickstart](#quickstart) · [CLI & Exports](#cli-flags) · [Roadmap](#roadmap)
+
+<br>
+
+![DASP Golden-Hour PBR Hero Render](docs/assets/hero.png)
+
+</div>
+
+DASP is a general-purpose 3D game engine written in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`). Its core engine package (`dasp`) has `caps: []` and zero FFI — covering an ECS scene graph, procedural geometry + Wavefront `.obj` loading, fixed-timestep physics, atmospheric sky/IBL lighting, 3×3 PCF soft shadows, analytic scene/mirror reflections, separable HDR bloom, an in-engine Studio HUD, a multi-format asset/HTML5 export suite, and a `gpu.Gpu` render-pass backend.
+
+---
+
+## Gallery
+
+### Live Motion & Render Pipeline
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/turntable.gif" alt="DASP 3D Turntable & Physics Simulation" width="100%">
+      <br><sub><b>Turntable &amp; Physics Simulation</b> — Blood CPU PBR render of bouncing metallic sphere, hierarchical spinning cube, glowing cyan crystal, sky dome, soft shadows &amp; mirror pool reflections.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/render_modes.gif" alt="DASP Render Modes Cycle" width="100%">
+      <br><sub><b>Render Modes Cycle</b> — Cycling <code>Lit PBR</code>, <code>Reflections</code>, <code>Shadows</code>, <code>Normals</code>, <code>Depth</code>, and <code>Albedo</code> with the live in-engine Studio HUD.</sub>
+    </td>
+  </tr>
+</table>
+
+### Studio HUD & Debug Render Passes
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/studio_hud.png" alt="DASP Studio HUD with Telemetry and Shadow Map PiP" width="100%">
+      <br><sub><b>Studio HUD Overlay</b> — Real-time 5×7 bitmap telemetry, <code>SHD</code>/<code>RFL</code>/<code>BLM</code> pass pills, coverage bar &amp; live Shadow Map depth PiP.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/render_passes.png" alt="DASP 2x2 Render Passes Grid" width="100%">
+      <br><sub><b>Render Passes Grid</b> — <code>Reflections</code> (top-left), <code>Shadows</code> (top-right), <code>Normals</code> (bottom-left), and <code>Depth</code> (bottom-right).</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Features
+
+- **Atmospheric Sky & IBL (`dasp.light`)** — Rayleigh/Mie horizon-to-zenith sky dome, procedural Perlin fBm clouds, HDR sun disc, and roughness-aware diffuse/specular IBL (`golden_hour`, `daylight`, `studio_night`).
+- **Soft Shadows & Scene Reflections (`dasp.light`, `dasp.raster`)** — Orthographic directional shadow map with 3×3 PCF soft filtering, analytic proxy reflection tracing (`Sphere`, `Box`, `Plane`), and clearcoat/mirror `reflectivity`.
+- **Linear HDR PBR Rasterizer (`dasp.raster`)** — Cook-Torrance GGX metallic-roughness shading, procedural micro-bump normals, ground-contact AO, near-plane Sutherland-Hodgman clipping, perspective-correct interpolation, half-res separable Gaussian bloom, radial vignette, ACES filmic tonemapping, 6 debug modes, and 24-bit ANSI preview.
+- **In-Engine Studio HUD (`dasp.gui`)** — Porter-Duff alpha blending, shapes, progress bars, built-in 5×7 bitmap font, bordered shadow/depth PiP viewer, and `draw_studio_hud`.
+- **ECS, Geometry, Camera & Physics** — Generational entity IDs with cycle-checked hierarchy, primitives + fBm terrain + Wavefront `.obj` parser, RH `[0, 1]` camera/frustum culling/ray picking, and `FixedStep` sphere/box/plane rigid-body collision physics.
+- **GPU Render-Pass Backend (`dasp.gpu_pass`)** — Upgraded `WGSL_PBR_SHADER` (GGX, Schlick Fresnel, sky IBL, fog, ACES), little-endian vertex/index/256B uniform packing, and zero-leak linear typestate submission over `gpu.Gpu`.
+- **Multi-Format Export Suite (`dasp.export`)** — PNG, JPEG, BMP, GIF, PPM, world `.obj` + `.mtl`, JSON scene round-trip (`std.Json`), `.wgsl` shader export, and a self-contained HTML5/WebGL2 Studio viewer.
+
+---
+
+## Architecture
+
+| File | Namespace | Responsibility |
+| --- | --- | --- |
+| [`dasp/src/types.blood`](dasp/src/types.blood) | `dasp` | Handles, `Transform3D`, 32-byte `Vertex`, `Mesh`, `Material` (`reflectivity`, `bump_strength`), `Texture2D`, lights, physics & input types |
+| [`dasp/src/ecs.blood`](dasp/src/ecs.blood) | `dasp.ecs` | Generational `World`, slot reuse, cycle-checked parent/child scene graph, transforms, asset registries, world AABBs |
+| [`dasp/src/geometry.blood`](dasp/src/geometry.blood) | `dasp.geom` | `cube`, `plane`, `uv_sphere`, `cylinder`, Perlin fBm `terrain`, normals, transforms, mesh merge, Wavefront `.obj` parser |
+| [`dasp/src/camera.blood`](dasp/src/camera.blood) | `dasp.cam` | Perspective/orthographic `Camera` (RH `+Y` up, `[0, 1]` depth), Gribb-Hartmann `Frustum`, `screen_ray`, `OrbitController`, `FpsController` |
+| [`dasp/src/lighting.blood`](dasp/src/lighting.blood) | `dasp.light` | `SkyConfig`, IBL diffuse/specular, `ReflectionScene` analytic ray-trace proxies, `ShadowMap` + 3×3 PCF |
+| [`dasp/src/raster.blood`](dasp/src/raster.blood) | `dasp.raster` | Linear HDR `Framebuffer`, sky dome, `shade_pbr_env`, `draw_mesh_lit`, half-res bloom, vignette, ACES, 6 `RenderMode`s, ANSI preview |
+| [`dasp/src/gui.blood`](dasp/src/gui.blood) | `dasp.gui` | Alpha-blended primitives, 5×7 bitmap font, progress bars, `draw_depth_pip`, `draw_studio_hud` |
+| [`dasp/src/gpu_backend.blood`](dasp/src/gpu_backend.blood) | `dasp.gpu_pass` | `WGSL_PBR_SHADER`, 32B vertex / 256B uniform packing, batched linear `gpu.Gpu` render pass |
+| [`dasp/src/physics.blood`](dasp/src/physics.blood) | `dasp.phys` | `FixedStep` accumulator, gravity/damping/quaternion integration, sphere/box/plane collisions, `raycast_world` |
+| [`dasp/src/loop.blood`](dasp/src/loop.blood) | `dasp.engine` | Swappable `Input` service, `Engine` stepping, shadow/reflection scene building, frustum-culled HDR rendering, `render_with_hud`, `submit_gpu` |
+| [`dasp/src/export.blood`](dasp/src/export.blood) | `dasp.export` | PNG, JPEG, BMP, GIF, PPM, world `.obj` + `.mtl`, JSON scene round-trip, `.wgsl`, self-contained HTML5/WebGL2 Studio export |
+| [`demo/src/main.blood`](demo/src/main.blood) | `dasp_demo` | Golden-hour showcase scene, CLI flags, frame-sequence capture, and full 9-file export run |
+
+### Dependencies
+
+- **`dasp`** (`caps: []`, zero FFI): `math`, `color`, `image`, `gpu`, `noise`
+- **`dasp_demo`** (`caps: [.Fs, .Stdio, .Clock, .Env]`): `dasp`, `math`, `color`, `image`, `gpu`
+
+---
+
+## Quickstart
+
+Requires [Blood](https://github.com/anomalyco/blood) `0.0.28` (`curl -fsSL https://blood-lang.org/install.sh | sh`).
+
+```sh
+blood check
+blood test
+blood lint
+blood build dasp_demo.main -o dasp_demo
+./dasp_demo
+```
+
+The workspace currently passes **89/89** unit and integration tests with **0 lint warnings**.
+
+---
+
+## CLI Flags
+
+```sh
+./dasp_demo --width 640 --height 360 --mode lit --out out
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--width N`, `--height N` | `640`, `360` | Output render resolution (`1..=4096`) |
+| `--mode MODE` | `lit` | Render pass: `lit`, `albedo`, `normals`, `depth`, `shadows`, `reflections` |
+| `--no-shadows` | off | Disable directional shadow map & PCF sampling |
+| `--no-reflections` | off | Disable scene reflection proxy tracing |
+| `--no-bloom` | off | Disable separable HDR bloom |
+| `--no-sky` | off | Disable procedural atmospheric sky dome |
+| `--hud` | off | Overlay the Studio HUD onto `dasp_frame.png` as well as `dasp_hud.png` |
+| `--out DIR` | `out` | Output directory for exported files |
+| `--frames N` | `52` | Number of simulation frames to step (`1..=600`) |
+| `--sequence DIR` | *(none)* | Capture PNG frame sequence (`frame_000.png`, ...) during simulation |
+| `--seq-stride N` | `3` | Save one sequence frame every `N` simulation steps |
+
+### Exported Artifacts (`out/`)
+
+| File | Description |
+| --- | --- |
+| `dasp_frame.png` / `dasp_frame.jpg` / `dasp_frame.bmp` | Hero PBR render (plus `export_gif` & `export_ppm` in `dasp.export`) |
+| `dasp_hud.png` | Render with Studio HUD telemetry overlay and Shadow Map PiP |
+| `dasp_scene.obj` / `dasp_scene.mtl` | World-space scene geometry and PBR material definitions |
+| `dasp_scene.json` | Serialized scene graph, camera, lights, and entity metadata |
+| `dasp_pbr.wgsl` | Upgraded PBR + IBL + Fresnel + fog + ACES WGSL shader |
+| `dasp_studio.html` | Self-contained interactive WebGL2 Studio viewer & one-click exporter |
+
+---
+
+## Roadmap
+
+- **Native windowing & live input:** Wire `dasp.engine.Input` and a hardware swapchain to Blood's `pkg/ui` (`wgpu-native` + Vulkan on Linux, Metal on macOS, D3D12 on Windows).
+- **Audio:** Integrate Blood's `audio` / `audio.sfx` packages for collision impacts and ambient sound driven by `dasp.phys.Contact`.
+- **Gameplay systems:** Add player controller, triggers/collectibles, AI states, and level loading from `dasp.export.import_scene_json`.
+- **Animation & particles:** Drive skeletal/node hierarchies and billboard particle bursts using Blood's `motion` package.
+- **Hardware shadow & reflection passes:** Bind `dasp_pbr.wgsl` into a native `gpu.Gpu` backend with depth attachment and planar reflection targets.

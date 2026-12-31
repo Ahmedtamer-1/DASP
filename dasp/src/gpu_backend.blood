@@ -1,0 +1,470 @@
+/// GPU render-pass backend targeting Blood's `gpu.Gpu` service.
+/// Packs DASP's 32-byte vertices, u32 indices, and 256-byte frame uniforms,
+/// and submits a combined draw pass with strict linear-handle cleanup.
+namespace dasp.gpu_pass
+
+pub const VERTEX_STRIDE: u32 = 32u32
+pub const UNIFORM_SIZE: u64 = 256u64
+
+pub const WGSL_PBR_SHADER: str = r#"
+const PI: f32 = 3.14159265;
+const SKY_ZENITH: vec3<f32> = vec3<f32>(0.09, 0.19, 0.48);
+const SKY_HORIZON: vec3<f32> = vec3<f32>(0.95, 0.64, 0.38);
+const SKY_GROUND: vec3<f32> = vec3<f32>(0.10, 0.09, 0.10);
+const FOG_DENSITY: f32 = 0.018;
+
+struct FrameUniforms {
+    view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    ambient: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> frame: FrameUniforms;
+
+struct VertexInput {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    if (dot(v, v) > 0.000001) {
+        return normalize(v);
+    }
+    return fallback;
+}
+
+fn distribution_ggx(ndh: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 0.0001);
+}
+
+fn geometry_schlick_ggx(ndot: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = (r * r) / 8.0;
+    return ndot / max(ndot * (1.0 - k) + k, 0.0001);
+}
+
+fn geometry_smith(ndv: f32, ndl: f32, roughness: f32) -> f32 {
+    return geometry_schlick_ggx(ndv, roughness) * geometry_schlick_ggx(ndl, roughness);
+}
+
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let max_f = max(vec3<f32>(1.0 - roughness), f0);
+    let one_minus = clamp(1.0 - cos_theta, 0.0, 1.0);
+    return f0 + (max_f - f0) * pow(max(one_minus, 0.0001), 5.0);
+}
+
+fn sample_sky_ibl(dir: vec3<f32>) -> vec3<f32> {
+    let d = safe_normalize(dir, vec3<f32>(0.0, 1.0, 0.0));
+    if (d.y >= 0.0) {
+        let y = clamp(d.y, 0.0, 1.0);
+        let grad_t = pow(max(1.0 - y, 0.0001), 3.0);
+        return mix(SKY_ZENITH, SKY_HORIZON, grad_t);
+    }
+    let down_t = pow(max(clamp(-d.y, 0.0, 1.0), 0.0001), 0.55);
+    return mix(SKY_HORIZON * 0.45, SKY_GROUND, down_t);
+}
+
+fn sample_sky_reflection(
+    refl_dir: vec3<f32>,
+    sun_to_light: vec3<f32>,
+    sun_col: vec3<f32>,
+    roughness: f32,
+) -> vec3<f32> {
+    let d = safe_normalize(refl_dir, vec3<f32>(0.0, 1.0, 0.0));
+    let sharp_sky = sample_sky_ibl(d);
+    let sun_dot = max(dot(d, sun_to_light), 0.0);
+    let mie = pow(max(sun_dot, 0.0001), 8.0) * 0.45 + pow(max(sun_dot, 0.0001), 64.0) * 1.4;
+    let disc = smoothstep(0.9985, 0.9994, sun_dot) * 3.0;
+    let sharp = sharp_sky + sun_col * (mie * 0.25 + disc * (1.0 - roughness * 0.85));
+
+    var band: vec3<f32>;
+    if (d.y >= 0.0) {
+        band = mix(SKY_HORIZON * 0.72, SKY_ZENITH, clamp(d.y, 0.0, 1.0));
+    } else {
+        band = mix(SKY_HORIZON * 0.72, SKY_GROUND, clamp(-d.y, 0.0, 1.0));
+    }
+    let lobe_exp = max(2.0 + (1.0 - roughness) * 18.0, 2.0);
+    let lobe_gain = (0.35 + 0.55 * (1.0 - roughness)) * 0.25;
+    let rough_env = band + sun_col * (pow(max(sun_dot, 0.0001), lobe_exp) * lobe_gain);
+    return mix(sharp, rough_env, smoothstep(0.0, 1.0, roughness));
+}
+
+fn aces_tonemap(hdr: vec3<f32>) -> vec3<f32> {
+    let x = max(hdr, vec3<f32>(0.0));
+    let num = x * (2.51 * x + vec3<f32>(0.03));
+    let den = max(x * (2.43 * x + vec3<f32>(0.59)) + vec3<f32>(0.14), vec3<f32>(0.0001));
+    return clamp(num / den, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@vertex
+fn vs_main(in: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.clip_pos = frame.view_proj * vec4<f32>(in.pos, 1.0);
+    out.world_pos = in.pos;
+    out.world_normal = in.normal;
+    out.uv = in.uv;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let n = safe_normalize(in.world_normal, vec3<f32>(0.0, 1.0, 0.0));
+    let to_eye = frame.eye.xyz - in.world_pos;
+    let dist = length(to_eye);
+    let v = safe_normalize(to_eye, vec3<f32>(0.0, 0.0, 1.0));
+    let l = safe_normalize(-frame.sun_dir.xyz, vec3<f32>(0.0, 1.0, 0.0));
+    let h = safe_normalize(l + v, n);
+    let sun_col = max(frame.sun_color.rgb, vec3<f32>(0.0));
+    let ambient_col = max(frame.ambient.rgb, vec3<f32>(0.0));
+
+    let ndl = max(dot(n, l), 0.0);
+    let ndh = max(dot(n, h), 0.0);
+    let ndv = max(dot(n, v), 0.001);
+    let hdv = clamp(dot(h, v), 0.0, 1.0);
+
+    let base_color = vec3<f32>(0.8, 0.8, 0.8);
+    let metallic = 0.15;
+    let roughness = 0.35;
+    let f0 = mix(vec3<f32>(0.04), base_color, metallic);
+
+    // Direct Cook-Torrance GGX sun lighting.
+    let d = distribution_ggx(ndh, roughness);
+    let g = geometry_smith(ndv, ndl, roughness);
+    let f_direct = fresnel_schlick_roughness(hdv, f0, 0.0);
+    let spec_direct = (f_direct * (d * g)) / max(4.0 * ndv * max(ndl, 0.001), 0.001);
+    let kd_direct = (vec3<f32>(1.0) - f_direct) * (1.0 - metallic);
+    let diffuse_direct = kd_direct * base_color / PI;
+    let direct = (diffuse_direct + spec_direct) * sun_col * ndl;
+
+    // Atmospheric sky hemisphere IBL diffuse irradiance.
+    let sky_ibl = sample_sky_ibl(n);
+    let sun_wrap = clamp(dot(n, l) * 0.5 + 0.5, 0.0, 1.0);
+    let sky_fill = sky_ibl * 0.55 + sun_col * (sun_wrap * sun_wrap * 0.06);
+    let f_ibl = fresnel_schlick_roughness(ndv, f0, roughness);
+    let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
+    let diffuse_ibl = kd_ibl * base_color * (ambient_col + sky_fill);
+
+    // Analytic sky and sun-disc specular reflection along reflect(-v, n).
+    let refl_dir = reflect(-v, n);
+    let env_refl = sample_sky_reflection(refl_dir, l, sun_col, roughness);
+    let spec_ibl = env_refl * f_ibl;
+
+    // Subtle Fresnel rim glow for silhouette definition.
+    let rim = pow(max(1.0 - ndv, 0.0001), 3.0);
+    let rim_col = mix(SKY_HORIZON, clamp(sun_col, vec3<f32>(0.0), vec3<f32>(2.0)), 0.35);
+    let rim_glow = rim_col * (rim * 0.14);
+
+    let lit = direct + diffuse_ibl + spec_ibl + rim_glow;
+
+    // Exponential distance fog blending smoothly toward horizon haze.
+    let fog_factor = clamp(exp(-(dist * FOG_DENSITY)), 0.0, 1.0);
+    let fog_haze = mix(SKY_HORIZON * 0.65, ambient_col + SKY_ZENITH * 0.35, 0.25);
+    let fogged = mix(fog_haze, lit, fog_factor);
+
+    // Narkowicz ACES filmic tonemapping clamped to [0.0, 1.0].
+    let mapped = aces_tonemap(fogged);
+    return vec4<f32>(mapped, 1.0);
+}
+"#
+
+@derive(Copy, Eq, Show)
+pub struct GpuFrameStats {
+    pub device_gen: u64
+    pub draw_calls: u64
+    pub indices_submitted: u64
+    pub vertex_bytes: u64
+    pub index_bytes: u64
+}
+
+@derive(Copy, Eq)
+priv struct DrawEntry {
+    first_index: u32
+    index_count: u32
+    base_vertex: i32
+}
+
+priv fn push_f32_le(mut b: std.bytes.Bytes, x: f32) {
+    std.bytes.Bytes.push_u32_le(mut b, std.f32.to_bits(x))
+}
+
+priv fn push_vec4_le(mut b: std.bytes.Bytes, v: math.Vec4) {
+    push_f32_le(mut b, v.x)
+    push_f32_le(mut b, v.y)
+    push_f32_le(mut b, v.z)
+    push_f32_le(mut b, v.w)
+}
+
+/// Packs vertices into tightly interleaved 32-byte little-endian records
+/// (pos vec3, normal vec3, uv vec2).
+pub fn pack_vertices(verts: [dasp.Vertex]) -> Vec<u8> {
+    let cap = verts.len() * VERTEX_STRIDE.to_u64()
+    let b = std.bytes.Bytes.with_capacity(cap)
+    for v in verts {
+        push_f32_le(mut b, v.pos.x)
+        push_f32_le(mut b, v.pos.y)
+        push_f32_le(mut b, v.pos.z)
+        push_f32_le(mut b, v.normal.x)
+        push_f32_le(mut b, v.normal.y)
+        push_f32_le(mut b, v.normal.z)
+        push_f32_le(mut b, v.uv.x)
+        push_f32_le(mut b, v.uv.y)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Packs `u32` triangle indices as little-endian bytes (4 bytes per index).
+pub fn pack_indices(indices: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(indices.len() * 4u64)
+    for idx in indices {
+        std.bytes.Bytes.push_u32_le(mut b, idx)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Packs per-frame uniforms into an exact 256-byte little-endian block:
+/// column-major view-proj (64B), eye vec4 (16B), primary directional light
+/// dir vec4 (16B), sun color*intensity vec4 (16B), ambient vec4 (16B), and
+/// zero padding to `WEBGPU_UNIFORM_OFFSET_ALIGN`.
+pub fn pack_frame_uniforms(vp: math.Mat4, eye: math.Vec3, lights: dasp.SceneLights) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(UNIFORM_SIZE)
+    push_vec4_le(mut b, vp.x_axis)
+    push_vec4_le(mut b, vp.y_axis)
+    push_vec4_le(mut b, vp.z_axis)
+    push_vec4_le(mut b, vp.w_axis)
+
+    push_f32_le(mut b, eye.x)
+    push_f32_le(mut b, eye.y)
+    push_f32_le(mut b, eye.z)
+    push_f32_le(mut b, 1.0f32)
+
+    let sun_dir = math.Vec3.new(0.0f32, -1.0f32, 0.0f32)
+    let sun_r: f32 = 0.0f32
+    let sun_g: f32 = 0.0f32
+    let sun_b: f32 = 0.0f32
+    let sun_intensity: f32 = 0.0f32
+    let found_sun = false
+    for light in lights.lights {
+        if !found_sun {
+            match light.kind {
+                .Directional { dir } => {
+                    let norm = dir.normalize_or_zero()
+                    sun_dir = if norm.x == 0.0f32 && norm.y == 0.0f32 && norm.z == 0.0f32 {
+                        math.Vec3.new(0.0f32, -1.0f32, 0.0f32)
+                    } else {
+                        norm
+                    }
+                    sun_r = light.color.r * light.intensity
+                    sun_g = light.color.g * light.intensity
+                    sun_b = light.color.b * light.intensity
+                    sun_intensity = light.intensity
+                    found_sun = true
+                }
+                .Point { .. } => {}
+            }
+        }
+    }
+
+    push_f32_le(mut b, sun_dir.x)
+    push_f32_le(mut b, sun_dir.y)
+    push_f32_le(mut b, sun_dir.z)
+    push_f32_le(mut b, 0.0f32)
+
+    push_f32_le(mut b, sun_r)
+    push_f32_le(mut b, sun_g)
+    push_f32_le(mut b, sun_b)
+    push_f32_le(mut b, sun_intensity)
+
+    push_f32_le(mut b, lights.ambient.r)
+    push_f32_le(mut b, lights.ambient.g)
+    push_f32_le(mut b, lights.ambient.b)
+    push_f32_le(mut b, 1.0f32)
+
+    while std.bytes.Bytes.len(b) < UNIFORM_SIZE {
+        std.bytes.Bytes.push_u32_le(mut b, 0u32)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn submit_empty_pass(
+    target: gpu.Texture,
+    clear: gpu.ClearColor,
+) needs { gpu.Gpu } fails { gpu.Error } {
+    let enc = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_render(move enc, target, .Clear, .Store, clear)?
+    let done_enc = gpu.Gpu.end_render(move pass)?
+    let cmd = gpu.Gpu.finish(move done_enc)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+}
+
+priv fn submit_mesh_pass(
+    target: gpu.Texture,
+    clear: gpu.ClearColor,
+    pipe: gpu.Pipeline,
+    bg: gpu.BindGroup,
+    vb_bytes: [u8],
+    ib_bytes: [u8],
+    draws: [DrawEntry],
+) needs { gpu.Gpu } fails { gpu.Error } {
+    let vb_size = vb_bytes.len()
+    let ib_size = ib_bytes.len()
+    let vb = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: vb_size
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_COPY_DST)
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_buffer(move vb)
+    gpu.Gpu.write_buffer(mut vb, 0u64, vb_bytes)?
+
+    let ib = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: ib_size
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_INDEX | gpu.BUF_COPY_DST)
+        memory: .DevicePrivate
+    })?
+    defer gpu.Gpu.destroy_buffer(move ib)
+    gpu.Gpu.write_buffer(mut ib, 0u64, ib_bytes)?
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_render(move enc, target, .Clear, .Store, clear)?
+    let pass_err: Option<gpu.Error> = try {
+        gpu.Gpu.set_render_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_render_bind_group(mut pass, 0u32, bg)?
+        gpu.Gpu.set_vertex_buffer(mut pass, 0u32, vb, 0u64, vb_size)?
+        gpu.Gpu.set_index_buffer(mut pass, ib, .U32, 0u64, ib_size)?
+        for d in draws {
+            gpu.Gpu.draw_indexed(mut pass, d.index_count, 1u32, d.first_index, d.base_vertex, 0u32)?
+        }
+        Option<gpu.Error>.None
+    } catch {
+        e => Option.Some(e)
+    }
+    let done_enc = gpu.Gpu.end_render(move pass)?
+    if pass_err is .Some(e) {
+        gpu.Gpu.discard_encoder(move done_enc)
+        fail e
+    }
+    let cmd = gpu.Gpu.finish(move done_enc)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+}
+
+/// Compiles the PBR shader, creates a transient render target and uniform buffer,
+/// concatenates all non-empty meshes into shared vertex/index buffers, executes
+/// a single render pass, waits for completion, and destroys every GPU handle.
+pub fn submit_scene(
+    width: u32,
+    height: u32,
+    clear: gpu.ClearColor,
+    meshes: [dasp.Mesh],
+    vp: math.Mat4,
+    eye: math.Vec3,
+    lights: dasp.SceneLights,
+) -> GpuFrameStats needs { gpu.Gpu } fails { gpu.Error } {
+    let dev_gen = gpu.Gpu.device_gen()
+
+    let shader = gpu.Gpu.compile_shader(.Wgsl, WGSL_PBR_SHADER)?
+    defer gpu.Gpu.destroy_shader(move shader)
+
+    let target = gpu.Gpu.create_texture(gpu.TextureDesc {
+        width
+        height
+        format: .Rgba8UnormSrgb
+        usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC)
+    })?
+    defer gpu.Gpu.destroy_texture(move target)
+
+    let ubo_bytes = pack_frame_uniforms(vp, eye, lights)
+    let ubo = gpu.Gpu.create_buffer(gpu.BufferDesc {
+        size: UNIFORM_SIZE
+        usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+        memory: .HostVisible
+    })?
+    defer gpu.Gpu.destroy_buffer(move ubo)
+    gpu.Gpu.write_buffer(mut ubo, 0u64, ubo_bytes)?
+
+    let bg_builder = gpu.Gpu.begin_bind_group()?
+    let bind_err: Option<gpu.Error> = try {
+        gpu.Gpu.bind_buffer(mut bg_builder, 0u32, ubo, 0u64, UNIFORM_SIZE)?
+        Option<gpu.Error>.None
+    } catch {
+        e => Option.Some(e)
+    }
+    if bind_err is .Some(e) {
+        gpu.Gpu.discard_bind_group(move bg_builder)
+        fail e
+    }
+    let bg = gpu.Gpu.build_bind_group(move bg_builder)?
+    defer gpu.Gpu.destroy_bind_group(move bg)
+
+    let pipe = gpu.Gpu.create_render_pipeline(
+        shader,
+        "vs_main",
+        "fs_main",
+        gpu.RenderPipelineDesc {
+            color_format: .Rgba8UnormSrgb
+            depth_format: .None
+            vertex_stride: VERTEX_STRIDE
+            cull: .Back
+            depth_write: false
+            depth_compare: .Always
+            alpha_blend: false
+            samples: 1u32
+        },
+    )?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+
+    let combined_verts: Vec<dasp.Vertex> = []
+    let combined_indices: Vec<u32> = []
+    let draws: Vec<DrawEntry> = []
+    let total_indices: u64 = 0u64
+
+    for m in meshes {
+        if m.vertices.len() > 0u64 && m.indices.len() > 0u64 {
+            let base_vertex = combined_verts.len().to_i32()
+            let first_index = combined_indices.len().to_u32()
+            let index_count = m.indices.len().to_u32()
+            for v in m.vertices {
+                combined_verts.push(v)
+            }
+            for idx in m.indices {
+                combined_indices.push(idx)
+            }
+            draws.push(DrawEntry { first_index, index_count, base_vertex })
+            total_indices = total_indices + m.indices.len()
+        }
+    }
+
+    let vertex_bytes: u64 = 0u64
+    let index_bytes: u64 = 0u64
+    if draws.len() == 0u64 {
+        submit_empty_pass(target, clear)?
+    } else {
+        let vb_bytes = pack_vertices(combined_verts)
+        let ib_bytes = pack_indices(combined_indices)
+        vertex_bytes = vb_bytes.len()
+        index_bytes = ib_bytes.len()
+        submit_mesh_pass(target, clear, pipe, bg, vb_bytes, ib_bytes, draws)?
+    }
+
+    GpuFrameStats {
+        device_gen: dev_gen
+        draw_calls: draws.len()
+        indices_submitted: total_indices
+        vertex_bytes
+        index_bytes
+    }
+}

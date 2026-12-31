@@ -1,0 +1,217 @@
+/// Unit tests for camera projections, frustum culling, picking rays, and controllers.
+namespace dasp.cam
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn approx_vec3(a: math.Vec3, b: math.Vec3, eps: f32) -> bool {
+    approx(a.x, b.x, eps) && approx(a.y, b.y, eps) && approx(a.z, b.z, eps)
+}
+
+priv fn ndc_of(vp: math.Mat4, p: math.Vec3) -> math.Vec3 {
+    let clip = vp.mul_vec4(p.extend(1.0))
+    clip.truncate().scale(1.0 / clip.w)
+}
+
+test "perspective projection maps near to 0 and far to 1" {
+    let c = Camera.perspective(math.Vec3.new(0.0, 0.0, 5.0), math.Vec3.ZERO, 60.0, 1.5, 1.0, 100.0)
+    let vp = c.view_proj()
+    let near_ndc = ndc_of(vp, math.Vec3.new(0.0, 0.0, 4.0))
+    let far_ndc = ndc_of(vp, math.Vec3.new(0.0, 0.0, -95.0))
+    assert approx_vec3(near_ndc, math.Vec3.new(0.0, 0.0, 0.0), 0.000_1)
+    assert approx_vec3(far_ndc, math.Vec3.new(0.0, 0.0, 1.0), 0.000_1)
+
+    let p = c.proj_matrix()
+    let p_near = ndc_of(p, math.Vec3.new(0.0, 0.0, -1.0))
+    let p_far = ndc_of(p, math.Vec3.new(0.0, 0.0, -100.0))
+    assert approx(p_near.z, 0.0, 0.000_1)
+    assert approx(p_far.z, 1.0, 0.000_1)
+}
+
+test "orthographic projection maps near to 0 and far to 1" {
+    let c = Camera.orthographic(math.Vec3.new(0.0, 0.0, 5.0), math.Vec3.ZERO, 4.0, 2.0, 1.0, 50.0)
+    let vp = c.view_proj()
+    let near_clip = vp.mul_vec4(math.Vec4.new(0.0, 0.0, 4.0, 1.0))
+    let far_clip = vp.mul_vec4(math.Vec4.new(0.0, 0.0, -45.0, 1.0))
+    let corner_clip = vp.mul_vec4(math.Vec4.new(8.0, 4.0, 4.0, 1.0))
+    assert approx(near_clip.w, 1.0, 0.000_1)
+    assert approx(far_clip.w, 1.0, 0.000_1)
+    assert approx(near_clip.z, 0.0, 0.000_1)
+    assert approx(far_clip.z, 1.0, 0.000_1)
+    assert approx_vec3(corner_clip.truncate(), math.Vec3.new(1.0, 1.0, 0.0), 0.000_1)
+}
+
+test "camera basis vectors are orthonormal" {
+    let c = Camera.perspective(
+        math.Vec3.new(3.0, 4.0, 5.0),
+        math.Vec3.new(0.0, 1.0, 0.0),
+        60.0,
+        1.777_777_8,
+        0.1,
+        100.0
+    )
+    let f = c.forward()
+    let r = c.right()
+    let u = c.up_dir()
+    assert approx(f.length(), 1.0, 0.000_1)
+    assert approx(r.length(), 1.0, 0.000_1)
+    assert approx(u.length(), 1.0, 0.000_1)
+    assert approx(f.dot(r), 0.0, 0.000_1)
+    assert approx(f.dot(u), 0.0, 0.000_1)
+    assert approx(r.dot(u), 0.0, 0.000_1)
+    assert approx_vec3(r.cross(f), u, 0.000_1)
+}
+
+test "frustum planes are normalized and contain_point filters accurately" {
+    let c = Camera.perspective(math.Vec3.new(0.0, 0.0, 10.0), math.Vec3.ZERO, 60.0, 1.5, 1.0, 50.0)
+    let f = Frustum.from_view_proj(c.view_proj())
+    for i in 0..6 {
+        assert approx(f.planes[i].normal.length(), 1.0, 0.000_1)
+    }
+    assert f.contains_point(math.Vec3.ZERO)
+    assert f.contains_point(math.Vec3.new(5.0, 3.0, 0.0))
+    assert !f.contains_point(math.Vec3.new(0.0, 0.0, 15.0))
+    assert !f.contains_point(math.Vec3.new(0.0, 0.0, 9.5))
+    assert !f.contains_point(math.Vec3.new(0.0, 0.0, -45.0))
+    assert !f.contains_point(math.Vec3.new(12.0, 0.0, 0.0))
+    assert !f.contains_point(math.Vec3.new(-12.0, 0.0, 0.0))
+    assert !f.contains_point(math.Vec3.new(0.0, 8.0, 0.0))
+    assert !f.contains_point(math.Vec3.new(0.0, -8.0, 0.0))
+
+    let oc = Camera.orthographic(math.Vec3.new(0.0, 0.0, 10.0), math.Vec3.ZERO, 3.0, 2.0, 1.0, 20.0)
+    let of = Frustum.from_view_proj(oc.view_proj())
+    assert of.contains_point(math.Vec3.ZERO)
+    assert of.contains_point(math.Vec3.new(5.5, 2.5, -5.0))
+    assert !of.contains_point(math.Vec3.new(6.5, 0.0, 0.0))
+    assert !of.contains_point(math.Vec3.new(0.0, 3.5, 0.0))
+    assert !of.contains_point(math.Vec3.new(0.0, 0.0, 9.5))
+    assert !of.contains_point(math.Vec3.new(0.0, 0.0, -11.0))
+}
+
+test "frustum intersects_sphere handles inside outside straddling and negative radius" {
+    let c = Camera.perspective(math.Vec3.new(0.0, 0.0, 10.0), math.Vec3.ZERO, 60.0, 1.5, 1.0, 50.0)
+    let f = Frustum.from_view_proj(c.view_proj())
+    assert f.intersects_sphere(math.Vec3.ZERO, 1.0)
+    assert f.intersects_sphere(math.Vec3.new(0.0, 0.0, 9.5), 1.0)
+    assert f.intersects_sphere(math.Vec3.new(10.0, 0.0, 0.0), 3.0)
+    assert !f.intersects_sphere(math.Vec3.new(20.0, 0.0, 0.0), 1.0)
+    assert !f.intersects_sphere(math.Vec3.new(0.0, 0.0, 15.0), 1.0)
+    assert !f.intersects_sphere(math.Vec3.new(0.0, 0.0, -45.0), 1.0)
+    assert !f.intersects_sphere(math.Vec3.ZERO, -0.5)
+}
+
+test "frustum intersects_aabb handles inside outside straddling and empty" {
+    let c = Camera.perspective(math.Vec3.new(0.0, 0.0, 10.0), math.Vec3.ZERO, 60.0, 1.5, 1.0, 50.0)
+    let f = Frustum.from_view_proj(c.view_proj())
+    let inside = math.Aabb.new(math.Vec3.new(-1.0, -1.0, -1.0), math.Vec3.new(1.0, 1.0, 1.0))
+    let outside_side = math.Aabb.new(math.Vec3.new(15.0, -1.0, -1.0), math.Vec3.new(20.0, 1.0, 1.0))
+    let outside_behind = math.Aabb.new(math.Vec3.new(-1.0, -1.0, 12.0), math.Vec3.new(1.0, 1.0, 15.0))
+    let straddle_near = math.Aabb.new(math.Vec3.new(-1.0, -1.0, 8.0), math.Vec3.new(1.0, 1.0, 12.0))
+    let straddle_side = math.Aabb.new(math.Vec3.new(7.0, -1.0, -1.0), math.Vec3.new(12.0, 1.0, 1.0))
+    assert !f.intersects_aabb(math.Aabb.EMPTY)
+    assert f.intersects_aabb(inside)
+    assert !f.intersects_aabb(outside_side)
+    assert !f.intersects_aabb(outside_behind)
+    assert f.intersects_aabb(straddle_near)
+    assert f.intersects_aabb(straddle_side)
+}
+
+test "screen_ray center points along forward and handles corners and singular camera" {
+    let pc = Camera.perspective(
+        math.Vec3.new(2.0, 3.0, 8.0),
+        math.Vec3.new(-1.0, 0.5, 0.0),
+        60.0,
+        1.6,
+        0.5,
+        100.0
+    )
+    let center_ray = pc.screen_ray(0.0, 0.0)
+    assert approx(center_ray.dir.length(), 1.0, 0.000_1)
+    assert approx_vec3(center_ray.dir, pc.forward(), 0.001)
+
+    let corner_ray = pc.screen_ray(0.5, 0.5)
+    assert corner_ray.dir.dot(pc.right()) > 0.0
+    assert corner_ray.dir.dot(pc.up_dir()) > 0.0
+
+    let oc = Camera.orthographic(math.Vec3.new(0.0, 0.0, 5.0), math.Vec3.ZERO, 4.0, 2.0, 1.0, 20.0)
+    let ortho_center = oc.screen_ray(0.0, 0.0)
+    let ortho_corner = oc.screen_ray(0.5, 0.5)
+    assert approx_vec3(ortho_center.dir, oc.forward(), 0.000_1)
+    assert approx_vec3(ortho_corner.dir, oc.forward(), 0.000_1)
+    assert approx_vec3(ortho_corner.origin, math.Vec3.new(4.0, 2.0, 4.0), 0.001)
+
+    let singular = Camera.perspective(math.Vec3.ZERO, math.Vec3.ZERO, 60.0, 1.5, 1.0, 10.0)
+    let fallback_ray = singular.screen_ray(0.2, -0.3)
+    assert approx_vec3(fallback_ray.origin, singular.eye, 0.000_1)
+    assert approx_vec3(fallback_ray.dir, singular.forward(), 0.000_1)
+}
+
+test "orbit controller rotates zooms clamps pitch and builds camera" {
+    let o = OrbitController {
+        target: math.Vec3.new(1.0, 2.0, 3.0)
+        yaw: 0.0
+        pitch: 0.0
+        distance: 10.0
+        min_dist: 2.0
+        max_dist: 50.0
+    }
+    let c0 = o.to_camera(60.0, 1.5, 0.1, 100.0)
+    assert approx_vec3(c0.eye, math.Vec3.new(1.0, 2.0, 13.0), 0.000_1)
+    assert approx_vec3(c0.forward(), math.Vec3.NEG_Z, 0.000_1)
+
+    o.rotate(std.f32.PI * 0.5, 0.0)
+    let c1 = o.to_camera(60.0, 1.5, 0.1, 100.0)
+    assert approx_vec3(c1.eye, math.Vec3.new(11.0, 2.0, 3.0), 0.001)
+
+    o.rotate(0.0, 10.0)
+    assert approx(o.pitch, 1.5, 0.000_1)
+    o.rotate(0.0, -20.0)
+    assert approx(o.pitch, -1.5, 0.000_1)
+
+    o.zoom(-100.0)
+    assert approx(o.distance, 2.0, 0.000_1)
+    o.zoom(1000.0)
+    assert approx(o.distance, 50.0, 0.000_1)
+    o.zoom(-20.0)
+    assert approx(o.distance, 30.0, 0.000_1)
+    let c2 = o.to_camera(60.0, 1.5, 0.1, 100.0)
+    assert approx(c2.eye.sub(o.target).length(), 30.0, 0.001)
+}
+
+test "fps controller updates look movement and clamps pitch" {
+    let fps = FpsController {
+        pos: math.Vec3.ZERO
+        yaw: 0.0
+        pitch: 0.0
+        move_speed: 5.0
+        look_sens: 0.003
+    }
+    let c0 = fps.to_camera(60.0, 1.5, 0.1, 100.0)
+    assert approx_vec3(c0.forward(), math.Vec3.NEG_Z, 0.000_1)
+
+    let fwd_in = dasp.InputState { move_z: 1.0 }
+    fps.update(fwd_in, 2.0)
+    assert approx_vec3(fps.pos, math.Vec3.new(0.0, 0.0, -10.0), 0.001)
+
+    let strafe_up = dasp.InputState { move_x: 1.0, move_y: 0.5 }
+    fps.update(strafe_up, 1.0)
+    assert approx_vec3(fps.pos, math.Vec3.new(5.0, 2.5, -10.0), 0.001)
+
+    let turn_right = dasp.InputState {
+        look_dx: (std.f32.PI * 0.5) / 0.003
+        move_z: 1.0
+    }
+    fps.update(turn_right, 1.0)
+    assert approx_vec3(fps.pos, math.Vec3.new(10.0, 2.5, -10.0), 0.01)
+    let c1 = fps.to_camera(60.0, 1.5, 0.1, 100.0)
+    assert approx_vec3(c1.forward(), math.Vec3.X, 0.001)
+
+    let pitch_hi = dasp.InputState { look_dy: 10000.0 }
+    fps.update(pitch_hi, 0.0)
+    assert approx(fps.pitch, 1.5, 0.000_1)
+
+    let pitch_lo = dasp.InputState { look_dy: -20000.0 }
+    fps.update(pitch_lo, 0.0)
+    assert approx(fps.pitch, -1.5, 0.000_1)
+}

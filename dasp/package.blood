@@ -1,0 +1,12 @@
+Package {
+    name: "dasp"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "math", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "gpu", source: .Blood }
+        Dep { name: "noise", source: .Blood }
+    ]
+}

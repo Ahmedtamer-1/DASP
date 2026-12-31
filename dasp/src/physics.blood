@@ -1,0 +1,643 @@
+/// Fixed-timestep accumulator, rigid-body integration, pairwise collision detection/resolution,
+/// and world raycasting for DASP.
+namespace dasp.phys
+
+priv const DEFAULT_FIXED_DT: f32 = 0.016_666_668
+priv const MAX_FRAME_DT: f32 = 0.25
+priv const DEFAULT_STATIC_RESTITUTION: f32 = 0.4
+priv const EPS_F32: f32 = 0.000_001
+priv const EPS_F64: f64 = 0.000_001
+priv const ANG_VEL_SQ_EPS: f32 = 0.000_000_01
+
+@derive(Copy, Eq)
+pub struct FixedStep {
+    pub fixed_dt: f32
+    pub accumulator: f32 = 0.0
+    pub max_substeps: u32 = 8u32
+}
+
+pub fn FixedStep.new(fixed_dt: f32) -> FixedStep {
+    let dt = if !std.f32.is_finite(fixed_dt) || fixed_dt <= 0.0 {
+        DEFAULT_FIXED_DT
+    } else {
+        fixed_dt
+    }
+    FixedStep {
+        fixed_dt: dt
+        accumulator: 0.0
+        max_substeps: 8u32
+    }
+}
+
+pub fn FixedStep.advance(mut s: FixedStep, frame_dt: f32) -> u32 {
+    if !std.f32.is_finite(s.fixed_dt) || s.fixed_dt <= 0.0 {
+        return 0u32
+    }
+    let clamped = if !std.f32.is_finite(frame_dt) {
+        if frame_dt == std.f32.INFINITY { MAX_FRAME_DT } else { 0.0 }
+    } else {
+        std.f32.clamp(frame_dt, 0.0, MAX_FRAME_DT)
+    }
+    if !std.f32.is_finite(s.accumulator) || s.accumulator < 0.0 {
+        s.accumulator = 0.0
+    }
+    s.accumulator += clamped
+    let steps: u32 = 0u32
+    while steps < s.max_substeps && s.accumulator >= s.fixed_dt {
+        s.accumulator -= s.fixed_dt
+        steps += 1u32
+    }
+    steps
+}
+
+/// Pairwise collision contact.
+/// Convention: `normal` is unit length and points from `a` toward `b`.
+/// Separation moves `a` along `-normal` and `b` along `+normal`.
+/// Relative velocity along the contact normal is `(vb - va).dot(normal)`.
+@derive(Copy, Eq)
+pub struct Contact {
+    pub a: dasp.EntityId
+    pub b: dasp.EntityId
+    pub normal: math.Vec3
+    pub penetration: f32
+    pub point: math.Vec3
+}
+
+@derive(Copy, Eq)
+pub struct RayHit {
+    pub entity: dasp.EntityId
+    pub t: f32
+    pub point: math.Vec3
+    pub normal: math.Vec3
+}
+
+priv fn flip_contact(c: Contact) -> Contact {
+    Contact {
+        a: c.b
+        b: c.a
+        normal: c.normal.neg()
+        penetration: c.penetration
+        point: c.point
+    }
+}
+
+priv fn valid_half_extents(h: math.Vec3) -> bool {
+    h.is_finite() && h.x >= 0.0 && h.y >= 0.0 && h.z >= 0.0
+}
+
+priv fn collide_sphere_sphere(
+    a: dasp.EntityId,
+    pa: math.Vec3,
+    ra: f32,
+    b: dasp.EntityId,
+    pb: math.Vec3,
+    rb: f32
+) -> Option<Contact> {
+    if !pa.is_finite() || !pb.is_finite() || !std.f32.is_finite(ra) || !std.f32.is_finite(rb) {
+        return .None
+    }
+    if ra < 0.0 || rb < 0.0 {
+        return .None
+    }
+    let d = pb.sub(pa)
+    let dist = d.length()
+    let rsum = ra + rb
+    if !std.f32.is_finite(dist) || !std.f32.is_finite(rsum) || dist >= rsum {
+        return .None
+    }
+    let normal = if dist > EPS_F32 {
+        match d.try_normalize() {
+            .Some(n) => n
+            .None => math.Vec3.Y
+        }
+    } else {
+        math.Vec3.Y
+    }
+    let penetration = rsum - dist
+    let point = pa.add(normal.scale(ra - penetration * 0.5))
+    .Some(Contact { a, b, normal, penetration, point })
+}
+
+priv fn collide_sphere_plane(
+    sphere_id: dasp.EntityId,
+    sphere_pos: math.Vec3,
+    radius: f32,
+    plane_id: dasp.EntityId,
+    plane_normal: math.Vec3,
+    plane_offset: f32
+) -> Option<Contact> {
+    if !sphere_pos.is_finite() || !std.f32.is_finite(radius) || radius < 0.0 || !std.f32.is_finite(plane_offset) {
+        return .None
+    }
+    let .Some(n) = plane_normal.try_normalize() else {
+        return .None
+    }
+    let dist = n.dot(sphere_pos) - plane_offset
+    let penetration = radius - dist
+    if !std.f32.is_finite(dist) || !std.f32.is_finite(penetration) || penetration <= 0.0 {
+        return .None
+    }
+    // Normal points from sphere (`a`) toward plane (`b`).
+    let normal = n.neg()
+    let point = sphere_pos.sub(n.scale(dist))
+    .Some(Contact { a: sphere_id, b: plane_id, normal, penetration, point })
+}
+
+priv fn collide_sphere_box(
+    sphere_id: dasp.EntityId,
+    sphere_pos: math.Vec3,
+    radius: f32,
+    box_id: dasp.EntityId,
+    box_pos: math.Vec3,
+    half: math.Vec3
+) -> Option<Contact> {
+    if !sphere_pos.is_finite() || !box_pos.is_finite() || !valid_half_extents(half) {
+        return .None
+    }
+    if !std.f32.is_finite(radius) || radius < 0.0 {
+        return .None
+    }
+    let lo = box_pos.sub(half)
+    let hi = box_pos.add(half)
+    if !lo.is_finite() || !hi.is_finite() {
+        return .None
+    }
+    let closest = sphere_pos.clamp(lo, hi)
+    let delta = closest.sub(sphere_pos)
+    let dist = delta.length()
+    if dist > EPS_F32 {
+        if !std.f32.is_finite(dist) || dist >= radius {
+            return .None
+        }
+        let normal = match delta.try_normalize() {
+            .Some(n) => n
+            .None => math.Vec3.Y
+        }
+        let penetration = radius - dist
+        return .Some(Contact { a: sphere_id, b: box_id, normal, penetration, point: closest })
+    }
+    // Sphere center lies inside or on the box surface; push out along the shallowest face.
+    let local = sphere_pos.sub(box_pos)
+    let dx = half.x - std.f32.abs(local.x)
+    let dy = half.y - std.f32.abs(local.y)
+    let dz = half.z - std.f32.abs(local.z)
+    let normal = math.Vec3.NEG_X
+    let penetration = dx + radius
+    let point = sphere_pos
+    if dx <= dy && dx <= dz {
+        let sign = if local.x >= 0.0 { 1.0 } else { -1.0 }
+        normal = math.Vec3.new(-sign, 0.0, 0.0)
+        penetration = dx + radius
+        point = math.Vec3.new(box_pos.x + sign * half.x, sphere_pos.y, sphere_pos.z)
+    } else if dy <= dz {
+        let sign = if local.y >= 0.0 { 1.0 } else { -1.0 }
+        normal = math.Vec3.new(0.0, -sign, 0.0)
+        penetration = dy + radius
+        point = math.Vec3.new(sphere_pos.x, box_pos.y + sign * half.y, sphere_pos.z)
+    } else {
+        let sign = if local.z >= 0.0 { 1.0 } else { -1.0 }
+        normal = math.Vec3.new(0.0, 0.0, -sign)
+        penetration = dz + radius
+        point = math.Vec3.new(sphere_pos.x, sphere_pos.y, box_pos.z + sign * half.z)
+    }
+    if !std.f32.is_finite(penetration) {
+        return .None
+    }
+    .Some(Contact { a: sphere_id, b: box_id, normal, penetration, point })
+}
+
+priv fn collide_box_box(
+    a: dasp.EntityId,
+    pa: math.Vec3,
+    ha: math.Vec3,
+    b: dasp.EntityId,
+    pb: math.Vec3,
+    hb: math.Vec3
+) -> Option<Contact> {
+    if !pa.is_finite() || !pb.is_finite() || !valid_half_extents(ha) || !valid_half_extents(hb) {
+        return .None
+    }
+    let delta = pb.sub(pa)
+    let ox = (ha.x + hb.x) - std.f32.abs(delta.x)
+    let oy = (ha.y + hb.y) - std.f32.abs(delta.y)
+    let oz = (ha.z + hb.z) - std.f32.abs(delta.z)
+    if !std.f32.is_finite(ox) || !std.f32.is_finite(oy) || !std.f32.is_finite(oz) {
+        return .None
+    }
+    if ox <= 0.0 || oy <= 0.0 || oz <= 0.0 {
+        return .None
+    }
+    let normal = math.Vec3.X
+    let penetration = ox
+    if ox <= oy && ox <= oz {
+        normal = if delta.x >= 0.0 { math.Vec3.X } else { math.Vec3.NEG_X }
+        penetration = ox
+    } else if oy <= oz {
+        normal = if delta.y >= 0.0 { math.Vec3.Y } else { math.Vec3.NEG_Y }
+        penetration = oy
+    } else {
+        normal = if delta.z >= 0.0 { math.Vec3.Z } else { math.Vec3.NEG_Z }
+        penetration = oz
+    }
+    let inter_min = pa.sub(ha).max(pb.sub(hb))
+    let inter_max = pa.add(ha).min(pb.add(hb))
+    let point = inter_min.add(inter_max).scale(0.5)
+    .Some(Contact { a, b, normal, penetration, point })
+}
+
+priv fn collide_box_plane(
+    box_id: dasp.EntityId,
+    box_pos: math.Vec3,
+    half: math.Vec3,
+    plane_id: dasp.EntityId,
+    plane_normal: math.Vec3,
+    plane_offset: f32
+) -> Option<Contact> {
+    if !box_pos.is_finite() || !valid_half_extents(half) || !std.f32.is_finite(plane_offset) {
+        return .None
+    }
+    let .Some(n) = plane_normal.try_normalize() else {
+        return .None
+    }
+    let r = std.f32.abs(n.x) * half.x + std.f32.abs(n.y) * half.y + std.f32.abs(n.z) * half.z
+    let dist = n.dot(box_pos) - plane_offset
+    let penetration = r - dist
+    if !std.f32.is_finite(r) || !std.f32.is_finite(dist) || !std.f32.is_finite(penetration) || penetration <= 0.0 {
+        return .None
+    }
+    // Zeroing axes orthogonal to the plane yields the face center for axis-aligned planes
+    // and the deepest edge midpoint or corner for tilted planes.
+    let sx = if n.x > EPS_F32 { -half.x } else if n.x < -EPS_F32 { half.x } else { 0.0 }
+    let sy = if n.y > EPS_F32 { -half.y } else if n.y < -EPS_F32 { half.y } else { 0.0 }
+    let sz = if n.z > EPS_F32 { -half.z } else if n.z < -EPS_F32 { half.z } else { 0.0 }
+    let deepest = box_pos.add(math.Vec3.new(sx, sy, sz))
+    let deepest_dist = n.dot(deepest) - plane_offset
+    let point = deepest.sub(n.scale(deepest_dist))
+    // Normal points from box (`a`) toward plane (`b`).
+    .Some(Contact { a: box_id, b: plane_id, normal: n.neg(), penetration, point })
+}
+
+priv fn collide_sphere_with(
+    a: dasp.EntityId,
+    pa: math.Vec3,
+    ra: f32,
+    b: dasp.EntityId,
+    pb: math.Vec3,
+    col_b: dasp.Collider
+) -> Option<Contact> {
+    match col_b {
+        .Sphere { radius } => collide_sphere_sphere(a, pa, ra, b, pb, radius)
+        .Box { half_extents } => collide_sphere_box(a, pa, ra, b, pb, half_extents)
+        .Plane { normal, offset } => collide_sphere_plane(a, pa, ra, b, normal, offset)
+    }
+}
+
+priv fn collide_box_with(
+    a: dasp.EntityId,
+    pa: math.Vec3,
+    ha: math.Vec3,
+    b: dasp.EntityId,
+    pb: math.Vec3,
+    col_b: dasp.Collider
+) -> Option<Contact> {
+    match col_b {
+        .Sphere { radius } => match collide_sphere_box(b, pb, radius, a, pa, ha) {
+            .Some(c) => .Some(flip_contact(c))
+            .None => Option<Contact>.None
+        }
+        .Box { half_extents } => collide_box_box(a, pa, ha, b, pb, half_extents)
+        .Plane { normal, offset } => collide_box_plane(a, pa, ha, b, normal, offset)
+    }
+}
+
+priv fn collide_plane_with(
+    a: dasp.EntityId,
+    na: math.Vec3,
+    off_a: f32,
+    b: dasp.EntityId,
+    pb: math.Vec3,
+    col_b: dasp.Collider
+) -> Option<Contact> {
+    match col_b {
+        .Sphere { radius } => match collide_sphere_plane(b, pb, radius, a, na, off_a) {
+            .Some(c) => .Some(flip_contact(c))
+            .None => Option<Contact>.None
+        }
+        .Box { half_extents } => match collide_box_plane(b, pb, half_extents, a, na, off_a) {
+            .Some(c) => .Some(flip_contact(c))
+            .None => Option<Contact>.None
+        }
+        .Plane { normal, offset } => Option<Contact>.None
+    }
+}
+
+priv fn detect_contact(
+    a: dasp.EntityId,
+    pa: math.Vec3,
+    col_a: dasp.Collider,
+    b: dasp.EntityId,
+    pb: math.Vec3,
+    col_b: dasp.Collider
+) -> Option<Contact> {
+    match col_a {
+        .Sphere { radius } => collide_sphere_with(a, pa, radius, b, pb, col_b)
+        .Box { half_extents } => collide_box_with(a, pa, half_extents, b, pb, col_b)
+        .Plane { normal, offset } => collide_plane_with(a, normal, offset, b, pb, col_b)
+    }
+}
+
+/// Integrates dynamic rigid bodies, detects and resolves pairwise contacts, and updates world matrices.
+pub fn step_world(mut world: dasp.ecs.World, dt: f32, gravity: math.Vec3) -> Vec<Contact> {
+    if dt <= 0.0 || !std.f32.is_finite(dt) {
+        return []
+    }
+    let entities = world.alive_entities()
+    let count = entities.len()
+
+    // Integrate dynamic bodies.
+    for i in 0u64..count {
+        let id = entities[i]
+        let .Some(body) = world.body(id) else {
+            continue
+        }
+        if body.inv_mass <= 0.0 || !std.f32.is_finite(body.inv_mass) {
+            continue
+        }
+        let .Some(local) = world.local_transform(id) else {
+            continue
+        }
+        let vel = body.velocity
+        if body.use_gravity {
+            vel = vel.add(gravity.scale(dt))
+        }
+        let damping = if body.linear_damping > 0.0 && std.f32.is_finite(body.linear_damping) {
+            body.linear_damping
+        } else {
+            0.0
+        }
+        let damp = 1.0 / (1.0 + damping * dt)
+        vel = vel.scale(damp)
+        body.velocity = vel
+        local.pos = local.pos.add(vel.scale(dt))
+        if body.angular_velocity.length_sq() > ANG_VEL_SQ_EPS {
+            local.rot = local.rot.integrate(body.angular_velocity, dt)
+        }
+        let _ = world.set_body(id, .Some(body))
+        let _ = world.set_local_transform(id, local)
+    }
+
+    // Collect entities with colliders and detect pairwise contacts.
+    let col_ids: Vec<dasp.EntityId> = []
+    let col_shapes: Vec<dasp.Collider> = []
+    let col_pos: Vec<math.Vec3> = []
+    for i in 0u64..count {
+        let id = entities[i]
+        if world.collider(id) is .Some(col) {
+            if world.local_transform(id) is .Some(t) {
+                col_ids.push(id)
+                col_shapes.push(col)
+                col_pos.push(t.pos)
+            }
+        }
+    }
+
+    let contacts: Vec<Contact> = []
+    let col_count = col_ids.len()
+    for i in 0u64..col_count {
+        let start_j = i + 1u64
+        for j in start_j..col_count {
+            if detect_contact(col_ids[i], col_pos[i], col_shapes[i], col_ids[j], col_pos[j], col_shapes[j]) is .Some(c) {
+                contacts.push(c)
+            }
+        }
+    }
+
+    // Resolve contacts with full positional separation and restitution impulse.
+    let contact_count = contacts.len()
+    for i in 0u64..contact_count {
+        let c = contacts[i]
+        let body_a_opt = world.body(c.a)
+        let body_b_opt = world.body(c.b)
+
+        let inv_a = 0.0
+        let rest_a = DEFAULT_STATIC_RESTITUTION
+        let va = math.Vec3.ZERO
+        if body_a_opt is .Some(ba) {
+            inv_a = if ba.inv_mass > 0.0 && std.f32.is_finite(ba.inv_mass) { ba.inv_mass } else { 0.0 }
+            rest_a = ba.restitution
+            va = ba.velocity
+        }
+
+        let inv_b = 0.0
+        let rest_b = DEFAULT_STATIC_RESTITUTION
+        let vb = math.Vec3.ZERO
+        if body_b_opt is .Some(bb) {
+            inv_b = if bb.inv_mass > 0.0 && std.f32.is_finite(bb.inv_mass) { bb.inv_mass } else { 0.0 }
+            rest_b = bb.restitution
+            vb = bb.velocity
+        }
+
+        let total_inv = inv_a + inv_b
+        if total_inv <= 0.0 || !std.f32.is_finite(total_inv) {
+            continue
+        }
+
+        if c.penetration > 0.0 && std.f32.is_finite(c.penetration) {
+            let corr = c.normal.scale(c.penetration / total_inv)
+            if inv_a > 0.0 {
+                if world.local_transform(c.a) is .Some(la_ref) {
+                    let la = la_ref
+                    la.pos = la.pos.sub(corr.scale(inv_a))
+                    let _ = world.set_local_transform(c.a, la)
+                }
+            }
+            if inv_b > 0.0 {
+                if world.local_transform(c.b) is .Some(lb_ref) {
+                    let lb = lb_ref
+                    lb.pos = lb.pos.add(corr.scale(inv_b))
+                    let _ = world.set_local_transform(c.b, lb)
+                }
+            }
+        }
+
+        let rel_vel = vb.sub(va)
+        let vn = rel_vel.dot(c.normal)
+        if vn < 0.0 {
+            let e_raw = std.f32.min(rest_a, rest_b)
+            let e = if !std.f32.is_finite(e_raw) { 0.0 } else { std.f32.clamp(e_raw, 0.0, 1.0) }
+            let j = -(1.0 + e) * vn / total_inv
+            let impulse = c.normal.scale(j)
+            if inv_a > 0.0 {
+                if body_a_opt is .Some(ba_ref) {
+                    let ba = ba_ref
+                    ba.velocity = va.sub(impulse.scale(inv_a))
+                    let _ = world.set_body(c.a, .Some(ba))
+                }
+            }
+            if inv_b > 0.0 {
+                if body_b_opt is .Some(bb_ref) {
+                    let bb = bb_ref
+                    bb.velocity = vb.add(impulse.scale(inv_b))
+                    let _ = world.set_body(c.b, .Some(bb))
+                }
+            }
+        }
+    }
+
+    world.update_transforms()
+    contacts
+}
+
+priv fn ray_sphere(entity: dasp.EntityId, nray: math.Ray, center: math.Vec3, radius: f32) -> Option<RayHit> {
+    if !center.is_finite() || !std.f32.is_finite(radius) || radius < 0.0 {
+        return .None
+    }
+    let ocx = nray.origin.x.to_f64() - center.x.to_f64()
+    let ocy = nray.origin.y.to_f64() - center.y.to_f64()
+    let ocz = nray.origin.z.to_f64() - center.z.to_f64()
+    let dx = nray.dir.x.to_f64()
+    let dy = nray.dir.y.to_f64()
+    let dz = nray.dir.z.to_f64()
+    let r = radius.to_f64()
+    let a = dx * dx + dy * dy + dz * dz
+    if a == 0.0 {
+        return .None
+    }
+    let b = ocx * dx + ocy * dy + ocz * dz
+    let c = ocx * ocx + ocy * ocy + ocz * ocz - r * r
+    let disc = b * b - a * c
+    if disc < 0.0 {
+        return .None
+    }
+    let sq = std.f64.sqrt(disc)
+    let t0 = (-b - sq) / a
+    let t1 = (-b + sq) / a
+    let t_f64 = if t0 >= 0.0 {
+        t0
+    } else if t1 >= 0.0 {
+        t1
+    } else {
+        return .None
+    }
+    let t = t_f64.to_f32()
+    if !std.f32.is_finite(t) || t < 0.0 {
+        return .None
+    }
+    let point = nray.at(t)
+    let normal = match point.sub(center).try_normalize() {
+        .Some(n) => n
+        .None => nray.dir.neg()
+    }
+    .Some(RayHit { entity, t, point, normal })
+}
+
+priv fn axis_face_sign(rel_axis: f32, dir_axis: f32) -> f32 {
+    if rel_axis > 0.0 {
+        1.0
+    } else if rel_axis < 0.0 {
+        -1.0
+    } else if dir_axis > 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+priv fn ray_box(entity: dasp.EntityId, nray: math.Ray, center: math.Vec3, half: math.Vec3) -> Option<RayHit> {
+    if !center.is_finite() || !valid_half_extents(half) {
+        return .None
+    }
+    let lo = center.sub(half)
+    let hi = center.add(half)
+    if !lo.is_finite() || !hi.is_finite() {
+        return .None
+    }
+    let aabb = math.Aabb.new(lo, hi)
+    let .Some(t) = math.Ray.intersect_aabb(nray, aabb) else {
+        return .None
+    }
+    let point = nray.at(t)
+    let rel = point.sub(center)
+    let normal = if half.x == 0.0 && half.y == 0.0 && half.z == 0.0 {
+        nray.dir.neg()
+    } else {
+        let nx = if half.x > 0.0 { std.f32.abs(rel.x) / half.x } else { std.f32.INFINITY }
+        let ny = if half.y > 0.0 { std.f32.abs(rel.y) / half.y } else { std.f32.INFINITY }
+        let nz = if half.z > 0.0 { std.f32.abs(rel.z) / half.z } else { std.f32.INFINITY }
+        if nx == 0.0 && ny == 0.0 && nz == 0.0 {
+            nray.dir.neg()
+        } else if nx >= ny && nx >= nz {
+            math.Vec3.new(axis_face_sign(rel.x, nray.dir.x), 0.0, 0.0)
+        } else if ny >= nz {
+            math.Vec3.new(0.0, axis_face_sign(rel.y, nray.dir.y), 0.0)
+        } else {
+            math.Vec3.new(0.0, 0.0, axis_face_sign(rel.z, nray.dir.z))
+        }
+    }
+    .Some(RayHit { entity, t, point, normal })
+}
+
+priv fn ray_plane(entity: dasp.EntityId, nray: math.Ray, plane_normal: math.Vec3, plane_offset: f32) -> Option<RayHit> {
+    if !std.f32.is_finite(plane_offset) {
+        return .None
+    }
+    let .Some(n) = plane_normal.try_normalize() else {
+        return .None
+    }
+    let denom = n.x.to_f64() * nray.dir.x.to_f64() + n.y.to_f64() * nray.dir.y.to_f64() + n.z.to_f64() * nray.dir.z.to_f64()
+    if denom.abs() <= EPS_F64 {
+        return .None
+    }
+    let orig_dot = n.x.to_f64() * nray.origin.x.to_f64() + n.y.to_f64() * nray.origin.y.to_f64() + n.z.to_f64() * nray.origin.z.to_f64()
+    let t_f64 = (plane_offset.to_f64() - orig_dot) / denom
+    if t_f64 < 0.0 {
+        return .None
+    }
+    let t = t_f64.to_f32()
+    if !std.f32.is_finite(t) || t < 0.0 {
+        return .None
+    }
+    let hit_normal = if denom < 0.0 { n } else { n.neg() }
+    let point = nray.at(t)
+    .Some(RayHit { entity, t, point, normal: hit_normal })
+}
+
+/// Casts `ray` against all alive entities with a `Collider` and returns the closest hit in `[0, max_dist]`.
+/// `ray.dir` is normalized internally so hit parameter `t` is measured in world units.
+pub fn raycast_world(world: dasp.ecs.World, ray: math.Ray, max_dist: f32) -> Option<RayHit> {
+    if !(max_dist >= 0.0) || !ray.origin.is_finite() {
+        return .None
+    }
+    let .Some(dir) = ray.dir.try_normalize() else {
+        return .None
+    }
+    let nray = math.Ray.new(ray.origin, dir)
+    let entities = world.alive_entities()
+    let count = entities.len()
+    let best: Option<RayHit> = .None
+    let best_t = max_dist
+    let has_hit = false
+
+    for i in 0u64..count {
+        let id = entities[i]
+        let .Some(col) = world.collider(id) else {
+            continue
+        }
+        let .Some(local) = world.local_transform(id) else {
+            continue
+        }
+        let hit_opt = match col {
+            .Sphere { radius } => ray_sphere(id, nray, local.pos, radius)
+            .Box { half_extents } => ray_box(id, nray, local.pos, half_extents)
+            .Plane { normal, offset } => ray_plane(id, nray, normal, offset)
+        }
+        if hit_opt is .Some(h) {
+            if h.t >= 0.0 && ((!has_hit && h.t <= best_t) || (has_hit && h.t < best_t)) {
+                best = .Some(h)
+                best_t = h.t
+                has_hit = true
+            }
+        }
+    }
+    best
+}

@@ -1,0 +1,239 @@
+/// Tests for multi-format image, Wavefront OBJ/MTL, JSON scene, WGSL, and HTML5/WebGL2 studio exporters.
+namespace dasp.export
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn make_sample_fb(w: u32, h: u32) -> dasp.raster.Framebuffer fails { dasp.DaspError } {
+    let fb = dasp.raster.Framebuffer.new(w, h)?
+    fb.clear(color.Rgba.new(0.15, 0.45, 0.85, 1.0))
+    if w > 1u32 && h > 1u32 {
+        fb.set_pixel(0u32, 0u32, [255u8, 64u8, 32u8, 255u8])
+        fb.set_pixel(1u32, 0u32, [16u8, 200u8, 128u8, 255u8])
+    }
+    fb
+}
+
+priv fn make_sample_world() -> dasp.ecs.World {
+    let w = dasp.ecs.World.new()
+    let cube_id = w.add_mesh(dasp.geom.cube(2.0))
+    let sphere_id = w.add_mesh(dasp.geom.uv_sphere(1.0, 6u32, 8u32))
+    let tex_id = w.add_texture(dasp.raster.checker_texture(
+        2u32,
+        2u32,
+        color.Rgb.new(1.0, 1.0, 1.0),
+        color.Rgb.new(0.2, 0.2, 0.2),
+    ))
+    let mat_a = w.add_material(dasp.Material {
+        albedo: color.Rgb.new(0.8, 0.2, 0.1)
+        emissive: color.Rgb.new(0.1, 0.05, 0.0)
+        metallic: 0.7
+        roughness: 0.25
+        reflectivity: 0.4
+        texture: .Some(tex_id)
+    })
+    let mat_b = w.add_material(dasp.Material.matte(color.Rgb.new(0.2, 0.65, 0.4)))
+
+    let ea = w.spawn("cube_a", dasp.Transform3D.from_pos(math.Vec3.new(2.0, 0.0, 0.0)))
+    let _ = w.set_renderable(ea, .Some(dasp.Renderable { mesh: cube_id, material: mat_a, visible: true }))
+    let _ = w.set_body(ea, .Some(dasp.RigidBody.dynamic(2.0, 0.5)))
+
+    let eb = w.spawn("sphere_b", dasp.Transform3D.from_pos(math.Vec3.new(-2.0, 1.0, 0.0)))
+    let _ = w.set_renderable(eb, .Some(dasp.Renderable { mesh: sphere_id, material: mat_b, visible: true }))
+
+    let eh = w.spawn("hidden_c", dasp.Transform3D.identity())
+    let _ = w.set_renderable(eh, .Some(dasp.Renderable { mesh: cube_id, material: mat_b, visible: false }))
+
+    w.update_transforms()
+    w
+}
+
+test "export_png writes valid PNG magic header" {
+    let fb = make_sample_fb(8u32, 8u32)?
+    let png = export_png(fb)?
+    assert png.len() > 8u64
+    assert png[0] == 137u8
+    assert png[1] == 80u8
+    assert png[2] == 78u8
+    assert png[3] == 71u8
+    assert png[4] == 13u8
+    assert png[5] == 10u8
+    assert png[6] == 26u8
+    assert png[7] == 10u8
+}
+
+test "export_jpeg writes valid JPEG header and clamps quality" {
+    let fb = make_sample_fb(8u32, 8u32)?
+    let jpg_mid = export_jpeg(fb, 85u32)?
+    let jpg_lo = export_jpeg(fb, 0u32)?
+    let jpg_hi = export_jpeg(fb, 250u32)?
+    assert jpg_mid.len() > 3u64
+    assert jpg_mid[0] == 0xFFu8 && jpg_mid[1] == 0xD8u8 && jpg_mid[2] == 0xFFu8
+    assert jpg_lo[0] == 0xFFu8 && jpg_lo[1] == 0xD8u8 && jpg_lo[2] == 0xFFu8
+    assert jpg_hi[0] == 0xFFu8 && jpg_hi[1] == 0xD8u8 && jpg_hi[2] == 0xFFu8
+}
+
+test "export_bmp writes valid BMP signature" {
+    let fb = make_sample_fb(8u32, 6u32)?
+    let bmp = export_bmp(fb)?
+    assert bmp.len() > 2u64
+    assert bmp[0] == 66u8
+    assert bmp[1] == 77u8
+}
+
+test "export_gif writes valid GIF8 signature" {
+    let fb = make_sample_fb(8u32, 6u32)?
+    let gif = export_gif(fb)?
+    assert gif.len() > 4u64
+    assert gif[0] == 71u8
+    assert gif[1] == 73u8
+    assert gif[2] == 70u8
+    assert gif[3] == 56u8
+}
+
+test "export_ppm writes P6 header, exact byte length, and RGB pixels" {
+    let fb = make_sample_fb(4u32, 3u32)?
+    let ppm = export_ppm(fb)
+    // Header "P6\n4 3\n255\n" is 11 bytes + 4 * 3 * 3 = 36 pixel bytes = 47 bytes.
+    assert ppm.len() == 47u64
+    assert ppm[0] == 80u8 && ppm[1] == 54u8 && ppm[2] == 10u8
+    assert ppm[3] == 52u8 && ppm[4] == 32u8 && ppm[5] == 51u8 && ppm[6] == 10u8
+    assert ppm[7] == 50u8 && ppm[8] == 53u8 && ppm[9] == 53u8 && ppm[10] == 10u8
+    assert ppm[11] == 255u8 && ppm[12] == 64u8 && ppm[13] == 32u8
+    assert ppm[14] == 16u8 && ppm[15] == 200u8 && ppm[16] == 128u8
+}
+
+test "export_mesh_obj round-trips through parse_obj preserving triangle count" {
+    let mesh = dasp.geom.cube(2.0)
+    let expected_tris = mesh.indices.len() / 3u64
+    let obj = export_mesh_obj("hero cube", mesh)
+    assert std.text.contains(obj, "o hero_cube\n")
+    assert std.text.contains(obj, "v ")
+    assert std.text.contains(obj, "vt ")
+    assert std.text.contains(obj, "vn ")
+    assert std.text.contains(obj, "f 1/1/1 ")
+    let parsed = dasp.geom.parse_obj(obj)?
+    assert (parsed.indices.len() / 3u64) == expected_tris
+    assert parsed.vertices.len() == mesh.vertices.len()
+}
+
+test "export_world_obj emits mtllib, usemtl, newmtl, Kd, Pr, Pm and skips hidden entities" {
+    let world = make_sample_world()
+    let (obj, mtl) = export_world_obj(world)
+    assert std.text.starts_with(obj, "mtllib dasp_scene.mtl\n")
+    assert std.text.contains(obj, "o cube_a\n")
+    assert std.text.contains(obj, "o sphere_b\n")
+    assert !std.text.contains(obj, "hidden_c")
+    assert std.text.contains(obj, "usemtl mat_0\n")
+    assert std.text.contains(obj, "usemtl mat_1\n")
+
+    assert std.text.contains(mtl, "newmtl mat_0\n")
+    assert std.text.contains(mtl, "newmtl mat_1\n")
+    assert std.text.contains(mtl, "Kd ")
+    assert std.text.contains(mtl, "Ke ")
+    assert std.text.contains(mtl, "Pr ")
+    assert std.text.contains(mtl, "Pm ")
+
+    let cube_tris = dasp.geom.cube(2.0).indices.len() / 3u64
+    let sphere_tris = dasp.geom.uv_sphere(1.0, 6u32, 8u32).indices.len() / 3u64
+    let parsed = dasp.geom.parse_obj(obj)?
+    assert (parsed.indices.len() / 3u64) == cube_tris + sphere_tris
+}
+
+test "export_scene_json and import_scene_json round-trip scene metadata" {
+    let world = make_sample_world()
+    let cam = dasp.cam.Camera.perspective(
+        math.Vec3.new(0.0, 3.0, 8.0),
+        math.Vec3.new(0.0, 0.5, 0.0),
+        55.0,
+        16.0 / 9.0,
+        0.1,
+        120.0,
+    )
+    let lights_vec: Vec<dasp.Light> = [
+        dasp.Light {
+            kind: .Directional { dir: math.Vec3.new(-0.3, -0.9, -0.2) }
+            color: color.Rgb.new(1.0, 0.95, 0.85)
+            intensity: 3.0
+        }
+        dasp.Light {
+            kind: .Point { pos: math.Vec3.new(1.0, 2.5, 3.0), range: 12.0 }
+            color: color.Rgb.new(0.3, 0.7, 1.0)
+            intensity: 5.0
+        }
+    ]
+    let lights = dasp.SceneLights {
+        ambient: color.Rgb.new(0.08, 0.1, 0.14)
+        lights: lights_vec
+    }
+
+    let json = export_scene_json(world, cam, lights, 640u32, 360u32)
+    let loaded = import_scene_json(json)?
+
+    assert loaded.engine == "DASP"
+    assert loaded.version == "0.2.0"
+    assert loaded.width == 640u32
+    assert loaded.height == 360u32
+    assert approx_eq(loaded.camera.fov_y_deg, 55.0, 1.0e-3)
+    assert approx_eq(loaded.camera.eye.z, 8.0, 1.0e-4)
+    assert loaded.lights.len() == 2u64
+    assert loaded.lights[0].kind == "directional"
+    assert loaded.lights[1].kind == "point"
+    assert approx_eq(loaded.lights[1].range, 12.0, 1.0e-4)
+    assert loaded.entities.len() == 3u64
+    assert loaded.entities[0].name == "cube_a"
+    assert approx_eq(loaded.entities[0].pos.x, 2.0, 1.0e-4)
+    assert loaded.entities[0].has_texture
+    assert loaded.entities[0].has_physics
+    assert loaded.entities[0].triangles == 12u64
+    assert !loaded.entities[1].has_texture
+    assert !loaded.entities[1].has_physics
+}
+
+test "build_scene_file handles orthographic camera projection" {
+    let world = dasp.ecs.World.new()
+    let cam = dasp.cam.Camera.orthographic(
+        math.Vec3.new(0.0, 5.0, 5.0),
+        math.Vec3.ZERO,
+        4.0,
+        1.5,
+        0.5,
+        50.0,
+    )
+    let scene = build_scene_file(world, cam, dasp.SceneLights.default_sun(), 320u32, 240u32)
+    assert scene.camera.fov_y_deg == 0.0
+    assert approx_eq(scene.camera.near, 0.5, 1.0e-4)
+    assert approx_eq(scene.camera.far, 50.0, 1.0e-4)
+}
+
+test "export_wgsl_shader exposes vertex, fragment, and aces_tonemap" {
+    let wgsl = export_wgsl_shader()
+    assert std.text.contains(wgsl, "@vertex")
+    assert std.text.contains(wgsl, "@fragment")
+    assert std.text.contains(wgsl, "aces_tonemap")
+}
+
+test "export_studio_html embeds data URI, downloads, and escapes script breakouts" {
+    let fb = make_sample_fb(4u32, 4u32)?
+    let png = export_png(fb)?
+    let evil_title = "Scene </script><script>alert(1)"
+    let evil_json = "{\"note\":\"</script>\"}"
+    let obj = export_mesh_obj("box", dasp.geom.cube(1.0))
+    let mtl = "newmtl mat_0\nKd 0.8000 0.2000 0.1000\n"
+    let wgsl = export_wgsl_shader()
+
+    let html = export_studio_html(evil_title, evil_json, obj, mtl, wgsl, png.view_of())
+
+    assert std.text.contains(html, "<!DOCTYPE html>")
+    assert std.text.contains(html, "data:image/png;base64,")
+    assert std.text.contains(html, "&lt;/script&gt;")
+    assert std.text.contains(html, "<\\/script>")
+    assert !std.text.contains(html, "</script><script>")
+    assert std.text.count(html, "</script>") == 1u64
+    assert std.text.contains(html, "data-dl=\"png\"")
+    assert std.text.contains(html, "data-dl=\"obj\"")
+    assert std.text.contains(html, "data-dl=\"mtl\"")
+    assert std.text.contains(html, "data-dl=\"json\"")
+    assert std.text.contains(html, "data-dl=\"wgsl\"")
+}

@@ -1,0 +1,623 @@
+/// Procedural 3D geometry primitives, terrain generation, mesh transforms, and Wavefront OBJ loading.
+/// Right-handed coordinate system: +X right, +Y up, -Z forward, CCW outward front faces.
+namespace dasp.geom
+
+priv const OBJ_NONE: u64 = std.u64.MAX
+
+@derive(Eq, Hash, Copy)
+priv struct ObjKey {
+    priv pi: u64
+    priv ti: u64
+    priv ni: u64
+}
+
+priv fn safe_unit_normal(n: math.Vec3) -> math.Vec3 {
+    let len_sq = n.length_sq()
+    if !std.f32.is_finite(len_sq) || len_sq <= 1.0e-20 {
+        return math.Vec3.Y
+    }
+    let unit = n.normalize_or_zero()
+    if unit.is_finite() && unit.length_sq() > 0.5 { unit } else { math.Vec3.Y }
+}
+
+priv fn push_quad(mut indices: Vec<u32>, a: u32, b: u32, c: u32, d: u32) {
+    indices.push(a)
+    indices.push(b)
+    indices.push(c)
+    indices.push(a)
+    indices.push(c)
+    indices.push(d)
+}
+
+priv fn push_face(
+    mut vertices: Vec<dasp.Vertex>,
+    mut indices: Vec<u32>,
+    p0: math.Vec3,
+    p1: math.Vec3,
+    p2: math.Vec3,
+    p3: math.Vec3,
+    normal: math.Vec3,
+) {
+    let base = vertices.len().to_u32()
+    vertices.push(dasp.Vertex { pos: p0, normal, uv: math.Vec2.new(0.0, 0.0) })
+    vertices.push(dasp.Vertex { pos: p1, normal, uv: math.Vec2.new(1.0, 0.0) })
+    vertices.push(dasp.Vertex { pos: p2, normal, uv: math.Vec2.new(1.0, 1.0) })
+    vertices.push(dasp.Vertex { pos: p3, normal, uv: math.Vec2.new(0.0, 1.0) })
+    push_quad(mut indices, base, base + 1u32, base + 2u32, base + 3u32)
+}
+
+/// Computes the tight axis-aligned bounding box covering all finite vertex positions.
+pub fn compute_aabb(vertices: [dasp.Vertex]) -> math.Aabb {
+    let bounds = math.Aabb.EMPTY
+    for i in 0u64..vertices.len() {
+        bounds = bounds.expand(vertices[i].pos)
+    }
+    bounds
+}
+
+/// Computes area-weighted smooth vertex normals from triangle winding, falling back to `+Y`
+/// when an accumulated normal has tiny or non-finite squared length.
+pub fn compute_normals(mut vertices: Vec<dasp.Vertex>, indices: [u32]) {
+    let v_len = vertices.len()
+    for i in 0u64..v_len {
+        vertices[i].normal = math.Vec3.ZERO
+    }
+    let tri_count = indices.len() / 3u64
+    for t in 0u64..tri_count {
+        let base = t * 3u64
+        let i0 = indices[base].to_u64()
+        let i1 = indices[base + 1u64].to_u64()
+        let i2 = indices[base + 2u64].to_u64()
+        if i0 < v_len && i1 < v_len && i2 < v_len {
+            let p0 = vertices[i0].pos
+            let p1 = vertices[i1].pos
+            let p2 = vertices[i2].pos
+            let n = p1.sub(p0).cross(p2.sub(p0))
+            if n.is_finite() {
+                vertices[i0].normal = vertices[i0].normal.add(n)
+                vertices[i1].normal = vertices[i1].normal.add(n)
+                vertices[i2].normal = vertices[i2].normal.add(n)
+            }
+        }
+    }
+    for i in 0u64..v_len {
+        vertices[i].normal = safe_unit_normal(vertices[i].normal)
+    }
+}
+
+/// Builds a centered axis-aligned cube with 24 vertices (crisp per-face normals and UVs)
+/// and 36 CCW outward indices.
+pub fn cube(size: f32) -> dasp.Mesh {
+    let h = size * 0.5
+    let vertices: Vec<dasp.Vertex> = Vec.with_capacity(24u64)
+    let indices: Vec<u32> = Vec.with_capacity(36u64)
+
+    // +Z (front)
+    push_face(
+        mut vertices, mut indices,
+        math.Vec3.new(-h, -h, h),
+        math.Vec3.new(h, -h, h),
+        math.Vec3.new(h, h, h),
+        math.Vec3.new(-h, h, h),
+        math.Vec3.Z,
+    )
+    // -Z (back)
+    push_face(
+        mut vertices, mut indices,
+        math.Vec3.new(h, -h, -h),
+        math.Vec3.new(-h, -h, -h),
+        math.Vec3.new(-h, h, -h),
+        math.Vec3.new(h, h, -h),
+        math.Vec3.NEG_Z,
+    )
+    // +X (right)
+    push_face(
+        mut vertices, mut indices,
+        math.Vec3.new(h, -h, h),
+        math.Vec3.new(h, -h, -h),
+        math.Vec3.new(h, h, -h),
+        math.Vec3.new(h, h, h),
+        math.Vec3.X,
+    )
+    // -X (left)
+    push_face(
+        mut vertices, mut indices,
+        math.Vec3.new(-h, -h, -h),
+        math.Vec3.new(-h, -h, h),
+        math.Vec3.new(-h, h, h),
+        math.Vec3.new(-h, h, -h),
+        math.Vec3.NEG_X,
+    )
+    // +Y (top)
+    push_face(
+        mut vertices, mut indices,
+        math.Vec3.new(-h, h, h),
+        math.Vec3.new(h, h, h),
+        math.Vec3.new(h, h, -h),
+        math.Vec3.new(-h, h, -h),
+        math.Vec3.Y,
+    )
+    // -Y (bottom)
+    push_face(
+        mut vertices, mut indices,
+        math.Vec3.new(-h, -h, -h),
+        math.Vec3.new(h, -h, -h),
+        math.Vec3.new(h, -h, h),
+        math.Vec3.new(-h, -h, h),
+        math.Vec3.NEG_Y,
+    )
+
+    let bounds = compute_aabb(vertices.view_of())
+    dasp.Mesh { vertices, indices, bounds }
+}
+
+priv fn build_plane_grid(width: f32, depth: f32, seg_x: u32, seg_z: u32) -> (Vec<dasp.Vertex>, Vec<u32>) {
+    let sx = if seg_x < 1u32 { 1u32 } else { seg_x }
+    let sz = if seg_z < 1u32 { 1u32 } else { seg_z }
+    let cols = sx.to_u64() + 1u64
+    let rows = sz.to_u64() + 1u64
+    let vertices: Vec<dasp.Vertex> = Vec.with_capacity(cols * rows)
+    let indices: Vec<u32> = Vec.with_capacity(sx.to_u64() * sz.to_u64() * 6u64)
+    let sx_f = sx.to_f32()
+    let sz_f = sz.to_f32()
+    for iz in 0u64..rows {
+        let vz = iz.to_f32() / sz_f
+        let z = (vz - 0.5) * depth
+        for ix in 0u64..cols {
+            let ux = ix.to_f32() / sx_f
+            let x = (ux - 0.5) * width
+            vertices.push(dasp.Vertex {
+                pos: math.Vec3.new(x, 0.0, z)
+                normal: math.Vec3.Y
+                uv: math.Vec2.new(ux, vz)
+            })
+        }
+    }
+    let stride = sx + 1u32
+    for cz in 0u64..sz.to_u64() {
+        for cx in 0u64..sx.to_u64() {
+            let i00 = cz.to_u32() * stride + cx.to_u32()
+            let i10 = i00 + 1u32
+            let i01 = i00 + stride
+            let i11 = i01 + 1u32
+            push_quad(mut indices, i00, i01, i11, i10)
+        }
+    }
+    (vertices, indices)
+}
+
+/// Builds a horizontal XZ plane centered at the origin with `y = 0`, facing `+Y` with CCW winding.
+pub fn plane(width: f32, depth: f32, seg_x: u32, seg_z: u32) -> dasp.Mesh {
+    let (vertices, indices) = build_plane_grid(width, depth, seg_x, seg_z)
+    let bounds = compute_aabb(vertices.view_of())
+    dasp.Mesh { vertices, indices, bounds }
+}
+
+/// Builds a UV sphere centered at the origin with outward CCW winding, unit normals, and UVs.
+/// `stacks` and `slices` are clamped to at least 3. Degenerate pole triangles are omitted.
+pub fn uv_sphere(radius: f32, stacks: u32, slices: u32) -> dasp.Mesh {
+    let st = if stacks < 3u32 { 3u32 } else { stacks }
+    let sl = if slices < 3u32 { 3u32 } else { slices }
+    let rows = st.to_u64() + 1u64
+    let cols = sl.to_u64() + 1u64
+    let vertices: Vec<dasp.Vertex> = Vec.with_capacity(rows * cols)
+    let indices: Vec<u32> = Vec.with_capacity((st.to_u64() - 1u64) * sl.to_u64() * 6u64)
+    let st_f = st.to_f32()
+    let sl_f = sl.to_f32()
+
+    for r in 0u64..rows {
+        let v = r.to_f32() / st_f
+        let sin_phi = if r == 0u64 || r == st.to_u64() { 0.0 } else { std.f32.sin(v * std.f32.PI) }
+        let cos_phi = if r == 0u64 { 1.0 } else if r == st.to_u64() { -1.0 } else { std.f32.cos(v * std.f32.PI) }
+        for c in 0u64..cols {
+            let u = c.to_f32() / sl_f
+            let sin_t = if c == 0u64 || c == sl.to_u64() { 0.0 } else { std.f32.sin(u * std.f32.TAU) }
+            let cos_t = if c == 0u64 || c == sl.to_u64() { 1.0 } else { std.f32.cos(u * std.f32.TAU) }
+            let normal = safe_unit_normal(math.Vec3.new(sin_phi * cos_t, cos_phi, sin_phi * sin_t))
+            vertices.push(dasp.Vertex {
+                pos: normal.scale(radius)
+                normal
+                uv: math.Vec2.new(u, v)
+            })
+        }
+    }
+
+    let stride = sl + 1u32
+    let last_stack = st.to_u64() - 1u64
+    for r in 0u64..st.to_u64() {
+        for c in 0u64..sl.to_u64() {
+            let i00 = r.to_u32() * stride + c.to_u32()
+            let i10 = i00 + 1u32
+            let i01 = i00 + stride
+            let i11 = i01 + 1u32
+            if r > 0u64 {
+                indices.push(i00)
+                indices.push(i10)
+                indices.push(i11)
+            }
+            if r < last_stack {
+                indices.push(i00)
+                indices.push(i11)
+                indices.push(i01)
+            }
+        }
+    }
+
+    let bounds = compute_aabb(vertices.view_of())
+    dasp.Mesh { vertices, indices, bounds }
+}
+
+/// Builds a closed cylinder centered vertically on `[-height/2, height/2]` with crisp side
+/// and cap normals and outward CCW winding. `slices` is clamped to at least 3.
+pub fn cylinder(radius: f32, height: f32, slices: u32) -> dasp.Mesh {
+    let sl = if slices < 3u32 { 3u32 } else { slices }
+    let sl_u64 = sl.to_u64()
+    let half_h = height * 0.5
+    let sl_f = sl.to_f32()
+    let vertices: Vec<dasp.Vertex> = Vec.with_capacity((sl_u64 + 1u64) * 4u64)
+    let indices: Vec<u32> = Vec.with_capacity(sl_u64 * 12u64)
+
+    // Side wall
+    for i in 0u64..(sl_u64 + 1u64) {
+        let u = i.to_f32() / sl_f
+        let sin_t = if i == 0u64 || i == sl_u64 { 0.0 } else { std.f32.sin(u * std.f32.TAU) }
+        let cos_t = if i == 0u64 || i == sl_u64 { 1.0 } else { std.f32.cos(u * std.f32.TAU) }
+        let normal = math.Vec3.new(cos_t, 0.0, sin_t)
+        let x = radius * cos_t
+        let z = radius * sin_t
+        vertices.push(dasp.Vertex {
+            pos: math.Vec3.new(x, -half_h, z)
+            normal
+            uv: math.Vec2.new(u, 0.0)
+        })
+        vertices.push(dasp.Vertex {
+            pos: math.Vec3.new(x, half_h, z)
+            normal
+            uv: math.Vec2.new(u, 1.0)
+        })
+    }
+    for i in 0u64..sl_u64 {
+        let b0 = (i * 2u64).to_u32()
+        let t0 = b0 + 1u32
+        let b1 = b0 + 2u32
+        let t1 = b0 + 3u32
+        push_quad(mut indices, b0, t0, t1, b1)
+    }
+
+    // Top cap (+Y)
+    let top_center = vertices.len().to_u32()
+    vertices.push(dasp.Vertex {
+        pos: math.Vec3.new(0.0, half_h, 0.0)
+        normal: math.Vec3.Y
+        uv: math.Vec2.new(0.5, 0.5)
+    })
+    let top_ring = vertices.len().to_u32()
+    for i in 0u64..sl_u64 {
+        let u = i.to_f32() / sl_f
+        let sin_t = if i == 0u64 { 0.0 } else { std.f32.sin(u * std.f32.TAU) }
+        let cos_t = if i == 0u64 { 1.0 } else { std.f32.cos(u * std.f32.TAU) }
+        vertices.push(dasp.Vertex {
+            pos: math.Vec3.new(radius * cos_t, half_h, radius * sin_t)
+            normal: math.Vec3.Y
+            uv: math.Vec2.new(0.5 + 0.5 * cos_t, 0.5 + 0.5 * sin_t)
+        })
+    }
+    for i in 0u64..sl_u64 {
+        let curr = top_ring + i.to_u32()
+        let next = top_ring + ((i + 1u64) % sl_u64).to_u32()
+        indices.push(top_center)
+        indices.push(next)
+        indices.push(curr)
+    }
+
+    // Bottom cap (-Y)
+    let bot_center = vertices.len().to_u32()
+    vertices.push(dasp.Vertex {
+        pos: math.Vec3.new(0.0, -half_h, 0.0)
+        normal: math.Vec3.NEG_Y
+        uv: math.Vec2.new(0.5, 0.5)
+    })
+    let bot_ring = vertices.len().to_u32()
+    for i in 0u64..sl_u64 {
+        let u = i.to_f32() / sl_f
+        let sin_t = if i == 0u64 { 0.0 } else { std.f32.sin(u * std.f32.TAU) }
+        let cos_t = if i == 0u64 { 1.0 } else { std.f32.cos(u * std.f32.TAU) }
+        vertices.push(dasp.Vertex {
+            pos: math.Vec3.new(radius * cos_t, -half_h, radius * sin_t)
+            normal: math.Vec3.NEG_Y
+            uv: math.Vec2.new(0.5 + 0.5 * cos_t, 0.5 + 0.5 * sin_t)
+        })
+    }
+    for i in 0u64..sl_u64 {
+        let curr = bot_ring + i.to_u32()
+        let next = bot_ring + ((i + 1u64) % sl_u64).to_u32()
+        indices.push(bot_center)
+        indices.push(curr)
+        indices.push(next)
+    }
+
+    let bounds = compute_aabb(vertices.view_of())
+    dasp.Mesh { vertices, indices, bounds }
+}
+
+/// Builds a procedural heightfield mesh displaced by 5-octave Perlin fBm noise.
+pub fn terrain(
+    width: f32,
+    depth: f32,
+    seg_x: u32,
+    seg_z: u32,
+    height_scale: f32,
+    freq: f32,
+    seed: u32,
+) -> dasp.Mesh {
+    let (vertices, indices) = build_plane_grid(width, depth, seg_x, seg_z)
+    let gen = noise.Noise { seed }
+    let spec = noise.Fractal {
+        basis: .Perlin
+        kind: .Fbm
+        octaves: 5u32
+        lacunarity: 2.0
+        gain: 0.5
+    }
+    for i in 0u64..vertices.len() {
+        let p = vertices[i].pos
+        let h = gen.fractal2(p.x * freq, p.z * freq, spec).value * height_scale
+        vertices[i].pos = math.Vec3.new(p.x, h, p.z)
+    }
+    compute_normals(mut vertices, indices.view_of())
+    let bounds = compute_aabb(vertices.view_of())
+    dasp.Mesh { vertices, indices, bounds }
+}
+
+/// Returns a transformed copy of `m`. Positions use `mat.transform_point3`; normals use the
+/// inverse-transpose of the upper 3x3 (falling back to the upper 3x3 if singular).
+pub fn transform_mesh(m: dasp.Mesh, mat: math.Mat4) -> dasp.Mesh {
+    let upper = math.Mat3.from_mat4(mat)
+    let normal_mat = match upper.try_inverse() {
+        .Some(inv) => inv.transpose()
+        .None => upper
+    }
+    let v_len = m.vertices.len()
+    let i_len = m.indices.len()
+    let vertices: Vec<dasp.Vertex> = Vec.with_capacity(v_len)
+    let indices: Vec<u32> = Vec.with_capacity(i_len)
+    for i in 0u64..v_len {
+        let v = m.vertices[i]
+        vertices.push(dasp.Vertex {
+            pos: mat.transform_point3(v.pos)
+            normal: safe_unit_normal(normal_mat.mul_vec3(v.normal))
+            uv: v.uv
+        })
+    }
+    for i in 0u64..i_len {
+        indices.push(m.indices[i])
+    }
+    let bounds = compute_aabb(vertices.view_of())
+    dasp.Mesh { vertices, indices, bounds }
+}
+
+/// Concatenates meshes `a` and `b`, offsetting `b`'s indices by `a.vertices.len().to_u32()`.
+pub fn merge_meshes(a: dasp.Mesh, b: dasp.Mesh) -> dasp.Mesh {
+    let av_len = a.vertices.len()
+    let bv_len = b.vertices.len()
+    let ai_len = a.indices.len()
+    let bi_len = b.indices.len()
+    let vertices: Vec<dasp.Vertex> = Vec.with_capacity(av_len + bv_len)
+    let indices: Vec<u32> = Vec.with_capacity(ai_len + bi_len)
+    for i in 0u64..av_len {
+        vertices.push(a.vertices[i])
+    }
+    for i in 0u64..bv_len {
+        vertices.push(b.vertices[i])
+    }
+    let offset = av_len.to_u32()
+    for i in 0u64..ai_len {
+        indices.push(a.indices[i])
+    }
+    for i in 0u64..bi_len {
+        indices.push(b.indices[i] + offset)
+    }
+    let bounds = compute_aabb(vertices.view_of())
+    dasp.Mesh { vertices, indices, bounds }
+}
+
+priv fn split_obj_tokens(line: str) -> Vec<str> {
+    let normalized = line.replace("\t", " ")
+    let raw = normalized.split(" ")
+    let out: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let tok = raw[i]
+        if tok.starts_with("#") {
+            break
+        }
+        if !tok.is_empty() {
+            out.push(tok.clone())
+        }
+    }
+    out
+}
+
+priv fn parse_obj_f32(tok: str, line: u64) -> f32 fails { dasp.DaspError } {
+    let val = try {
+        std.num.parse_f64(tok)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidObj { line }
+    }
+    if !std.f64.is_finite(val) {
+        fail .InvalidObj { line }
+    }
+    let f = val.to_f32()
+    if !std.f32.is_finite(f) {
+        fail .InvalidObj { line }
+    }
+    f
+}
+
+priv fn resolve_obj_index(tok: str, count: u64, line: u64) -> u64 fails { dasp.DaspError } {
+    if tok.is_empty() || count == 0u64 {
+        fail .InvalidObj { line }
+    }
+    let raw = try {
+        std.num.parse_i64(tok)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidObj { line },
+        std.Overflow {} => fail .InvalidObj { line }
+    }
+    let count_i = count.to_i64()
+    if raw == 0 {
+        fail .InvalidObj { line }
+    }
+    if raw > 0 {
+        if raw > count_i {
+            fail .InvalidObj { line }
+        }
+        (raw - 1).to_u64()
+    } else {
+        if raw < -count_i {
+            fail .InvalidObj { line }
+        }
+        (count_i + raw).to_u64()
+    }
+}
+
+priv fn parse_face_key(
+    tok: str,
+    pos_count: u64,
+    uv_count: u64,
+    norm_count: u64,
+    line: u64,
+) -> ObjKey fails { dasp.DaspError } {
+    let parts = tok.split("/")
+    let plen = parts.len()
+    if plen < 1u64 || plen > 3u64 {
+        fail .InvalidObj { line }
+    }
+    let pi = resolve_obj_index(parts[0], pos_count, line)?
+    let ti = OBJ_NONE
+    let ni = OBJ_NONE
+    if plen == 2u64 {
+        if parts[1].is_empty() {
+            fail .InvalidObj { line }
+        }
+        ti = resolve_obj_index(parts[1], uv_count, line)?
+    } else if plen == 3u64 {
+        if !parts[1].is_empty() {
+            ti = resolve_obj_index(parts[1], uv_count, line)?
+        }
+        if parts[2].is_empty() {
+            fail .InvalidObj { line }
+        }
+        ni = resolve_obj_index(parts[2], norm_count, line)?
+    }
+    ObjKey { pi, ti, ni }
+}
+
+/// Parses a Wavefront OBJ string into a triangulated `dasp.Mesh`.
+/// Supports `v`, `vt`, `vn`, `f` (`v`, `v/vt`, `v//vn`, `v/vt/vn`), negative relative indices,
+/// and polygon fan-triangulation. Computes smooth normals if no `vn` indices were referenced.
+pub fn parse_obj(src: str) -> dasp.Mesh fails { dasp.DaspError } {
+    let positions: Vec<math.Vec3> = []
+    let uvs: Vec<math.Vec2> = []
+    let normals: Vec<math.Vec3> = []
+    let out_verts: Vec<dasp.Vertex> = []
+    let out_indices: Vec<u32> = []
+    let cache: Map<ObjKey, u32> = Map.new<ObjKey, u32>()
+    let used_normals = false
+    let line_num: u64 = 0u64
+
+    let lines = src.lines()
+    for li in 0u64..lines.len() {
+        line_num += 1u64
+        let trimmed = lines[li].trim()
+        if !trimmed.is_empty() && !trimmed.starts_with("#") {
+            let tokens = split_obj_tokens(trimmed)
+            if !tokens.is_empty() {
+                match tokens[0] {
+                    "v" => {
+                        let tlen = tokens.len()
+                        if tlen != 4u64 && tlen != 5u64 {
+                            fail .InvalidObj { line: line_num }
+                        }
+                        let x = parse_obj_f32(tokens[1], line_num)?
+                        let y = parse_obj_f32(tokens[2], line_num)?
+                        let z = parse_obj_f32(tokens[3], line_num)?
+                        if tlen == 5u64 {
+                            let _ = parse_obj_f32(tokens[4], line_num)?
+                        }
+                        positions.push(math.Vec3.new(x, y, z))
+                    }
+                    "vt" => {
+                        let tlen = tokens.len()
+                        if tlen != 3u64 && tlen != 4u64 {
+                            fail .InvalidObj { line: line_num }
+                        }
+                        let u = parse_obj_f32(tokens[1], line_num)?
+                        let v = parse_obj_f32(tokens[2], line_num)?
+                        if tlen == 4u64 {
+                            let _ = parse_obj_f32(tokens[3], line_num)?
+                        }
+                        uvs.push(math.Vec2.new(u, v))
+                    }
+                    "vn" => {
+                        if tokens.len() != 4u64 {
+                            fail .InvalidObj { line: line_num }
+                        }
+                        let nx = parse_obj_f32(tokens[1], line_num)?
+                        let ny = parse_obj_f32(tokens[2], line_num)?
+                        let nz = parse_obj_f32(tokens[3], line_num)?
+                        normals.push(safe_unit_normal(math.Vec3.new(nx, ny, nz)))
+                    }
+                    "f" => {
+                        let tlen = tokens.len()
+                        if tlen < 4u64 {
+                            fail .InvalidObj { line: line_num }
+                        }
+                        let face_count = tlen - 1u64
+                        let face_indices: Vec<u32> = Vec.with_capacity(face_count)
+                        for k in 1u64..tlen {
+                            let key = parse_face_key(
+                                tokens[k],
+                                positions.len(),
+                                uvs.len(),
+                                normals.len(),
+                                line_num,
+                            )?
+                            if key.ni != OBJ_NONE {
+                                used_normals = true
+                            }
+                            let idx = match cache.get_cloned(key) {
+                                .Some(existing) => existing
+                                .None => {
+                                    if out_verts.len() >= std.u32.MAX.to_u64() {
+                                        fail .InvalidObj { line: line_num }
+                                    }
+                                    let fresh = out_verts.len().to_u32()
+                                    let pos = positions[key.pi]
+                                    let uv = if key.ti == OBJ_NONE { math.Vec2.ZERO } else { uvs[key.ti] }
+                                    let normal = if key.ni == OBJ_NONE { math.Vec3.Y } else { normals[key.ni] }
+                                    out_verts.push(dasp.Vertex { pos, normal, uv })
+                                    cache.insert(key, fresh)
+                                    fresh
+                                }
+                            }
+                            face_indices.push(idx)
+                        }
+                        for k in 1u64..(face_indices.len() - 1u64) {
+                            out_indices.push(face_indices[0])
+                            out_indices.push(face_indices[k])
+                            out_indices.push(face_indices[k + 1u64])
+                        }
+                    }
+                    "o" | "g" | "s" | "usemtl" | "mtllib" => {}
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if !used_normals && out_verts.len() > 0u64 {
+        compute_normals(mut out_verts, out_indices.view_of())
+    }
+    let bounds = compute_aabb(out_verts.view_of())
+    dasp.Mesh { vertices: out_verts, indices: out_indices, bounds }
+}

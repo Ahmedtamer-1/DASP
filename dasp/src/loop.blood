@@ -1,0 +1,418 @@
+/// Engine loop, input service contract, sky/shadow/reflection pipeline, studio HUD, and GPU pass submission.
+namespace dasp.engine
+
+pub service Input default Input.Idle {
+    fn poll() -> dasp.InputState
+}
+
+pub layer Input.Idle: Input {
+    fn poll() -> dasp.InputState {
+        dasp.InputState.empty()
+    }
+}
+
+@derive(Eq)
+pub struct EngineConfig {
+    pub width: u32 = 320u32
+    pub height: u32 = 180u32
+    pub fixed_dt: f32 = 0.016_666_668
+    pub gravity: math.Vec3 = math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+    pub render: dasp.raster.RenderOptions = dasp.raster.RenderOptions {}
+    pub sky: dasp.light.SkyConfig = dasp.light.SkyConfig.golden_hour()
+    pub shadow_map_size: u32 = 256u32
+    pub shadow_extent: f32 = 12.0
+    pub shadow_focus: math.Vec3 = math.Vec3.ZERO
+}
+
+@derive(Eq, Show)
+pub struct FrameReport {
+    pub frame_index: u64
+    pub substeps: u32
+    pub contacts: u64
+    pub render: dasp.raster.RenderStats
+}
+
+pub struct Engine {
+    pub world: dasp.ecs.World
+    pub camera: dasp.cam.Camera
+    pub lights: dasp.SceneLights
+    pub stepper: dasp.phys.FixedStep
+    pub config: EngineConfig
+    pub frame_index: u64 = 0u64
+    pub last_input: dasp.InputState = dasp.InputState.empty()
+}
+
+priv fn copy_sky(s: dasp.light.SkyConfig) -> dasp.light.SkyConfig {
+    dasp.light.SkyConfig {
+        zenith: s.zenith
+        horizon: s.horizon
+        ground: s.ground
+        sun_dir: s.sun_dir
+        sun_color: s.sun_color
+        sun_intensity: s.sun_intensity
+        sun_size: s.sun_size
+        cloud_coverage: s.cloud_coverage
+        cloud_seed: s.cloud_seed
+    }
+}
+
+priv fn copy_config(c: EngineConfig) -> EngineConfig {
+    EngineConfig {
+        width: c.width
+        height: c.height
+        fixed_dt: c.fixed_dt
+        gravity: c.gravity
+        render: c.render
+        sky: copy_sky(c.sky)
+        shadow_map_size: c.shadow_map_size
+        shadow_extent: c.shadow_extent
+        shadow_focus: c.shadow_focus
+    }
+}
+
+priv fn max3_f32(a: f32, b: f32, c: f32) -> f32 {
+    let ab = if a >= b { a } else { b }
+    if ab >= c { ab } else { c }
+}
+
+priv fn reflector_shape_for_entity(
+    w: dasp.ecs.World,
+    id: dasp.EntityId,
+) -> Option<dasp.light.ReflectorShape> {
+    if w.collider(id) is .Some(col) {
+        match col {
+            .Sphere { radius } => {
+                if w.world_matrix(id) is .Some(world_mat) {
+                    let center = world_mat.w_axis.truncate()
+                    let max_scale = max3_f32(
+                        world_mat.x_axis.truncate().length(),
+                        world_mat.y_axis.truncate().length(),
+                        world_mat.z_axis.truncate().length(),
+                    )
+                    let scaled_r = radius * max_scale
+                    if std.f32.is_finite(scaled_r) && scaled_r > 0.0 && center.is_finite() {
+                        return .Some(dasp.light.ReflectorShape.Sphere {
+                            center
+                            radius: scaled_r
+                        })
+                    }
+                }
+            },
+            .Plane { normal, offset } => {
+                if normal.y > 0.7 {
+                    return .Some(dasp.light.ReflectorShape.Plane { y: offset })
+                }
+            },
+            .Box { half_extents } => {
+                let _he = half_extents
+            },
+        }
+    }
+    match w.world_aabb(id) {
+        .Some(bounds) => .Some(dasp.light.ReflectorShape.Box { bounds }),
+        .None => Option<dasp.light.ReflectorShape>.None,
+    }
+}
+
+priv fn primary_sun_dir(lights: dasp.SceneLights, fallback: math.Vec3) -> math.Vec3 {
+    for light in lights.lights {
+        match light.kind {
+            .Directional { dir } => {
+                return dir
+            },
+            .Point { pos, range } => {
+                let _p = pos
+                let _r = range
+            },
+        }
+    }
+    fallback
+}
+
+priv fn sky_enabled_for_mode(mode: dasp.raster.RenderMode) -> bool {
+    match mode {
+        .LitPbr => true,
+        .Reflections => true,
+        .Albedo => false,
+        .Normals => false,
+        .Depth => false,
+        .Shadows => false,
+    }
+}
+
+priv fn render_mode_label(mode: dasp.raster.RenderMode) -> str {
+    match mode {
+        .LitPbr => "LIT PBR",
+        .Albedo => "ALBEDO",
+        .Normals => "NORMALS",
+        .Depth => "DEPTH",
+        .Shadows => "SHADOWS",
+        .Reflections => "REFLECT",
+    }
+}
+
+/// Creates an engine with an empty ECS world, default perspective camera at `(0, 3, 8)`,
+/// default directional sunlight, and a fixed-timestep physics accumulator.
+pub fn Engine.new(config: EngineConfig) -> Engine {
+    let aspect = if config.height == 0u32 {
+        1.0
+    } else {
+        config.width.to_f32() / config.height.to_f32()
+    }
+    let camera = dasp.cam.Camera.perspective(
+        math.Vec3.new(0.0, 3.0, 8.0),
+        math.Vec3.ZERO,
+        50.0,
+        aspect,
+        0.1,
+        100.0,
+    )
+    Engine {
+        world: dasp.ecs.World.new()
+        camera
+        lights: dasp.SceneLights.default_sun()
+        stepper: dasp.phys.FixedStep.new(config.fixed_dt)
+        config: copy_config(config)
+    }
+}
+
+/// Polls input, runs fixed-timestep physics substeps, updates scene-graph transforms,
+/// and advances `frame_index`. Returns `(substeps_run, total_contacts)`.
+pub fn Engine.step(mut eng: Engine, dt: f32) -> (u32, u64) needs { Input } {
+    eng.last_input = Input.poll()
+    let substeps = dasp.phys.FixedStep.advance(mut eng.stepper, dt)
+    let total_contacts: u64 = 0u64
+    let i: u32 = 0u32
+    while i < substeps {
+        let contacts = dasp.phys.step_world(mut eng.world, eng.stepper.fixed_dt, eng.config.gravity)
+        total_contacts += contacts.len()
+        i += 1u32
+    }
+    eng.world.update_transforms()
+    eng.frame_index += 1u64
+    (substeps, total_contacts)
+}
+
+/// Builds an analytic proxy reflection scene from alive, visible renderable entities.
+pub fn Engine.build_reflection_scene(eng: Engine) -> dasp.light.ReflectionScene {
+    let scene = dasp.light.ReflectionScene.empty()
+    let ids = eng.world.alive_entities()
+    for id in ids {
+        let .Some(r) = eng.world.renderable(id) else {
+            continue
+        }
+        if !r.visible {
+            continue
+        }
+        let .Some(mat) = eng.world.material(r.material) else {
+            continue
+        }
+        let .Some(shape) = reflector_shape_for_entity(eng.world, id) else {
+            continue
+        }
+        let skip_huge_box = match shape {
+            .Box { bounds } => {
+                let ext = bounds.extents()
+                eng.world.collider(id).is_none() && ext.x > 14.0 && ext.z > 14.0
+            }
+            .Sphere { .. } => false
+            .Plane { .. } => false
+        }
+        if skip_huge_box {
+            continue
+        }
+        let checkered = mat.texture.is_some() && mat.metallic < 0.3
+        scene.add(dasp.light.Reflector {
+            tag: id.index.to_u64() + 1u64
+            shape
+            albedo: mat.albedo
+            emissive: mat.emissive
+            metallic: mat.metallic
+            roughness: mat.roughness
+            checkered
+        })
+    }
+    scene
+}
+
+/// Renders an orthographic directional shadow map from all visible shadow-casting entities.
+/// Returns an empty shadow map when shadows are disabled or `shadow_map_size == 0`.
+pub fn Engine.render_shadow_map(eng: Engine) -> dasp.light.ShadowMap {
+    if !eng.config.render.enable_shadows || eng.config.shadow_map_size == 0u32 {
+        return dasp.light.ShadowMap.empty()
+    }
+    let sun_dir = primary_sun_dir(eng.lights, eng.config.sky.sun_dir)
+    let sm = dasp.light.ShadowMap.for_sun(
+        eng.config.shadow_map_size,
+        sun_dir,
+        eng.config.shadow_focus,
+        eng.config.shadow_extent,
+        0.5,
+        60.0,
+    )
+    let ids = eng.world.alive_entities()
+    for id in ids {
+        let .Some(r) = eng.world.renderable(id) else {
+            continue
+        }
+        if !r.visible || !r.cast_shadow {
+            continue
+        }
+        let .Some(model) = eng.world.world_matrix(id) else {
+            continue
+        }
+        let .Some(mesh) = eng.world.mesh_view(r.mesh) else {
+            continue
+        }
+        sm.rasterize_mesh(mesh, model)
+    }
+    sm
+}
+
+priv fn render_core(
+    eng: Engine,
+    mut fb: dasp.raster.Framebuffer,
+    shadow_map: dasp.light.ShadowMap,
+) -> dasp.raster.RenderStats {
+    fb.clear(eng.config.render.clear_color)
+    let stats = dasp.raster.RenderStats {}
+    let vp = eng.camera.view_proj()
+    let frustum = dasp.cam.Frustum.from_view_proj(vp)
+    if eng.config.render.enable_sky && sky_enabled_for_mode(eng.config.render.mode) {
+        if vp.try_inverse() is .Some(inv_vp) {
+            fb.render_sky(eng.config.sky, inv_vp, eng.camera.eye)
+        }
+    }
+    let refl_scene = if eng.config.render.enable_reflections {
+        eng.build_reflection_scene()
+    } else {
+        dasp.light.ReflectionScene.empty()
+    }
+    let ids = eng.world.alive_entities()
+    for id in ids {
+        let .Some(r) = eng.world.renderable(id) else {
+            continue
+        }
+        if !r.visible {
+            continue
+        }
+        if eng.world.world_aabb(id) is .Some(aabb) {
+            if !frustum.intersects_aabb(aabb) {
+                stats.meshes_culled += 1u64
+                continue
+            }
+        }
+        let .Some(model) = eng.world.world_matrix(id) else {
+            continue
+        }
+        let .Some(mat) = eng.world.material(r.material) else {
+            continue
+        }
+        let .Some(mesh) = eng.world.mesh_view(r.mesh) else {
+            continue
+        }
+        let tex: Option<view dasp.Texture2D> = match mat.texture {
+            .Some(tid) => eng.world.texture_view(tid),
+            .None => Option<view dasp.Texture2D>.None,
+        }
+        dasp.raster.draw_mesh_lit(
+            mut fb,
+            mut stats,
+            mesh,
+            model,
+            mat,
+            tex,
+            vp,
+            eng.camera.eye,
+            eng.lights,
+            eng.config.sky,
+            shadow_map,
+            refl_scene,
+            id.index.to_u64() + 1u64,
+            eng.config.render,
+        )
+    }
+    fb.resolve_post(eng.config.render)
+    stats
+}
+
+/// Clears `fb`, renders sky, shadows, reflections, frustum-culled lit meshes, and post-processing.
+pub fn Engine.render_into(eng: Engine, mut fb: dasp.raster.Framebuffer) -> dasp.raster.RenderStats {
+    let shadow_map = eng.render_shadow_map()
+    render_core(eng, mut fb, shadow_map)
+}
+
+/// Renders the full scene into `fb` and overlays the studio HUD and shadow map depth PiP.
+pub fn Engine.render_with_hud(
+    eng: Engine,
+    mut fb: dasp.raster.Framebuffer,
+    title: str,
+) -> dasp.raster.RenderStats {
+    let shadow_map = eng.render_shadow_map()
+    let stats = render_core(eng, mut fb, shadow_map)
+    let info = dasp.gui.HudInfo {
+        title: title.clone()
+        mode_label: render_mode_label(eng.config.render.mode)
+        frame: eng.frame_index
+        entities: eng.world.entity_count()
+        lights: eng.lights.lights.len()
+        shadows_on: eng.config.render.enable_shadows
+        reflections_on: eng.config.render.enable_reflections
+        bloom_on: eng.config.render.enable_bloom
+    }
+    dasp.gui.draw_studio_hud(mut fb, stats, info, shadow_map.size, shadow_map.depth.view_of())
+    stats
+}
+
+/// Steps the simulation by `dt` and renders the resulting world state into `fb`.
+pub fn Engine.tick_and_render(
+    mut eng: Engine,
+    dt: f32,
+    mut fb: dasp.raster.Framebuffer,
+) -> FrameReport needs { Input } {
+    let (substeps, contacts) = eng.step(dt)
+    let render = eng.render_into(mut fb)
+    FrameReport {
+        frame_index: eng.frame_index
+        substeps
+        contacts
+        render
+    }
+}
+
+/// Transforms all visible renderables into world space and submits them to `dasp.gpu_pass.submit_scene`.
+pub fn Engine.submit_gpu(eng: Engine) -> dasp.gpu_pass.GpuFrameStats needs { gpu.Gpu } fails { gpu.Error } {
+    let c = eng.config.render.clear_color
+    let clear = gpu.ClearColor {
+        r: c.r
+        g: c.g
+        b: c.b
+        a: c.a
+    }
+    let meshes: Vec<dasp.Mesh> = []
+    let ids = eng.world.alive_entities()
+    for id in ids {
+        let .Some(r) = eng.world.renderable(id) else {
+            continue
+        }
+        if !r.visible {
+            continue
+        }
+        let .Some(model) = eng.world.world_matrix(id) else {
+            continue
+        }
+        let .Some(mesh) = eng.world.mesh_view(r.mesh) else {
+            continue
+        }
+        meshes.push(dasp.geom.transform_mesh(mesh, model))
+    }
+    dasp.gpu_pass.submit_scene(
+        eng.config.width,
+        eng.config.height,
+        clear,
+        meshes,
+        eng.camera.view_proj(),
+        eng.camera.eye,
+        eng.lights,
+    )?
+}

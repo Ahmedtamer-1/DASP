@@ -1,0 +1,462 @@
+/// Tests for dasp.phys fixed-timestep accumulator, rigid-body physics, collisions, and raycasting.
+namespace dasp.phys
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn vec3_approx(a: math.Vec3, b: math.Vec3, eps: f32) -> bool {
+    approx_eq(a.x, b.x, eps) && approx_eq(a.y, b.y, eps) && approx_eq(a.z, b.z, eps)
+}
+
+test "FixedStep accumulation and partial steps" {
+    let s = FixedStep.new(0.02)
+    assert approx_eq(s.fixed_dt, 0.02, 0.000_01)
+    assert approx_eq(s.accumulator, 0.0, 0.000_01)
+    assert s.max_substeps == 8u32
+
+    assert s.advance(0.01) == 0u32
+    assert approx_eq(s.accumulator, 0.01, 0.000_01)
+
+    assert s.advance(0.015) == 1u32
+    assert approx_eq(s.accumulator, 0.005, 0.000_01)
+
+    assert s.advance(0.035) == 2u32
+    assert approx_eq(s.accumulator, 0.0, 0.000_01)
+}
+
+test "FixedStep clamps large negative and non-finite frame_dt and enforces max_substeps" {
+    let s = FixedStep.new(0.01)
+    assert s.advance(-0.5) == 0u32
+    assert approx_eq(s.accumulator, 0.0, 0.000_01)
+    assert s.advance(std.f32.NAN) == 0u32
+    assert approx_eq(s.accumulator, 0.0, 0.000_01)
+    assert s.advance(std.f32.NEG_INFINITY) == 0u32
+    assert approx_eq(s.accumulator, 0.0, 0.000_01)
+
+    // 1.0 is clamped to 0.25, then capped at max_substeps = 8 -> 0.17 remains.
+    assert s.advance(1.0) == 8u32
+    assert approx_eq(s.accumulator, 0.17, 0.000_1)
+
+    let s2 = FixedStep { fixed_dt: 0.02, accumulator: 0.0, max_substeps: 25u32 }
+    // +inf is clamped to 0.25 -> 12 steps of 0.02 with 0.01 remaining.
+    assert s2.advance(std.f32.INFINITY) == 12u32
+    assert approx_eq(s2.accumulator, 0.01, 0.000_1)
+}
+
+test "FixedStep defaults invalid fixed_dt to 60hz" {
+    let z = FixedStep.new(0.0)
+    let neg = FixedStep.new(-0.05)
+    let nan_s = FixedStep.new(std.f32.NAN)
+    let inf_s = FixedStep.new(std.f32.INFINITY)
+    assert approx_eq(z.fixed_dt, 0.016_666_668, 0.000_001)
+    assert approx_eq(neg.fixed_dt, 0.016_666_668, 0.000_001)
+    assert approx_eq(nan_s.fixed_dt, 0.016_666_668, 0.000_001)
+    assert approx_eq(inf_s.fixed_dt, 0.016_666_668, 0.000_001)
+
+    let bad = FixedStep { fixed_dt: 0.0 }
+    assert bad.advance(0.05) == 0u32
+}
+
+priv fn run_sphere_ground_bounce(plane_first: bool) -> bool {
+    let w = dasp.ecs.World.new()
+    let radius = 0.5
+    let ground_body = dasp.RigidBody.static_body(0.8)
+    let ball_body = dasp.RigidBody {
+        velocity: math.Vec3.ZERO
+        inv_mass: 1.0
+        restitution: 0.8
+        linear_damping: 0.0
+        use_gravity: true
+    }
+
+    let ball = dasp.EntityId.INVALID
+    let ground = dasp.EntityId.INVALID
+    if plane_first {
+        ground = w.spawn("ground", dasp.Transform3D.identity())
+        ball = w.spawn("ball", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 1.5, 0.0)))
+    } else {
+        ball = w.spawn("ball", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 1.5, 0.0)))
+        ground = w.spawn("ground", dasp.Transform3D.identity())
+    }
+    let _ = w.set_collider(ground, .Some(dasp.Collider.Plane { normal: math.Vec3.Y, offset: 0.0 }))
+    let _ = w.set_body(ground, .Some(ground_body))
+    let _ = w.set_collider(ball, .Some(dasp.Collider.Sphere { radius }))
+    let _ = w.set_body(ball, .Some(ball_body))
+
+    let gravity = math.Vec3.new(0.0, -9.81, 0.0)
+    let bounced = false
+    let bounced_up_vel = 0.0
+    for step in 0..60 {
+        let contacts = step_world(mut w, 0.016_666_668, gravity)
+        let .Some(t) = w.local_transform(ball) else {
+            return false
+        }
+        assert t.pos.y >= radius - 0.000_1
+        if contacts.len() > 0u64 {
+            assert contacts.len() == 1u64
+            let .Some(b) = w.body(ball) else {
+                return false
+            }
+            if b.velocity.y > 0.0 {
+                bounced = true
+                bounced_up_vel = b.velocity.y
+                assert t.pos.y >= radius
+                break
+            }
+        }
+    }
+    bounced && bounced_up_vel > 1.0
+}
+
+test "falling sphere bounces cleanly off static ground plane in both orderings" {
+    assert run_sphere_ground_bounce(false)
+    assert run_sphere_ground_bounce(true)
+}
+
+test "step_world ignores non-positive dt and integrates angular velocity" {
+    let w = dasp.ecs.World.new()
+    let e = w.spawn("spinner", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 2.0, 0.0)))
+    let body = dasp.RigidBody {
+        velocity: math.Vec3.new(1.0, 0.0, 0.0)
+        angular_velocity: math.Vec3.new(0.0, std.f32.PI, 0.0)
+        inv_mass: 1.0
+        linear_damping: 0.0
+        use_gravity: false
+    }
+    let _ = w.set_body(e, .Some(body))
+
+    assert step_world(mut w, 0.0, math.Vec3.ZERO).len() == 0u64
+    assert step_world(mut w, -0.1, math.Vec3.ZERO).len() == 0u64
+    assert step_world(mut w, std.f32.NAN, math.Vec3.ZERO).len() == 0u64
+    let .Some(t0) = w.local_transform(e) else {
+        assert false
+        return
+    }
+    assert vec3_approx(t0.pos, math.Vec3.new(0.0, 2.0, 0.0), 0.000_1)
+
+    let _ = step_world(mut w, 0.5, math.Vec3.ZERO)
+    let .Some(t1) = w.local_transform(e) else {
+        assert false
+        return
+    }
+    assert vec3_approx(t1.pos, math.Vec3.new(0.5, 2.0, 0.0), 0.000_1)
+    let fwd = t1.forward()
+    // Initial forward is (0, 0, -1); rotY(+pi/2) rotates it to (-1, 0, 0).
+    assert vec3_approx(fwd, math.Vec3.NEG_X, 0.001)
+}
+
+test "dynamic sphere-sphere elastic head-on collision exchanges momentum" {
+    let w = dasp.ecs.World.new()
+    let a = w.spawn("a", dasp.Transform3D.from_pos(math.Vec3.new(-0.6, 0.0, 0.0)))
+    let b = w.spawn("b", dasp.Transform3D.from_pos(math.Vec3.new(0.6, 0.0, 0.0)))
+    let _ = w.set_collider(a, .Some(dasp.Collider.Sphere { radius: 0.5 }))
+    let _ = w.set_collider(b, .Some(dasp.Collider.Sphere { radius: 0.5 }))
+    let _ = w.set_body(a, .Some(dasp.RigidBody {
+        velocity: math.Vec3.new(4.0, 0.0, 0.0)
+        inv_mass: 0.5
+        restitution: 1.0
+        linear_damping: 0.0
+        use_gravity: false
+    }))
+    let _ = w.set_body(b, .Some(dasp.RigidBody {
+        velocity: math.Vec3.new(-2.0, 0.0, 0.0)
+        inv_mass: 0.5
+        restitution: 1.0
+        linear_damping: 0.0
+        use_gravity: false
+    }))
+
+    let contacts = step_world(mut w, 0.05, math.Vec3.ZERO)
+    assert contacts.len() == 1u64
+    let .Some(ta) = w.local_transform(a) else {
+        assert false
+        return
+    }
+    let .Some(tb) = w.local_transform(b) else {
+        assert false
+        return
+    }
+    let .Some(ba) = w.body(a) else {
+        assert false
+        return
+    }
+    let .Some(bb) = w.body(b) else {
+        assert false
+        return
+    }
+    assert approx_eq(tb.pos.x - ta.pos.x, 1.0, 0.001)
+    assert vec3_approx(ba.velocity, math.Vec3.new(-2.0, 0.0, 0.0), 0.001)
+    assert vec3_approx(bb.velocity, math.Vec3.new(4.0, 0.0, 0.0), 0.001)
+    let p_after = 2.0 * ba.velocity.x + 2.0 * bb.velocity.x
+    assert approx_eq(p_after, 4.0, 0.001)
+
+    // Unequal masses: verify linear momentum conservation and separation.
+    let w2 = dasp.ecs.World.new()
+    let c = w2.spawn("c", dasp.Transform3D.from_pos(math.Vec3.new(-0.4, 0.0, 0.0)))
+    let d = w2.spawn("d", dasp.Transform3D.from_pos(math.Vec3.new(0.4, 0.0, 0.0)))
+    let _ = w2.set_collider(c, .Some(dasp.Collider.Sphere { radius: 0.5 }))
+    let _ = w2.set_collider(d, .Some(dasp.Collider.Sphere { radius: 0.5 }))
+    let _ = w2.set_body(c, .Some(dasp.RigidBody {
+        velocity: math.Vec3.new(6.0, 0.0, 0.0)
+        inv_mass: 1.0
+        restitution: 1.0
+        linear_damping: 0.0
+        use_gravity: false
+    }))
+    let _ = w2.set_body(d, .Some(dasp.RigidBody {
+        velocity: math.Vec3.ZERO
+        inv_mass: 0.5
+        restitution: 1.0
+        linear_damping: 0.0
+        use_gravity: false
+    }))
+    let contacts2 = step_world(mut w2, 0.01, math.Vec3.ZERO)
+    assert contacts2.len() == 1u64
+    let .Some(tc) = w2.local_transform(c) else {
+        assert false
+        return
+    }
+    let .Some(td) = w2.local_transform(d) else {
+        assert false
+        return
+    }
+    let .Some(bc) = w2.body(c) else {
+        assert false
+        return
+    }
+    let .Some(bd) = w2.body(d) else {
+        assert false
+        return
+    }
+    assert td.pos.x - tc.pos.x >= 0.999
+    // Elastic m1=1, v1=6 hitting m2=2, v2=0 -> v1'=-2, v2'=4, p=6.
+    assert vec3_approx(bc.velocity, math.Vec3.new(-2.0, 0.0, 0.0), 0.001)
+    assert vec3_approx(bd.velocity, math.Vec3.new(4.0, 0.0, 0.0), 0.001)
+}
+
+test "box-box overlap separates cleanly along minimum penetration axis" {
+    let w = dasp.ecs.World.new()
+    let wall = w.spawn("wall", dasp.Transform3D.identity())
+    let mover = w.spawn("mover", dasp.Transform3D.from_pos(math.Vec3.new(1.8, 0.1, 0.0)))
+    let half = math.Vec3.new(1.0, 1.0, 1.0)
+    // Wall has no RigidBody and is treated as static.
+    let _ = w.set_collider(wall, .Some(dasp.Collider.Box { half_extents: half }))
+    let _ = w.set_collider(mover, .Some(dasp.Collider.Box { half_extents: half }))
+    let _ = w.set_body(mover, .Some(dasp.RigidBody {
+        velocity: math.Vec3.ZERO
+        inv_mass: 1.0
+        restitution: 0.5
+        linear_damping: 0.0
+        use_gravity: false
+    }))
+
+    let contacts = step_world(mut w, 0.016, math.Vec3.ZERO)
+    assert contacts.len() == 1u64
+    assert vec3_approx(contacts[0].normal, math.Vec3.X, 0.000_1)
+    assert approx_eq(contacts[0].penetration, 0.2, 0.001)
+
+    let .Some(tm) = w.local_transform(mover) else {
+        assert false
+        return
+    }
+    assert vec3_approx(tm.pos, math.Vec3.new(2.0, 0.1, 0.0), 0.001)
+
+    // Two dynamic boxes overlapping along Y separate symmetrically.
+    let w2 = dasp.ecs.World.new()
+    let low = w2.spawn("low", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 0.0, 0.0)))
+    let high = w2.spawn("high", dasp.Transform3D.from_pos(math.Vec3.new(0.2, 1.6, 0.0)))
+    let _ = w2.set_collider(low, .Some(dasp.Collider.Box { half_extents: half }))
+    let _ = w2.set_collider(high, .Some(dasp.Collider.Box { half_extents: half }))
+    let _ = w2.set_body(low, .Some(dasp.RigidBody { inv_mass: 1.0, linear_damping: 0.0, use_gravity: false }))
+    let _ = w2.set_body(high, .Some(dasp.RigidBody { inv_mass: 1.0, linear_damping: 0.0, use_gravity: false }))
+    let c2 = step_world(mut w2, 0.016, math.Vec3.ZERO)
+    assert c2.len() == 1u64
+    assert vec3_approx(c2[0].normal, math.Vec3.Y, 0.000_1)
+    let .Some(tl) = w2.local_transform(low) else {
+        assert false
+        return
+    }
+    let .Some(th) = w2.local_transform(high) else {
+        assert false
+        return
+    }
+    assert approx_eq(tl.pos.y, -0.2, 0.001)
+    assert approx_eq(th.pos.y, 1.8, 0.001)
+}
+
+priv fn run_sphere_box_collision(box_first: bool) {
+    let w = dasp.ecs.World.new()
+    let b = dasp.EntityId.INVALID
+    let s = dasp.EntityId.INVALID
+    if box_first {
+        b = w.spawn("box", dasp.Transform3D.identity())
+        s = w.spawn("sphere", dasp.Transform3D.from_pos(math.Vec3.new(1.3, 0.0, 0.0)))
+    } else {
+        s = w.spawn("sphere", dasp.Transform3D.from_pos(math.Vec3.new(1.3, 0.0, 0.0)))
+        b = w.spawn("box", dasp.Transform3D.identity())
+    }
+    let _ = w.set_collider(b, .Some(dasp.Collider.Box { half_extents: math.Vec3.new(1.0, 1.0, 1.0) }))
+    let _ = w.set_collider(s, .Some(dasp.Collider.Sphere { radius: 0.5 }))
+    let _ = w.set_body(s, .Some(dasp.RigidBody {
+        velocity: math.Vec3.new(-3.0, 0.0, 0.0)
+        inv_mass: 1.0
+        restitution: 1.0
+        linear_damping: 0.0
+        use_gravity: false
+    }))
+
+    let contacts = step_world(mut w, 0.01, math.Vec3.ZERO)
+    assert contacts.len() == 1u64
+    let .Some(ts) = w.local_transform(s) else {
+        assert false
+        return
+    }
+    let .Some(bs) = w.body(s) else {
+        assert false
+        return
+    }
+    assert approx_eq(ts.pos.x, 1.5, 0.001)
+    // Box has no RigidBody -> default restitution 0.4, min(1.0, 0.4) = 0.4.
+    assert vec3_approx(bs.velocity, math.Vec3.new(1.2, 0.0, 0.0), 0.001)
+}
+
+priv fn run_box_plane_collision(plane_first: bool) {
+    let w = dasp.ecs.World.new()
+    let pl = dasp.EntityId.INVALID
+    let bx = dasp.EntityId.INVALID
+    if plane_first {
+        pl = w.spawn("plane", dasp.Transform3D.identity())
+        bx = w.spawn("box", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 0.35, 0.0)))
+    } else {
+        bx = w.spawn("box", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 0.35, 0.0)))
+        pl = w.spawn("plane", dasp.Transform3D.identity())
+    }
+    let _ = w.set_collider(pl, .Some(dasp.Collider.Plane { normal: math.Vec3.Y, offset: 0.0 }))
+    let _ = w.set_body(pl, .Some(dasp.RigidBody.static_body(0.6)))
+    let _ = w.set_collider(bx, .Some(dasp.Collider.Box { half_extents: math.Vec3.new(1.0, 0.5, 2.0) }))
+    let _ = w.set_body(bx, .Some(dasp.RigidBody {
+        velocity: math.Vec3.new(0.0, -5.0, 0.0)
+        inv_mass: 1.0
+        restitution: 0.6
+        linear_damping: 0.0
+        use_gravity: false
+    }))
+
+    let contacts = step_world(mut w, 0.01, math.Vec3.ZERO)
+    assert contacts.len() == 1u64
+    let .Some(tb) = w.local_transform(bx) else {
+        assert false
+        return
+    }
+    let .Some(bb) = w.body(bx) else {
+        assert false
+        return
+    }
+    assert approx_eq(tb.pos.y, 0.5, 0.001)
+    assert approx_eq(bb.velocity.y, 3.0, 0.001)
+}
+
+test "sphere-box and box-plane collisions work in both orderings and skip plane-plane" {
+    run_sphere_box_collision(false)
+    run_sphere_box_collision(true)
+    run_box_plane_collision(false)
+    run_box_plane_collision(true)
+
+    // Sphere starting inside box separates cleanly along shallowest exit face.
+    let wi = dasp.ecs.World.new()
+    let bx = wi.spawn("box", dasp.Transform3D.identity())
+    let sp = wi.spawn("sphere", dasp.Transform3D.from_pos(math.Vec3.new(0.7, 0.0, 0.0)))
+    let _ = wi.set_collider(bx, .Some(dasp.Collider.Box { half_extents: math.Vec3.new(1.0, 1.0, 1.0) }))
+    let _ = wi.set_collider(sp, .Some(dasp.Collider.Sphere { radius: 0.4 }))
+    let _ = wi.set_body(sp, .Some(dasp.RigidBody { inv_mass: 1.0, linear_damping: 0.0, use_gravity: false }))
+    let ci = step_world(mut wi, 0.01, math.Vec3.ZERO)
+    assert ci.len() == 1u64
+    let .Some(tsp) = wi.local_transform(sp) else {
+        assert false
+        return
+    }
+    assert approx_eq(tsp.pos.x, 1.4, 0.001)
+
+    // Plane-Plane pairs are skipped.
+    let wp = dasp.ecs.World.new()
+    let p1 = wp.spawn("p1", dasp.Transform3D.identity())
+    let p2 = wp.spawn("p2", dasp.Transform3D.identity())
+    let _ = wp.set_collider(p1, .Some(dasp.Collider.Plane { normal: math.Vec3.Y, offset: 0.0 }))
+    let _ = wp.set_collider(p2, .Some(dasp.Collider.Plane { normal: math.Vec3.X, offset: 0.0 }))
+    assert step_world(mut wp, 0.016, math.Vec3.ZERO).len() == 0u64
+}
+
+test "raycast_world hits nearest sphere box plane with correct normals and respects range" {
+    let w = dasp.ecs.World.new()
+    let sphere = w.spawn("sphere", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 0.0, -5.0)))
+    let bx = w.spawn("box", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 0.0, -10.0)))
+    let plane = w.spawn("plane", dasp.Transform3D.identity())
+    let _ = w.set_collider(sphere, .Some(dasp.Collider.Sphere { radius: 1.0 }))
+    let _ = w.set_collider(bx, .Some(dasp.Collider.Box { half_extents: math.Vec3.new(1.0, 1.0, 1.0) }))
+    let _ = w.set_collider(plane, .Some(dasp.Collider.Plane { normal: math.Vec3.Y, offset: -2.0 }))
+
+    // Unnormalized forward ray hits nearest sphere at t = 4.0, not the box at t = 9.0.
+    let fwd = math.Ray.new(math.Vec3.ZERO, math.Vec3.new(0.0, 0.0, -3.0))
+    let .Some(hs) = raycast_world(w, fwd, 20.0) else {
+        assert false
+        return
+    }
+    assert hs.entity == sphere
+    assert approx_eq(hs.t, 4.0, 0.001)
+    assert vec3_approx(hs.point, math.Vec3.new(0.0, 0.0, -4.0), 0.001)
+    assert vec3_approx(hs.normal, math.Vec3.Z, 0.001)
+
+    // Range boundary checks and invalid rays.
+    assert raycast_world(w, fwd, 3.99).is_none()
+    assert raycast_world(w, fwd, 4.0).is_some()
+    assert raycast_world(w, fwd, -1.0).is_none()
+    assert raycast_world(w, math.Ray.new(math.Vec3.ZERO, math.Vec3.ZERO), 10.0).is_none()
+
+    // Ray starting inside sphere hits exit point with smallest t >= 0.
+    let inside = math.Ray.new(math.Vec3.new(0.0, 0.0, -5.0), math.Vec3.X)
+    let .Some(hi) = raycast_world(w, inside, 10.0) else {
+        assert false
+        return
+    }
+    assert hi.entity == sphere
+    assert approx_eq(hi.t, 1.0, 0.001)
+    assert vec3_approx(hi.point, math.Vec3.new(1.0, 0.0, -5.0), 0.001)
+    assert vec3_approx(hi.normal, math.Vec3.X, 0.001)
+
+    // Side ray hits box +X face with outward normal +X.
+    let side = math.Ray.new(math.Vec3.new(5.0, 0.25, -10.0), math.Vec3.NEG_X)
+    let .Some(hb) = raycast_world(w, side, 10.0) else {
+        assert false
+        return
+    }
+    assert hb.entity == bx
+    assert approx_eq(hb.t, 4.0, 0.001)
+    assert vec3_approx(hb.point, math.Vec3.new(1.0, 0.25, -10.0), 0.001)
+    assert vec3_approx(hb.normal, math.Vec3.X, 0.001)
+
+    // Plane hit from above and below always returns normal opposing incoming ray.
+    let down = math.Ray.new(math.Vec3.new(2.0, 2.0, 0.0), math.Vec3.NEG_Y)
+    let .Some(hd) = raycast_world(w, down, 10.0) else {
+        assert false
+        return
+    }
+    assert hd.entity == plane
+    assert approx_eq(hd.t, 4.0, 0.001)
+    assert vec3_approx(hd.point, math.Vec3.new(2.0, -2.0, 0.0), 0.001)
+    assert vec3_approx(hd.normal, math.Vec3.Y, 0.001)
+
+    let up = math.Ray.new(math.Vec3.new(2.0, -5.0, 0.0), math.Vec3.Y)
+    let .Some(hu) = raycast_world(w, up, 10.0) else {
+        assert false
+        return
+    }
+    assert hu.entity == plane
+    assert approx_eq(hu.t, 3.0, 0.001)
+    assert vec3_approx(hu.point, math.Vec3.new(2.0, -2.0, 0.0), 0.001)
+    assert vec3_approx(hu.normal, math.Vec3.NEG_Y, 0.001)
+
+    // Parallel ray misses plane.
+    let parallel = math.Ray.new(math.Vec3.new(0.0, 5.0, 0.0), math.Vec3.X)
+    assert raycast_world(w, parallel, 100.0).is_none()
+}

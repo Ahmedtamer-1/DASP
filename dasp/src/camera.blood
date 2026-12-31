@@ -1,0 +1,272 @@
+/// Camera, projection, frustum culling, screen-space picking, and controllers.
+/// Right-handed coordinate system: +X right, +Y up, -Z forward, clip depth [0, 1].
+namespace dasp.cam
+
+@derive(Copy, Eq)
+pub enum Projection {
+    Perspective { fov_y_rad: f32, near: f32, far: f32 }
+    Orthographic { half_height: f32, near: f32, far: f32 }
+}
+
+@derive(Copy, Eq)
+pub struct Camera {
+    pub eye: math.Vec3
+    pub target: math.Vec3
+    pub up: math.Vec3 = math.Vec3.Y
+    pub aspect: f32 = 1.777_777_8
+    pub proj: Projection
+}
+
+/// Half-space plane where dot(normal, p) + d >= 0 is inside.
+@derive(Copy, Eq)
+pub struct Plane {
+    pub normal: math.Vec3
+    pub d: f32
+}
+
+/// Six inward-facing clip planes: 0 left, 1 right, 2 bottom, 3 top, 4 near, 5 far.
+@derive(Eq)
+pub struct Frustum {
+    pub planes: [Plane; 6]
+}
+
+@derive(Copy, Eq)
+pub struct OrbitController {
+    pub target: math.Vec3
+    pub yaw: f32
+    pub pitch: f32
+    pub distance: f32
+    pub min_dist: f32 = 0.5
+    pub max_dist: f32 = 200.0
+}
+
+@derive(Copy, Eq)
+pub struct FpsController {
+    pub pos: math.Vec3
+    pub yaw: f32
+    pub pitch: f32
+    pub move_speed: f32 = 5.0
+    pub look_sens: f32 = 0.003
+}
+
+pub fn Camera.perspective(
+    eye: math.Vec3,
+    target: math.Vec3,
+    fov_y_deg: f32,
+    aspect: f32,
+    near: f32,
+    far: f32
+) -> Camera {
+    let fov_y_rad = fov_y_deg * (std.f32.PI / 180.0)
+    Camera {
+        eye
+        target
+        up: math.Vec3.Y
+        aspect
+        proj: .Perspective { fov_y_rad, near, far }
+    }
+}
+
+pub fn Camera.orthographic(
+    eye: math.Vec3,
+    target: math.Vec3,
+    half_height: f32,
+    aspect: f32,
+    near: f32,
+    far: f32
+) -> Camera {
+    Camera {
+        eye
+        target
+        up: math.Vec3.Y
+        aspect
+        proj: .Orthographic { half_height, near, far }
+    }
+}
+
+pub fn Camera.view_matrix(c: Camera) -> math.Mat4 {
+    math.Mat4.look_at_rh(c.eye, c.target, c.up)
+}
+
+pub fn Camera.proj_matrix(c: Camera) -> math.Mat4 {
+    match c.proj {
+        .Perspective { fov_y_rad, near, far } => {
+            math.Mat4.perspective_rh_zo(fov_y_rad, c.aspect, near, far)
+        }
+        .Orthographic { half_height, near, far } => {
+            let half_width = half_height * c.aspect
+            math.Mat4.orthographic_rh_zo(-half_width, half_width, -half_height, half_height, near, far)
+        }
+    }
+}
+
+pub fn Camera.view_proj(c: Camera) -> math.Mat4 {
+    c.proj_matrix().mul(c.view_matrix())
+}
+
+pub fn Camera.forward(c: Camera) -> math.Vec3 {
+    c.target.sub(c.eye).normalize_or_zero()
+}
+
+pub fn Camera.right(c: Camera) -> math.Vec3 {
+    c.forward().cross(c.up).normalize_or_zero()
+}
+
+pub fn Camera.up_dir(c: Camera) -> math.Vec3 {
+    c.right().cross(c.forward()).normalize_or_zero()
+}
+
+pub fn Camera.screen_ray(c: Camera, ndc_x: f32, ndc_y: f32) -> math.Ray {
+    let fallback = math.Ray.new(c.eye, c.forward())
+    if !(c.target.sub(c.eye).length_sq() > 0.000_000_001) {
+        return fallback
+    }
+    let inv_opt = c.view_proj().try_inverse()
+    if inv_opt is .Some(inv) {
+        let near_h = inv.mul_vec4(math.Vec4.new(ndc_x, ndc_y, 0.0, 1.0))
+        let far_h = inv.mul_vec4(math.Vec4.new(ndc_x, ndc_y, 1.0, 1.0))
+        if !(std.f32.abs(near_h.w) > 0.000_001) || !(std.f32.abs(far_h.w) > 0.000_001) {
+            return fallback
+        }
+        let near_p = near_h.truncate().scale(1.0 / near_h.w)
+        let far_p = far_h.truncate().scale(1.0 / far_h.w)
+        if !near_p.is_finite() || !far_p.is_finite() {
+            return fallback
+        }
+        let diff = far_p.sub(near_p)
+        if !(diff.length() > 0.000_001) {
+            return fallback
+        }
+        let dir = diff.normalize_or_zero()
+        if !dir.is_finite() || !(dir.length() > 0.000_001) {
+            return fallback
+        }
+        return math.Ray.new(near_p, dir)
+    }
+    fallback
+}
+
+priv fn normalize_plane(v: math.Vec4) -> Plane {
+    let n = math.Vec3.new(v.x, v.y, v.z)
+    let len = n.length()
+    if len > 0.000_000_01 {
+        let inv = 1.0 / len
+        Plane { normal: n.scale(inv), d: v.w * inv }
+    } else {
+        Plane { normal: n, d: v.w }
+    }
+}
+
+/// Gribb-Hartmann frustum extraction for column-major Mat4 and RH ZO [0, 1] depth.
+pub fn Frustum.from_view_proj(vp: math.Mat4) -> Frustum {
+    let row0 = math.Vec4.new(vp.x_axis.x, vp.y_axis.x, vp.z_axis.x, vp.w_axis.x)
+    let row1 = math.Vec4.new(vp.x_axis.y, vp.y_axis.y, vp.z_axis.y, vp.w_axis.y)
+    let row2 = math.Vec4.new(vp.x_axis.z, vp.y_axis.z, vp.z_axis.z, vp.w_axis.z)
+    let row3 = math.Vec4.new(vp.x_axis.w, vp.y_axis.w, vp.z_axis.w, vp.w_axis.w)
+    let planes: [Plane; 6] = [
+        normalize_plane(row3.add(row0)),
+        normalize_plane(row3.sub(row0)),
+        normalize_plane(row3.add(row1)),
+        normalize_plane(row3.sub(row1)),
+        normalize_plane(row2),
+        normalize_plane(row3.sub(row2))
+    ]
+    Frustum { planes }
+}
+
+pub fn Frustum.contains_point(f: Frustum, p: math.Vec3) -> bool {
+    for i in 0..6 {
+        let pl = f.planes[i]
+        if pl.normal.dot(p) + pl.d < 0.0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Frustum.intersects_sphere(f: Frustum, center: math.Vec3, radius: f32) -> bool {
+    if radius < 0.0 {
+        return false
+    }
+    for i in 0..6 {
+        let pl = f.planes[i]
+        if pl.normal.dot(center) + pl.d < -radius {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Frustum.intersects_aabb(f: Frustum, b: math.Aabb) -> bool {
+    if b.is_empty() {
+        return false
+    }
+    for i in 0..6 {
+        let pl = f.planes[i]
+        let n = pl.normal
+        let px = if n.x >= 0.0 { b.max.x } else { b.min.x }
+        let py = if n.y >= 0.0 { b.max.y } else { b.min.y }
+        let pz = if n.z >= 0.0 { b.max.z } else { b.min.z }
+        if n.dot(math.Vec3.new(px, py, pz)) + pl.d < 0.0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn OrbitController.rotate(mut o: OrbitController, d_yaw: f32, d_pitch: f32) {
+    o.yaw += d_yaw
+    o.pitch = std.f32.clamp(o.pitch + d_pitch, -1.5, 1.5)
+}
+
+pub fn OrbitController.zoom(mut o: OrbitController, delta: f32) {
+    let hi = if o.max_dist < o.min_dist { o.min_dist } else { o.max_dist }
+    o.distance = std.f32.clamp(o.distance + delta, o.min_dist, hi)
+}
+
+pub fn OrbitController.to_camera(
+    o: OrbitController,
+    fov_y_deg: f32,
+    aspect: f32,
+    near: f32,
+    far: f32
+) -> Camera {
+    let cp = std.f32.cos(o.pitch)
+    let dir = math.Vec3.new(
+        cp * std.f32.sin(o.yaw),
+        std.f32.sin(o.pitch),
+        cp * std.f32.cos(o.yaw)
+    )
+    let eye = o.target.add(dir.scale(o.distance))
+    Camera.perspective(eye, o.target, fov_y_deg, aspect, near, far)
+}
+
+pub fn FpsController.update(mut fps: FpsController, input: dasp.InputState, dt: f32) {
+    fps.yaw += input.look_dx * fps.look_sens
+    fps.pitch = std.f32.clamp(fps.pitch + input.look_dy * fps.look_sens, -1.5, 1.5)
+    let sy = std.f32.sin(fps.yaw)
+    let cy = std.f32.cos(fps.yaw)
+    let horiz_fwd = math.Vec3.new(sy, 0.0, -cy)
+    let horiz_right = math.Vec3.new(cy, 0.0, sy)
+    let fwd_step = horiz_fwd.scale(input.move_z)
+    let right_step = horiz_right.scale(input.move_x)
+    let up_step = math.Vec3.new(0.0, input.move_y, 0.0)
+    let delta = fwd_step.add(right_step).add(up_step).scale(fps.move_speed * dt)
+    fps.pos = fps.pos.add(delta)
+}
+
+pub fn FpsController.to_camera(
+    fps: FpsController,
+    fov_y_deg: f32,
+    aspect: f32,
+    near: f32,
+    far: f32
+) -> Camera {
+    let cp = std.f32.cos(fps.pitch)
+    let dir = math.Vec3.new(
+        cp * std.f32.sin(fps.yaw),
+        std.f32.sin(fps.pitch),
+        -cp * std.f32.cos(fps.yaw)
+    )
+    Camera.perspective(fps.pos, fps.pos.add(dir), fov_y_deg, aspect, near, far)
+}
