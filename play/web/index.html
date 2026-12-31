@@ -73,40 +73,49 @@ vec3 sky(vec3 d) {
   return c + vec3(1.,.72,.42) * (pow(s, 8.) * .3 + pow(s, 60.) * .5);
 }
 vec3 tone(vec3 x) { x *= .74; return pow(clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14), 0., 1.), vec3(1./2.2)); }`;
-const SCENE_VS = COMMON + `
-layout(location=0) in vec3 pos; layout(location=1) in vec3 nrm; layout(location=2) in vec2 uv;
-layout(location=3) in vec4 pigment;
-uniform float avatar, gait;
-uniform vec3 drift;
-vec3 deform(vec3 p){
-  if(avatar<.5)return p;
+// `avatar` is 0 for scenery, 1 for a character, 2 for one wearing the outfit, and 3 for its loose garments.
+const POSE = `void turn(inout vec3 p,inout vec3 m,vec2 at,float a){mat2 r=mat2(cos(a),sin(a),-sin(a),cos(a));p.yz=r*(p.yz-at)+at;m.yz=r*m.yz;}
+vec3 deform(vec3 p,inout vec3 m){
+  if(avatar<.5||avatar>2.5)return p;
+  if(avatar>1.5){ // Dressed: the same swing as swing_leg() in play/src/wardrobe.blood, so the clothes fit.
+    float leg=(1.-smoothstep(-.23,.03,p.y))*(1.-arm),foot=(1.-smoothstep(-.85,-.76,p.y+.6*min(p.z,0.)))*(1.-arm);
+    float a=clamp(p.x/.03,-1.,1.)*gait*.51;
+    turn(p,m,vec2(-.80,.035),-a*foot);turn(p,m,vec2(-.035,.035),a*leg);turn(p,m,vec2(.48,.05),-a*.6*arm);
+    return p+drift*pigment.w;
+  }
   float limb=sign(p.x)*gait;
   float a=limb*(.51*(1.-smoothstep(-.23,.03,p.y))-.32*smoothstep(.176,.24,abs(p.x))*smoothstep(-.075,.18,p.y));
   float pivot=mix(-.035,.48,smoothstep(.176,.24,abs(p.x)));
   p.yz=mat2(cos(a),sin(a),-sin(a),cos(a))*(p.yz-vec2(pivot,0.))+vec2(pivot,0.);
   return p+drift*pigment.w;
-}
-
+}`;
+const SCENE_VS = COMMON + `
+layout(location=0) in vec3 pos; layout(location=1) in vec3 nrm; layout(location=2) in vec2 uv;
+layout(location=3) in vec4 pigment; layout(location=4) in float arm;
+uniform float avatar, gait;
+uniform vec3 drift;
+${POSE}
 out vec3 dye; uniform mat4 vp, model, lightVp;
 out vec3 world, n, local, localN; out vec4 lit; out vec2 st;
 void main() {
   vec3 size2 = vec3(dot(model[0],model[0]), dot(model[1],model[1]), dot(model[2],model[2]));
-  dye=pigment.rgb*pigment.rgb; vec4 w = model * vec4(deform(pos), 1.);
-  world = w.xyz; n = mat3(model) * (nrm / size2); local = pos * sqrt(size2); localN = nrm; st = uv;
+  dye=pigment.rgb*pigment.rgb; vec3 nn = nrm, pp = deform(pos, nn); vec4 w = model * vec4(pp, 1.);
+  world = w.xyz; n = mat3(model) * (nn / size2); local = pos * sqrt(size2); localN = nrm; st = uv;
   lit = lightVp * vec4(w.xyz + normalize(n) * .04, 1.);
   gl_Position = vp * w; gl_Position.z = 2. * gl_Position.z - gl_Position.w;
 }`;
-const SCENE_FS = COMMON + `
-in vec3 dye; uniform float avatar; in vec3 world, n, local, localN; in vec4 lit; in vec2 st;
-uniform vec3 eye, albedo, emissive; uniform float metallic, roughness; uniform int cloth;
-uniform sampler2DShadow shadow; out vec4 color;
+const SHADE = `uniform sampler2DShadow shadow; out vec4 color;
 float shade() {
   vec3 p = lit.xyz * .5 + .5; if (any(greaterThan(abs(p - .5), vec3(.5)))) return 1.;
   float s = 0.; for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++)
     s += texture(shadow, vec3(p.xy + vec2(x, y) * ${(1 / SHADOW).toFixed(7)} * 1.2, p.z - .0012));
   return s / 9.;
 }
-float grid(vec2 p) { vec2 f = max(fwidth(p), 1e-4), g = abs(fract(p - .5) - .5) / f; return (1. - min(min(g.x, g.y), 1.)) * (1. - smoothstep(.1, .5, max(f.x, f.y))); }
+`;
+const SCENE_FS = COMMON + `
+in vec3 dye; uniform float avatar; in vec3 world, n, local, localN; in vec4 lit; in vec2 st;
+uniform vec3 eye, albedo, emissive; uniform float metallic, roughness; uniform int cloth;
+${SHADE}float grid(vec2 p) { vec2 f = max(fwidth(p), 1e-4), g = abs(fract(p - .5) - .5) / f; return (1. - min(min(g.x, g.y), 1.)) * (1. - smoothstep(.1, .5, max(f.x, f.y))); }
 void main() {
   vec3 N = normalize(n), V = normalize(eye - world), base = albedo;
   if(avatar>.5){ base=dye; if(dot(N,V)<0.)N=-N; }else if (cloth == 1) {
@@ -131,6 +140,22 @@ void main() {
   c = mix(c, sky(-V), 1. - exp(-pow(dist * .0075, 1.8)));
   color = vec4(tone(c), 1.);
 }`;
+// Sheer black tights with a reinforced panty and toe, as on the wardrobe page.
+const KNIT_FS = COMMON + `
+in vec3 world, n, local; in vec4 lit; in vec2 st; uniform vec3 eye;
+${SHADE}void main() {
+  if (local.y > .091) discard; // Under the tank top.
+  vec3 N = normalize(n), V = normalize(eye - world); if (dot(N, V) < 0.) N = -N;
+  float edge = max(local.y + .10, local.y < -.78 ? -.088 - local.z : -1.), panel = smoothstep(-.0012, .0012, edge);
+  vec2 q = st * vec2(8., 9.); float a = max(fwidth(q.x), fwidth(q.y)), loop = abs(fract(q.x + .16 * sin(6.283 * q.y)) - .5) * 2.;
+  float cover = mix(1. - smoothstep(.40, .85, loop) * .7, .77, smoothstep(.25, .7, a)), ndv = clamp(dot(N, V), .06, 1.);
+  float dense = 1. - pow(1. - mix(cover * .74, .94, panel), 1. / mix(1., ndv, .9)), s = shade();
+  vec3 T = normalize(vec3(0, 1, 0) - N * N.y + 1e-5), H = normalize(SUN + V); float th = dot(T, H);
+  vec3 c = vec3(.018,.016,.022) * (mix(vec3(.34,.20,.17), vec3(.27,.27,.50), N.y * .5 + .5) + vec3(3.1,2.05,1.2) * max(dot(N, SUN), 0.) * s);
+  c += vec3(1.,.72,.42) * pow(max(1. - th * th, 0.), 20.) * smoothstep(-.1, .6, dot(N, SUN)) * s * .10 + sky(reflect(-V, N)) * pow(1. - ndv, 3.) * .05;
+  c = mix(c, sky(-V), 1. - exp(-pow(length(eye - world) * .0075, 1.8)));
+  color = vec4(tone(c) * dense, dense);
+}`;
 const SKY_VS = `#version 300 es
 out vec2 p; void main() { p = vec2(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1.); gl_Position = vec4(p, 1., 1.); }`;
 const SKY_FS = COMMON + `
@@ -150,19 +175,11 @@ void main() {
   color = vec4(tone(c), 1.);
 }`;
 const SHADOW_VS = `#version 300 es
-layout(location=0) in vec3 pos; layout(location=3) in vec4 pigment;
+layout(location=0) in vec3 pos; layout(location=3) in vec4 pigment; layout(location=4) in float arm;
 uniform float avatar, gait;
 uniform vec3 drift;
-vec3 deform(vec3 p){
-  if(avatar<.5)return p;
-  float limb=sign(p.x)*gait;
-  float a=limb*(.51*(1.-smoothstep(-.23,.03,p.y))-.32*smoothstep(.176,.24,abs(p.x))*smoothstep(-.075,.18,p.y));
-  float pivot=mix(-.035,.48,smoothstep(.176,.24,abs(p.x)));
-  p.yz=mat2(cos(a),sin(a),-sin(a),cos(a))*(p.yz-vec2(pivot,0.))+vec2(pivot,0.);
-  return p+drift*pigment.w;
-}
-
-uniform mat4 lightVp, model; void main() { gl_Position = lightVp * model * vec4(deform(pos), 1.); }`;
+${POSE}
+uniform mat4 lightVp, model; void main() { vec3 m = vec3(0); gl_Position = lightVp * model * vec4(deform(pos, m), 1.); }`;
 const SHADOW_FS = `#version 300 es
 void main() {}`;
 
@@ -318,7 +335,7 @@ function readScene() {
 }
 function restart() { wasm.play_free(game); game = wasm.play_new(); orbs = 0; say('Go'); }
 
-const scene = program(SCENE_VS, SCENE_FS), sky = program(SKY_VS, SKY_FS), depth = program(SHADOW_VS, SHADOW_FS);
+const scene = program(SCENE_VS, SCENE_FS), knit = program(SCENE_VS, KNIT_FS), sky = program(SKY_VS, SKY_FS), depth = program(SHADOW_VS, SHADOW_FS);
 const shadowTex = gl.createTexture(), shadowFb = gl.createFramebuffer(), empty = gl.createVertexArray();
 gl.bindTexture(gl.TEXTURE_2D, shadowTex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, SHADOW, SHADOW);
 for (const [k, v] of [['MIN_FILTER', gl.LINEAR], ['MAG_FILTER', gl.LINEAR], ['WRAP_S', gl.CLAMP_TO_EDGE], ['WRAP_T', gl.CLAMP_TO_EDGE], ['COMPARE_MODE', gl.COMPARE_REF_TO_TEXTURE]]) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], v);
@@ -347,14 +364,97 @@ async function chooseActor(id){
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(bytes,8+28*nv,count),gl.STATIC_DRAW);
     gl.bindVertexArray(null);
-    if(actor){gl.deleteVertexArray(actor.vao);gl.deleteBuffer(actor.vb);gl.deleteBuffer(actor.ib)}
-    actor={vao,vb,ib,count,id};
+    if(actor){gl.deleteBuffer(actor.arms??null);gl.deleteVertexArray(actor.vao);gl.deleteBuffer(actor.vb);gl.deleteBuffer(actor.ib)}
+    actor={vao,vb,ib,count,id,verts:nv};
   }catch(err){console.warn('DASP avatar unavailable',err)}
+}
+/* The outfit of the wardrobe page. The tights are drawn on the posed legs; the skirt is simulated. */
+let outfit=null;
+async function dress(){
+  try{
+    const res=await fetch('wardrobe.bin');
+    if(!res.ok)throw Error(res.status);
+    const bytes=await res.arrayBuffer(), parts=[];
+    let at=0;
+    for(let i=0;i<3;i++){
+      const [n,k]=new Uint32Array(bytes,at,2);
+      parts.push({n,k,verts:new Float32Array(bytes,at+8,n*8),tris:new Uint32Array(bytes,at+8+n*32,k)});
+      at+=8+n*32+k*4;
+    }
+    const arms=new Float32Array(bytes,at+4,new Uint32Array(bytes,at,1)[0]);
+    const share=a=>{const p=wasm.blood_alloc(a.byteLength,16)>>>0;new Uint8Array(wasm.memory.buffer).set(new Uint8Array(a.buffer,a.byteOffset,a.byteLength),p);return p};
+    const given=parts.slice(0,2).flatMap(g=>[[share(g.verts),g.verts],[share(g.tris),g.tris]]);
+    const fit=wasm.fit_new(...given.flatMap(([p,a])=>[p,a.length]),20);
+    for(const [p,a] of given)wasm.blood_free(p,a.byteLength);
+    if(!fit)throw Error('the garments could not be built');
+    // The waistband is drawn a little closer to the body to stay under the hem of the tank top.
+    const [tights,skirt,tank]=parts, v=tights.verts=tights.verts.slice();
+    for(let i=0;i<v.length;i+=8){
+      let t=Math.max(0,Math.min(1,(v[i+1]-.045)/.023));t*=t*(3-2*t);
+      for(let j=0;j<3;j++)v[i+j]-=v[i+3+j]*.0055*t;
+    }
+    const buffer=(target,data,usage)=>{const b=gl.createBuffer();gl.bindBuffer(target,b);gl.bufferData(target,data,usage);return b};
+    for(const g of parts){
+      g.vao=gl.createVertexArray();gl.bindVertexArray(g.vao);
+      buffer(gl.ARRAY_BUFFER,g.verts,gl.STATIC_DRAW);
+      [[3,0],[3,12],[2,24]].forEach(([size,offset],k)=>{gl.enableVertexAttribArray(k);gl.vertexAttribPointer(k,size,gl.FLOAT,false,32,offset)});
+      if(g===skirt){
+        g.stream=buffer(gl.ARRAY_BUFFER,g.n*24,gl.DYNAMIC_DRAW);
+        gl.vertexAttribPointer(0,3,gl.FLOAT,false,24,0);gl.vertexAttribPointer(1,3,gl.FLOAT,false,24,12);
+      }
+      buffer(gl.ELEMENT_ARRAY_BUFFER,g.tris,gl.STATIC_DRAW);
+    }
+    gl.bindVertexArray(null);
+    // Dyes are stored as square roots, like the character's.
+    tank.dye=[.70,.68,.64].map(Math.sqrt);skirt.dye=[.085,.13,.17].map(Math.sqrt);
+    const size=3+skirt.n*6, ready={fit,tights,skirt,tank,arms,size,out:wasm.blood_alloc(size*4,16)>>>0,gait:0,rise:0};
+    for(let i=0;i<30;i++)wasm.fit_wear(fit,1/60,0,0,0,0,ready.out,size); // Let the skirt settle before it is seen.
+    outfit=ready;
+  }catch(err){console.warn('DASP outfit unavailable',err)}
+}
+const dressed=()=>!!outfit&&actor?.id==='f';
+function moveOutfit(dt){
+  if(!dressed())return;
+  if(!actor.arms){
+    const arms=new Float32Array(actor.verts);arms.set(outfit.arms);
+    gl.bindVertexArray(actor.vao);actor.arms=gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER,actor.arms);gl.bufferData(gl.ARRAY_BUFFER,arms,gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(4);gl.vertexAttribPointer(4,1,gl.FLOAT,false,4,0);gl.bindVertexArray(null);
+  }
+  wasm.fit_wear(outfit.fit,dt,walk*Math.sin(stride),-breeze[0],-breeze[1],-breeze[2],outfit.out,outfit.size);
+  const f=floats(outfit.out,outfit.size).slice();
+  outfit.gait=f[0];outfit.rise=f[1];
+  gl.bindBuffer(gl.ARRAY_BUFFER,outfit.skirt.stream);gl.bufferSubData(gl.ARRAY_BUFFER,0,f,3);
+}
+function drawOutfit(u){
+  gl.uniform1f(u.avatar,3);
+  for(const g of [outfit.tank,outfit.skirt]){
+    gl.vertexAttrib4f(3,...g.dye,0);
+    gl.bindVertexArray(g.vao);gl.drawElements(gl.TRIANGLES,g.k,gl.UNSIGNED_INT,0);
+  }
+}
+/* Drawn after everything solid, because skin and scenery show through. */
+function drawTights(f,vp,eye,light){
+  const u=knit.u;
+  gl.useProgram(knit.p);
+  gl.uniformMatrix4fv(u.vp,false,vp);gl.uniformMatrix4fv(u.lightVp,false,light);gl.uniform3fv(u.eye,eye);
+  gl.uniformMatrix4fv(u.model,false,bodyMatrix(f));
+  gl.uniform1f(u.avatar,2);gl.uniform1f(u.gait,outfit.gait);gl.uniform3f(u.drift,0,0,0);
+  gl.vertexAttrib4f(3,0,0,0,0);gl.vertexAttrib1f(4,0);gl.bindVertexArray(outfit.tights.vao);
+  gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.enable(gl.CULL_FACE);gl.depthMask(false);
+  gl.drawElements(gl.TRIANGLES,outfit.tights.k,gl.UNSIGNED_INT,0);
+  gl.depthMask(true);gl.disable(gl.BLEND);
+}
+/* The body's matrix, lowered while the legs are apart so that the feet stay on the ground. */
+function bodyMatrix(f){
+  const at=HEADER+16*(entities.length-3), m=f.slice(at,at+16);
+  if(dressed())for(let k=0;k<3;k++)m[12+k]-=m[4+k]*outfit.rise;
+  return m;
 }
 addEventListener('keydown',e=>{
   if(!e.repeat && e.code==='KeyV' && !e.ctrlKey && !e.metaKey)chooseActor(choice==='f'?'m':'f');
 });
-const swing=new Float32Array(3),vel=new Float32Array(3);
+const swing=new Float32Array(3),vel=new Float32Array(3),breeze=new Float32Array(3);
 let prev=null, prevTime=0,stride=0,walk=0;
 function moveActor(f,now){
   if(!actor)return;
@@ -369,6 +469,7 @@ function moveActor(f,now){
   for(let j=0;j<3;j++){
     let local=0;
     for(let k=0;k<3;k++)local+=speed[k]*f[i+j*4+k];
+    breeze[j]+=(local-breeze[j])*Math.min(1,dt*10);
     const target=(actor.id==='f'?.038:.009)*Math.tanh(-local*.27+.13*Math.sin(now*.002+j));
     for(let n=0;n<4;n++){
       vel[j]+=((target-swing[j])*155-vel[j]*13)*dt*.25;
@@ -384,16 +485,17 @@ function drawAll(f, u, full) {
     // course.blood creates body, visor and cape last. Keep cape in the physics stream.
     if(actor && i>=entities.length-2)return;
     const player=!!actor && i===entities.length-3;
-    gl.uniform1f(u.avatar,+player);
-    gl.uniformMatrix4fv(u.model, false, m);
+    gl.uniform1f(u.avatar,player?1+dressed():0);
+    gl.uniformMatrix4fv(u.model, false, player?bodyMatrix(f):m);
     if(player){
-      gl.uniform3fv(u.drift,swing);gl.uniform1f(u.gait,walk*Math.sin(stride));
+      gl.uniform3fv(u.drift,swing);gl.uniform1f(u.gait,dressed()?outfit.gait:walk*Math.sin(stride));
       if(full){
         gl.uniform3f(u.emissive,0,0,0);gl.uniform1f(u.metallic,0);
         gl.uniform1f(u.roughness,.57);gl.uniform1i(u.cloth,0);
       }
       gl.disable(gl.CULL_FACE);gl.bindVertexArray(actor.vao);
       gl.drawElements(gl.TRIANGLES,actor.count,gl.UNSIGNED_INT,0);
+      if(dressed())drawOutfit(u);
       return;
     }
     if (full) {
@@ -404,8 +506,8 @@ function drawAll(f, u, full) {
     gl.bindVertexArray(meshes[e.mesh].vao); gl.drawElements(gl.TRIANGLES, meshes[e.mesh].count, gl.UNSIGNED_INT, 0);
   });
 }
-function render(f, now) {
-  moveActor(f,now);
+function render(f, now, dt) {
+  moveActor(f,now);moveOutfit(dt);
   let at = HEADER + entities.length * 16;
   for (const m of cloths) { gl.bindBuffer(gl.ARRAY_BUFFER, m.stream); gl.bufferSubData(gl.ARRAY_BUFFER, 0, f, at, m.verts * 6); at += m.verts * 6; }
   const vp = f.subarray(0, 16), eye = f.subarray(16, 19), light = lightMatrix(f.subarray(19, 22));
@@ -420,6 +522,7 @@ function render(f, now) {
   gl.disable(gl.CULL_FACE); gl.depthFunc(gl.LEQUAL);
   gl.useProgram(sky.p); gl.uniformMatrix4fv(sky.u.inv, false, invert(vp)); gl.uniform3fv(sky.u.eye, eye); gl.uniform1f(sky.u.t, now / 1000);
   gl.bindVertexArray(empty); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.depthFunc(gl.LESS);
+  if(dressed())drawTights(f,vp,eye,light);
 }
 function react(f) {
   const [speed, , got, total, clock, bits, impact] = f.subarray(22, 29);
@@ -440,7 +543,7 @@ function tick(now) {
   const paused = started && !playing;
   const [x, z, lx, ly, b] = playing ? readInput(dt) : [0, 0, started ? 0 : dt * 45, 0, 0];
   wasm.play_frame(game, paused ? 0 : dt, w / h, b, x, z, lx, ly, out, outLen);
-  const f = floats(out, outLen); render(f, now); react(f);
+  const f = floats(out, outLen).slice(); render(f, now, paused ? 0 : dt); react(f);
   if (sayTimer > 0 && (sayTimer -= dt) <= 0) $('say').style.opacity = 0;
 }
 $('go').addEventListener('click', () => {
@@ -457,7 +560,7 @@ document.addEventListener('pointerlockchange', () => {
   if (!res.ok) throw Error('play.wasm did not load');
   wasm = (await WebAssembly.instantiate(await res.arrayBuffer(), {})).instance.exports;
   wasm.__wasm_call_ctors?.();
-  game = wasm.play_new(); readScene(); chooseActor('f');
+  game = wasm.play_new(); readScene(); chooseActor('f'); await dress();
   $('go').disabled = false; $('go').textContent = 'Play'; requestAnimationFrame(t => { last = t; tick(t); });
 })().catch(e => { $('lead').textContent = `Could not start: ${e.message}`; $('go').hidden = true; });
 }

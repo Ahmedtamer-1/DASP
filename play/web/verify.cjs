@@ -13,7 +13,7 @@ for(const id of ['f','m']){
 }
 const html=fs.readFileSync('index.html','utf8');
 new Function(html.split('<script>')[1].split('</script>')[0]);
-const code=html.slice(html.indexOf('let actor=null'),html.indexOf('function render(f, now)'));
+const code=html.slice(html.indexOf('let actor=null'),html.indexOf('function render(f, now, dt)'));
 const seen=[];
 const gl=new Proxy({},{get:(_,k)=> (...args)=>{if(k==='drawElements')seen.push(args[1]); if(k==='createVertexArray')return {};}});
 const mock=async path=>({ok:true,arrayBuffer:async()=>Uint8Array.from(fs.readFileSync(path)).buffer});

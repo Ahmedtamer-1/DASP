@@ -156,3 +156,25 @@ pub fn fit_change(fit: u64, denier: f32, on: bool) -> bool {
 pub fn fit_free(fit: u64) {
     let _ = std.hot.try_box_drop<Fitting>(fit)
 }
+
+/// Runs one display frame of the outfit in the game, `play/web/index.html`. Writes the leg swing to
+/// draw, how far that lowers the hips, the skirt's snapped threads, then position and normal per
+/// vertex of the skirt.
+@export("fit_wear")
+pub fn fit_wear(fit: u64, dt: f32, gait: f32, wind_x: f32, wind_y: f32, wind_z: f32, mut out: [f32]) -> u32 {
+    let .Some(f) = std.hot.try_box_take<Fitting>(fit) else {
+        return 0u32
+    }
+    f.wear(gait, math.Vec3.new(wind_x, wind_y, wind_z), dt)
+    let p = Pen { at: 0u64 }
+    put(mut p, mut out, f.worn_gait())
+    put(mut p, mut out, floor_rise(f.worn_gait()))
+    put(mut p, mut out, f.skirt.torn_count().to_f32())
+    for v in 0u64..f.skirt.vertex_count() {
+        let i = f.skirt.particle_of(v.to_u32())
+        put3(mut p, mut out, f.worn_skirt(i))
+        put3(mut p, mut out, f.skirt.normal(i))
+    }
+    let _ = std.hot.try_box_put<Fitting>(fit, f)
+    p.at.to_u32()
+}

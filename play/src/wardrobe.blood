@@ -34,6 +34,9 @@ pub struct Fitting {
     priv was_down: bool = false
     priv grab_from: math.Vec3 = math.Vec3.ZERO
     priv left_over: f32 = 0.0
+    /// Where the skirt and the legs were one step ago, for `wear`.
+    priv skirt_was: Vec<math.Vec3> = []
+    priv gait_was: f32 = 0.0
 }
 
 @derive(Copy)
@@ -56,7 +59,7 @@ priv fn turn_x(p: math.Vec3, y0: f32, z0: f32, a: f32) -> math.Vec3 {
 }
 
 /// Swings a leg point about the hip and turns the foot back at the ankle, so the sole stays level.
-/// The vertex shader in `play/web/wardrobe.html` does the same to the body.
+/// The vertex shaders in `play/web/wardrobe.html` and `index.html` do the same to the body.
 pub fn swing_leg(p: math.Vec3, gait: f32) -> math.Vec3 {
     let a = std.f32.clamp(p.x / 0.03, -1.0, 1.0) * gait * FIT_SWING
     let foot = 1.0 - smooth(-0.85, -0.76, p.y + 0.6 * std.f32.min(p.z, 0.0))
@@ -224,14 +227,20 @@ priv fn fit_ground(height: f32) -> dasp.col.ShapeSet {
     dasp.col.ShapeSet { shapes: [dasp.col.Shape { entity: dasp.EntityId.INVALID, collider: .Plane { normal: math.Vec3.Y, offset: height }, pos: math.Vec3.ZERO }] }
 }
 
-priv fn fit_step(mut f: Fitting, input: FitInput, dt: f32) {
-    // The legs may not swing faster than a brisk walk, whatever the page asks for.
-    let most = 8.0 * dt
-    f.gait += std.f32.clamp(std.f32.clamp(input.gait, -1.0, 1.0) - f.gait, -most, most)
+/// Moves the legs towards the wanted swing and returns where that puts the shape of the tights.
+/// They may not swing faster than `rate` per second, whatever the page asks for.
+priv fn pose_legs(mut f: Fitting, gait: f32, rate: f32, dt: f32) -> Vec<math.Vec3> {
+    let most = rate * dt
+    f.gait += std.f32.clamp(std.f32.clamp(gait, -1.0, 1.0) - f.gait, -most, most)
     let pose: Vec<math.Vec3> = Vec.with_capacity(f.shape.len())
     for p in f.shape {
         pose.push(swing_leg(p, f.gait))
     }
+    pose
+}
+
+priv fn fit_step(mut f: Fitting, input: FitInput, dt: f32) {
+    let pose = pose_legs(mut f, input.gait, 8.0, dt)
     for i in 0u64..pose.len() {
         if in_toe(f.shape[i]) {
             f.tights.move_pin(i.to_u32(), pose[i])
@@ -258,4 +267,46 @@ pub fn Fitting.update(mut f: Fitting, input: FitInput, dt: f32) {
         steps += 1u32
     }
     f.left_over = std.f32.min(f.left_over, STEP)
+}
+
+priv fn skirt_points(f: Fitting) -> Vec<math.Vec3> {
+    let at: Vec<math.Vec3> = Vec.with_capacity(f.skirt.particle_count())
+    for i in 0u64..f.skirt.particle_count() {
+        at.push(f.skirt.position(i.to_u32()))
+    }
+    at
+}
+
+/// Advances the outfit by one display frame during play. Nothing pulls at it there, so the tights
+/// simply follow the legs and only the skirt is simulated. `wind` is the air passing the body, in
+/// its own axes. It is capped so that falling or dashing does not turn the skirt inside out, and
+/// running never tears it.
+pub fn Fitting.wear(mut f: Fitting, gait: f32, wind: math.Vec3, dt: f32) {
+    let fast = std.f32.max(std.f32.hypot(wind.x, wind.z) / 5.0, 1.0)
+    let air = math.Vec3.new(wind.x / fast, std.f32.clamp(wind.y, -1.5, 1.5), wind.z / fast)
+    f.skirt.config.tear_strain = 0.0
+    f.left_over += std.f32.clamp(dt, 0.0, 0.1)
+    let steps = 0u32
+    while f.left_over >= STEP && steps < 2u32 {
+        f.skirt_was = skirt_points(f)
+        f.gait_was = f.gait
+        let pose = pose_legs(mut f, gait, 12.0, STEP)
+        f.skin.pose(pose)
+        let ground = fit_ground(FIT_FLOOR + floor_rise(f.gait))
+        f.skirt.step_worn(f.skin, ground, math.Vec3.new(0.0, -9.81, 0.0), air, STEP)
+        f.left_over -= STEP
+        steps += 1u32
+    }
+    f.left_over = std.f32.min(f.left_over, STEP)
+}
+
+/// Leg swing to draw, between the last two steps of `wear`.
+pub fn Fitting.worn_gait(f: Fitting) -> f32 {
+    f.gait_was + (f.gait - f.gait_was) * f.left_over / STEP
+}
+
+/// Where to draw a point of the skirt, between the last two steps of `wear`.
+pub fn Fitting.worn_skirt(f: Fitting, i: u32) -> math.Vec3 {
+    let now = f.skirt.position(i)
+    if i.to_u64() < f.skirt_was.len() { f.skirt_was[i.to_u64()].lerp(now, f.left_over / STEP) } else { now }
 }
