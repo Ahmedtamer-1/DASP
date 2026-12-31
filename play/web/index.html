@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DASP playground</title>
+<meta name="claude:search" content="A small third-person 3D parkour game that runs in the browser. Run, slide, wall run, dash and climb across floating platforms at sunset while collecting glowing orbs against a timer. Flags, curtains and a red cape move as simulated cloth. Movement prototype, obstacle course, platformer.">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;700&display=swap">
+<style>
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;overflow:hidden;color-scheme:dark;background:#d98b52;color:#fff;font:500 18px/1.4 "Barlow Condensed","Arial Narrow",sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#hud{position:fixed;inset:0;pointer-events:none;padding:max(16px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left));text-shadow:0 1px 6px #3a1830aa}
+#top{display:flex;justify-content:space-between;font-size:30px;font-weight:700;font-variant-numeric:tabular-nums}
+#speed{position:absolute;left:50%;bottom:max(18px,env(safe-area-inset-bottom));transform:translateX(-50%);width:180px;height:5px;background:#3a183055;border-radius:3px}
+#speed i{display:block;height:100%;width:0;background:#7ff2ff;border-radius:3px}
+#say{position:absolute;top:22%;left:0;right:0;text-align:center;font-size:34px;font-weight:700;opacity:0;transition:opacity .4s}
+#menu{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:flex-end;padding:clamp(20px,6vw,64px);background:linear-gradient(#3a183000 25%,#3a1830d9 85%)}
+#menu h1{margin:0;font-size:clamp(44px,9vw,84px);line-height:.95;font-weight:700}
+#menu p{margin:10px 0 20px;max-width:34em;font-size:20px}
+#menu dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:4px 20px;margin:0 0 22px;max-width:760px}
+#menu div{display:flex;gap:8px}
+dt{font-weight:700;color:#7ff2ff}dd{margin:0}
+button{font:inherit;font-size:22px;font-weight:700;line-height:1;color:#3a1830;background:#7ff2ff;border:0;border-radius:6px;padding:14px 30px;min-height:48px;cursor:pointer;align-self:flex-start}
+button:focus-visible{outline:3px solid #fff;outline-offset:3px}
+#pads{display:none;position:fixed;right:max(18px,env(safe-area-inset-right));bottom:max(24px,env(safe-area-inset-bottom));width:190px;height:190px}
+#pads b{position:absolute;width:84px;height:84px;border-radius:50%;background:#3a183077;border:2px solid #ffffff99;display:grid;place-items:center;font-size:18px;touch-action:none}
+#pads b.on{background:#7ff2ff99}
+#stick{display:none;position:fixed;width:110px;height:110px;margin:-55px;border:2px solid #ffffff88;border-radius:50%;pointer-events:none}
+#stick i{position:absolute;left:50%;top:50%;width:44px;height:44px;margin:-22px;border-radius:50%;background:#ffffffaa}
+.touch #pads{display:block}.touch #speed{display:none}@media(pointer:coarse){.keys{display:none!important}}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="hud">
+  <div id="top"><span id="orbs">0 / 13</span><span id="time">0.0</span></div>
+  <div id="say" role="status"></div>
+  <div id="speed"><i id="bar"></i></div>
+</div>
+<div id="stick"><i id="nub"></i></div>
+<div id="pads" hidden><b data-b="1" style="right:0;bottom:0">Jump</b><b data-b="4" style="left:0;bottom:8px">Slide</b><b data-b="8" style="right:6px;top:0">Dash</b></div>
+<div id="menu">
+  <h1>DASP playground</h1>
+  <p id="lead">Follow the orbs north. Slide for speed, jump at walls to run along them, and climb any ledge you can reach.</p>
+  <dl class="keys">
+    <div><dt>WASD</dt><dd>move</dd></div><div><dt>Mouse</dt><dd>look</dd></div>
+    <div><dt>Space</dt><dd>jump, twice in air</dd></div><div><dt>Shift</dt><dd>sprint</dd></div>
+    <div><dt>C or Ctrl</dt><dd>slide</dd></div><div><dt>E or click</dt><dd>dash</dd></div>
+    <div><dt>R</dt><dd>restart</dd></div><div><dt>Gamepad</dt><dd>also works</dd></div>
+  </dl>
+  <button id="go" disabled>Loading</button>
+</div>
+<script>
+{
+const $ = id => document.getElementById(id);
+const canvas = $('view');
+const gl = canvas.getContext('webgl2', { antialias: true, powerPreference: 'high-performance' });
+const SUN = [.44, -.44, .86].map((x, _, a) => x / Math.hypot(...a)); // Direction sunlight travels.
+const SHADOW = 2048, EXTENT = 24, HEADER = 32;
+
+// --- Shaders -------------------------------------------------------------------------------------
+const COMMON = `#version 300 es
+precision highp float; precision highp sampler2DShadow;
+const vec3 SUN = vec3(${SUN.map(x => (-x).toFixed(5))});
+vec3 sky(vec3 d) {
+  float up = clamp(d.y, -1., 1.);
+  vec3 c = mix(vec3(.95,.50,.24), vec3(.17,.16,.46), smoothstep(0., .6, up));
+  c = mix(c, vec3(.52,.22,.22), smoothstep(0., -.6, up));
+  float s = max(dot(d, SUN), 0.);
+  return c + vec3(1.,.72,.42) * (pow(s, 8.) * .3 + pow(s, 60.) * .5);
+}
+vec3 tone(vec3 x) { x *= .74; return pow(clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14), 0., 1.), vec3(1./2.2)); }`;
+const SCENE_VS = COMMON + `
+layout(location=0) in vec3 pos; layout(location=1) in vec3 nrm; layout(location=2) in vec2 uv;
+uniform mat4 vp, model, lightVp;
+out vec3 world, n, local, localN; out vec4 lit; out vec2 st;
+void main() {
+  vec3 size2 = vec3(dot(model[0],model[0]), dot(model[1],model[1]), dot(model[2],model[2]));
+  vec4 w = model * vec4(pos, 1.);
+  world = w.xyz; n = mat3(model) * (nrm / size2); local = pos * sqrt(size2); localN = nrm; st = uv;
+  lit = lightVp * vec4(w.xyz + normalize(n) * .04, 1.);
+  gl_Position = vp * w; gl_Position.z = 2. * gl_Position.z - gl_Position.w;
+}`;
+const SCENE_FS = COMMON + `
+in vec3 world, n, local, localN; in vec4 lit; in vec2 st;
+uniform vec3 eye, albedo, emissive; uniform float metallic, roughness; uniform int cloth;
+uniform sampler2DShadow shadow; out vec4 color;
+float shade() {
+  vec3 p = lit.xyz * .5 + .5; if (any(greaterThan(abs(p - .5), vec3(.5)))) return 1.;
+  float s = 0.; for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++)
+    s += texture(shadow, vec3(p.xy + vec2(x, y) * ${(1 / SHADOW).toFixed(7)} * 1.2, p.z - .0012));
+  return s / 9.;
+}
+float grid(vec2 p) { vec2 f = max(fwidth(p), 1e-4), g = abs(fract(p - .5) - .5) / f; return (1. - min(min(g.x, g.y), 1.)) * (1. - smoothstep(.1, .5, max(f.x, f.y))); }
+void main() {
+  vec3 N = normalize(n), V = normalize(eye - world), base = albedo;
+  if (cloth == 1) {
+    if (dot(N, V) < 0.) N = -N;
+    vec2 e = min(st, 1. - st); base *= mix(.55, 1., smoothstep(.025, .035, min(e.x, e.y)));
+    base *= .94 + .06 * sin(st.x * 260.) * sin(st.y * 260.);
+  } else if (metallic < .3) {
+    vec3 a = abs(localN); vec2 g = a.y > .5 ? local.xz : a.x > .5 ? local.zy : local.xy;
+    base *= 1. - .32 * grid(g) - .10 * grid(g * 4.);
+  }
+  float d = max(dot(N, SUN), 0.), s = shade();
+  vec3 H = normalize(V + SUN), F0 = mix(vec3(.04), base, metallic);
+  float r = max(roughness * roughness, .02), nh = max(dot(N, H), 0.), q = nh * nh * (r * r - 1.) + 1.;
+  float fres = pow(1. - max(dot(N, V), 0.), 5.);
+  vec3 spec = (F0 + (1. - F0) * fres) * min(r * r / (3.14 * q * q), 40.) * .25;
+  vec3 amb = mix(vec3(.34,.20,.17), vec3(.27,.27,.50), N.y * .5 + .5);
+  vec3 c = base * (1. - metallic) * (amb + vec3(3.1,2.05,1.2) * d * s) + spec * vec3(2.5,1.8,1.2) * d * s;
+  if (cloth == 1) c += base * vec3(1.6,1.0,.6) * max(-dot(N, SUN), 0.) * .5 * mix(.35, 1., s);
+  c += sky(reflect(-V, N)) * (F0 + (1. - F0) * fres * (1. - roughness)) * mix(1., .35, roughness);
+  c += emissive;
+  float dist = length(eye - world);
+  c = mix(c, sky(-V), 1. - exp(-pow(dist * .0075, 1.8)));
+  color = vec4(tone(c), 1.);
+}`;
+const SKY_VS = `#version 300 es
+out vec2 p; void main() { p = vec2(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1.); gl_Position = vec4(p, 1., 1.); }`;
+const SKY_FS = COMMON + `
+in vec2 p; uniform mat4 inv; uniform vec3 eye; uniform float t; out vec4 color;
+float h(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+  return mix(mix(h(i), h(i+vec2(1,0)), f.x), mix(h(i+vec2(0,1)), h(i+vec2(1,1)), f.x), f.y); }
+void main() {
+  vec4 w = inv * vec4(p, 1., 1.); vec3 d = normalize(w.xyz / w.w - eye), c = sky(d);
+  c += vec3(6.,4.4,2.8) * smoothstep(.9988, .9993, dot(d, SUN));
+  if (abs(d.y) > .015) {
+    vec2 q = d.xz / abs(d.y) * (d.y > 0. ? .9 : 1.6) + t * .012; float n = 0., a = .5;
+    for (int i = 0; i < 4; i++) { n += a * noise(q); q *= 2.1; a *= .5; }
+    float m = smoothstep(.45, .8, n) * smoothstep(.015, .25, abs(d.y)) * (d.y > 0. ? .55 : .8);
+    c = mix(c, vec3(1.,.74,.62) + .4 * pow(max(dot(d, SUN), 0.), 4.), m);
+  }
+  color = vec4(tone(c), 1.);
+}`;
+const SHADOW_VS = `#version 300 es
+layout(location=0) in vec3 pos; uniform mat4 lightVp, model; void main() { gl_Position = lightVp * model * vec4(pos, 1.); }`;
+const SHADOW_FS = `#version 300 es
+void main() {}`;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  const u = {};
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) {
+    const name = gl.getActiveUniform(p, i).name; u[name] = gl.getUniformLocation(p, name);
+  }
+  return { p, u };
+}
+
+// --- Column-major matrix helpers -------------------------------------------------------------------
+const mul = (a, b) => { const o = new Float32Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c*4+r] += a[k*4+r] * b[c*4+k]; return o; };
+function invert(m) {
+  const a = Array.from({ length: 4 }, (_, r) => [m[r], m[4+r], m[8+r], m[12+r], ...[0,1,2,3].map(c => +(c === r))]);
+  for (let i = 0; i < 4; i++) {
+    let best = i; for (let r = i + 1; r < 4; r++) if (Math.abs(a[r][i]) > Math.abs(a[best][i])) best = r;
+    [a[i], a[best]] = [a[best], a[i]];
+    const d = a[i][i] || 1e-9; a[i] = a[i].map(x => x / d);
+    for (let r = 0; r < 4; r++) if (r !== i) { const f = a[r][i]; a[r] = a[r].map((x, k) => x - f * a[i][k]); }
+  }
+  const o = new Float32Array(16); for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) o[c*4+r] = a[r][4+c]; return o;
+}
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const unit = a => { const l = Math.hypot(...a); return a.map(x => x / l); };
+const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const LX = unit(cross(SUN, [0, 1, 0])), LY = cross(LX, SUN);
+function lightMatrix(focus) {
+  // Snapped to whole texels so shadow edges do not crawl as the player moves.
+  const texel = 2 * EXTENT / SHADOW, snap = x => Math.round(x / texel) * texel;
+  const x = snap(dot(LX, focus)), y = snap(dot(LY, focus)), z = dot(SUN, focus), e = 1 / EXTENT, f = 1 / 60;
+  return new Float32Array([LX[0]*e, LY[0]*e, SUN[0]*f, 0, LX[1]*e, LY[1]*e, SUN[1]*f, 0, LX[2]*e, LY[2]*e, SUN[2]*f, 0, -x*e, -y*e, -z*f, 1]);
+}
+
+// --- Input -----------------------------------------------------------------------------------------
+const keys = new Set(), touch = { move: null, look: null, x: 0, z: 0, buttons: 0 };
+let lookX = 0, lookY = 0, clicked = 0, playing = false, started = false;
+const KEYS = { Space: 1, ShiftLeft: 2, ShiftRight: 2, KeyC: 4, ControlLeft: 4, KeyE: 8, KeyF: 8 };
+addEventListener('keydown', e => {
+  if (!playing) return;
+  if (e.code === 'KeyR' && !e.repeat) restart();
+  if (e.code in KEYS || e.code.startsWith('Arrow')) e.preventDefault();
+  keys.add(e.code);
+});
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('pointerdown', e => {
+  if (!playing) return;
+  if (e.pointerType === 'mouse') {
+    if (document.pointerLockElement) clicked = 2; else lock();
+    touch.look = { id: e.pointerId, x: e.clientX, y: e.clientY }; return;
+  }
+  document.body.classList.add('touch');
+  if (e.clientX < innerWidth * .45 && !touch.move) {
+    touch.move = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    Object.assign($('stick').style, { display: 'block', left: e.clientX + 'px', top: e.clientY + 'px' });
+  } else touch.look = { id: e.pointerId, x: e.clientX, y: e.clientY };
+});
+addEventListener('pointermove', e => {
+  if (document.pointerLockElement) { lookX += e.movementX; lookY -= e.movementY; return; }
+  if (touch.move?.id === e.pointerId) {
+    let x = (e.clientX - touch.move.x) / 50, z = (touch.move.y - e.clientY) / 50; const l = Math.max(Math.hypot(x, z), 1);
+    touch.x = x / l; touch.z = z / l; $('nub').style.transform = `translate(${touch.x * 40}px,${-touch.z * 40}px)`;
+  } else if (touch.look?.id === e.pointerId) {
+    const k = e.pointerType === 'mouse' ? 1.6 : 2.4;
+    lookX += (e.clientX - touch.look.x) * k; lookY -= (e.clientY - touch.look.y) * k;
+    touch.look.x = e.clientX; touch.look.y = e.clientY;
+  }
+});
+const lift = e => {
+  if (touch.move?.id === e.pointerId) { touch.move = null; touch.x = touch.z = 0; $('stick').style.display = 'none'; $('nub').style.transform = ''; }
+  if (touch.look?.id === e.pointerId) touch.look = null;
+};
+addEventListener('pointerup', lift); addEventListener('pointercancel', lift);
+for (const b of document.querySelectorAll('#pads b')) {
+  const bit = +b.dataset.b;
+  b.addEventListener('pointerdown', e => { e.stopPropagation(); b.setPointerCapture(e.pointerId); touch.buttons |= bit; b.classList.add('on'); });
+  for (const n of ['pointerup', 'pointercancel']) b.addEventListener(n, () => { touch.buttons &= ~bit; b.classList.remove('on'); });
+}
+function lock() { try { canvas.requestPointerLock()?.catch?.(() => {}); } catch {} }
+function readInput(dt) {
+  const k = c => +keys.has(c);
+  let x = k('KeyD') + k('ArrowRight') - k('KeyA') - k('ArrowLeft') + touch.x;
+  let z = k('KeyW') + k('ArrowUp') - k('KeyS') - k('ArrowDown') + touch.z;
+  let b = touch.buttons; for (const c of keys) b |= KEYS[c] || 0;
+  if (Math.hypot(touch.x, touch.z) > .85) b |= 2;
+  if (clicked > 0) { b |= 8; clicked--; }
+  const pad = [...(navigator.getGamepads?.() || [])].find(p => p);
+  if (pad) {
+    const dead = v => Math.abs(v) < .15 ? 0 : v, on = i => pad.buttons[i]?.pressed;
+    x += dead(pad.axes[0]); z -= dead(pad.axes[1]);
+    lookX += dead(pad.axes[2]) * 1100 * dt; lookY -= dead(pad.axes[3]) * 750 * dt;
+    b |= (on(0) ? 1 : 0) | (on(10) || on(7) ? 2 : 0) | (on(1) || on(6) ? 4 : 0) | (on(2) || on(5) ? 8 : 0);
+  }
+  const l = [x, z, lookX, lookY, b]; lookX = lookY = 0; return l;
+}
+
+// --- Sound: a few synthesized cues, no files ---------------------------------------------------------
+let audio;
+function tone(from, to, time, volume, type = 'sine') {
+  if (!audio) return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.type = type; o.frequency.setValueAtTime(from, t); o.frequency.exponentialRampToValueAtTime(to, t + time);
+  g.gain.setValueAtTime(volume, t); g.gain.exponentialRampToValueAtTime(.0001, t + time);
+  o.connect(g).connect(audio.destination); o.start(); o.stop(t + time);
+}
+function hush(freq, time, volume) {
+  if (!audio) return;
+  const n = audio.sampleRate * time | 0, b = audio.createBuffer(1, n, audio.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n) ** 2;
+  const s = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+  s.buffer = b; f.type = 'bandpass'; f.frequency.value = freq; g.gain.value = volume;
+  s.connect(f).connect(g).connect(audio.destination); s.start();
+}
+
+// --- Game ------------------------------------------------------------------------------------------
+let wasm, game, out, outLen, entities, meshes = [], cloths = [], orbs = 0, sayTimer = 0;
+const floats = (ptr, n) => new Float32Array(wasm.memory.buffer, ptr, n);
+const time = s => s < 60 ? s.toFixed(1) : `${s / 60 | 0}:${(s % 60).toFixed(1).padStart(4, '0')}`;
+function say(text, seconds = 2) { $('say').textContent = text; $('say').style.opacity = 1; sayTimer = seconds; }
+
+function readScene() {
+  const n = wasm.play_scene(game, 0, 0), ptr = wasm.blood_alloc(n * 4, 16) >>> 0;
+  wasm.play_scene(game, ptr, n);
+  const f = floats(ptr, n).slice(); wasm.blood_free(ptr, n * 4);
+  let at = 0; const next = () => f[at++];
+  for (let i = next(); i > 0; i--) {
+    const verts = next(), count = next(), vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, f.subarray(at, at += verts * 8), gl.STATIC_DRAW);
+    [[3, 0], [3, 12], [2, 24]].forEach(([size, offset], k) => { gl.enableVertexAttribArray(k); gl.vertexAttribPointer(k, size, gl.FLOAT, false, 32, offset); });
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(f.subarray(at, at += count)), gl.STATIC_DRAW);
+    meshes.push({ vao, verts, count });
+  }
+  entities = Array.from({ length: next() }, () => ({ mesh: next(), cloth: next(), albedo: [next(), next(), next()], emissive: [next(), next(), next()], metallic: next(), roughness: next() }));
+  // Cloth positions and normals are streamed every frame; its UVs stay in the static buffer.
+  for (const e of entities) if (e.cloth >= 0) {
+    const m = meshes[e.mesh]; m.stream = gl.createBuffer(); cloths[e.cloth] = m;
+    gl.bindVertexArray(m.vao); gl.bindBuffer(gl.ARRAY_BUFFER, m.stream); gl.bufferData(gl.ARRAY_BUFFER, m.verts * 24, gl.DYNAMIC_DRAW);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+  }
+  gl.bindVertexArray(null);
+  outLen = HEADER + entities.length * 16 + cloths.reduce((s, m) => s + m.verts * 6, 0);
+  out = wasm.blood_alloc(outLen * 4, 16) >>> 0;
+}
+function restart() { wasm.play_free(game); game = wasm.play_new(); orbs = 0; say('Go'); }
+
+const scene = program(SCENE_VS, SCENE_FS), sky = program(SKY_VS, SKY_FS), depth = program(SHADOW_VS, SHADOW_FS);
+const shadowTex = gl.createTexture(), shadowFb = gl.createFramebuffer(), empty = gl.createVertexArray();
+gl.bindTexture(gl.TEXTURE_2D, shadowTex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, SHADOW, SHADOW);
+for (const [k, v] of [['MIN_FILTER', gl.LINEAR], ['MAG_FILTER', gl.LINEAR], ['WRAP_S', gl.CLAMP_TO_EDGE], ['WRAP_T', gl.CLAMP_TO_EDGE], ['COMPARE_MODE', gl.COMPARE_REF_TO_TEXTURE]]) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], v);
+gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
+
+function drawAll(f, u, full) {
+  entities.forEach((e, i) => {
+    const m = f.subarray(HEADER + i * 16, HEADER + i * 16 + 16);
+    if (m[0] === 0 && m[1] === 0 && m[2] === 0) return;
+    gl.uniformMatrix4fv(u.model, false, m);
+    if (full) {
+      gl.uniform3fv(u.albedo, e.albedo); gl.uniform3fv(u.emissive, e.emissive);
+      gl.uniform1f(u.metallic, e.metallic); gl.uniform1f(u.roughness, e.roughness); gl.uniform1i(u.cloth, +(e.cloth >= 0));
+      if (e.cloth >= 0) gl.disable(gl.CULL_FACE); else gl.enable(gl.CULL_FACE);
+    }
+    gl.bindVertexArray(meshes[e.mesh].vao); gl.drawElements(gl.TRIANGLES, meshes[e.mesh].count, gl.UNSIGNED_INT, 0);
+  });
+}
+function render(f, now) {
+  let at = HEADER + entities.length * 16;
+  for (const m of cloths) { gl.bindBuffer(gl.ARRAY_BUFFER, m.stream); gl.bufferSubData(gl.ARRAY_BUFFER, 0, f, at, m.verts * 6); at += m.verts * 6; }
+  const vp = f.subarray(0, 16), eye = f.subarray(16, 19), light = lightMatrix(f.subarray(19, 22));
+  gl.enable(gl.DEPTH_TEST);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFb); gl.viewport(0, 0, SHADOW, SHADOW); gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.disable(gl.CULL_FACE); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 2);
+  gl.useProgram(depth.p); gl.uniformMatrix4fv(depth.u.lightVp, false, light); drawAll(f, depth.u, false);
+  gl.disable(gl.POLYGON_OFFSET_FILL);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height); gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(scene.p); gl.uniformMatrix4fv(scene.u.vp, false, vp); gl.uniformMatrix4fv(scene.u.lightVp, false, light);
+  gl.uniform3fv(scene.u.eye, eye); gl.bindTexture(gl.TEXTURE_2D, shadowTex); drawAll(f, scene.u, true);
+  gl.disable(gl.CULL_FACE); gl.depthFunc(gl.LEQUAL);
+  gl.useProgram(sky.p); gl.uniformMatrix4fv(sky.u.inv, false, invert(vp)); gl.uniform3fv(sky.u.eye, eye); gl.uniform1f(sky.u.t, now / 1000);
+  gl.bindVertexArray(empty); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.depthFunc(gl.LESS);
+}
+function react(f) {
+  const [speed, , got, total, clock, bits, impact] = f.subarray(22, 29);
+  $('orbs').textContent = `${got} / ${total}`; $('time').textContent = time(clock);
+  $('bar').style.width = Math.min(speed / 19, 1) * 100 + '%';
+  if (got > orbs) { orbs = got; tone(660, 1320, .25, .12); if (got === total) say(`Finished in ${time(clock)}`, 8); }
+  if (bits & 1) tone(190, 340, .12, .08); if (bits & 2) tone(280, 520, .14, .08); if (bits & 4) tone(240, 480, .14, .09);
+  if (bits & 8) hush(1400, .28, .35); if (bits & 16) hush(500, .5, .25); if (bits & 32) tone(140, 200, .15, .08, 'triangle');
+  if (bits & 64) { tone(110, 45, .12, Math.min(impact / 90, .25)); }
+  if (bits & 128) say('Back to the last platform', 1.4);
+}
+let last = 0;
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = Math.min((now - last) / 1000, .1); last = now;
+  const ratio = Math.min(devicePixelRatio, 2), w = innerWidth * ratio | 0, h = innerHeight * ratio | 0;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  const paused = started && !playing;
+  const [x, z, lx, ly, b] = playing ? readInput(dt) : [0, 0, started ? 0 : dt * 45, 0, 0];
+  wasm.play_frame(game, paused ? 0 : dt, w / h, b, x, z, lx, ly, out, outLen);
+  const f = floats(out, outLen); render(f, now); react(f);
+  if (sayTimer > 0 && (sayTimer -= dt) <= 0) $('say').style.opacity = 0;
+}
+$('go').addEventListener('click', () => {
+  playing = true; $('menu').hidden = true; $('pads').hidden = false; keys.clear();
+  try { audio ??= new AudioContext(); audio.resume(); } catch {}
+  if (matchMedia('(pointer:coarse)').matches) document.body.classList.add('touch'); else lock();
+  if (!started) { started = true; restart(); }
+});
+document.addEventListener('pointerlockchange', () => {
+  if (!document.pointerLockElement && playing) { playing = false; keys.clear(); $('menu').hidden = false; $('go').textContent = 'Resume'; }
+});
+(async () => {
+  const res = await fetch('play.wasm');
+  if (!res.ok) throw Error('play.wasm did not load');
+  wasm = (await WebAssembly.instantiate(await res.arrayBuffer(), {})).instance.exports;
+  wasm.__wasm_call_ctors?.();
+  game = wasm.play_new(); readScene();
+  $('go').disabled = false; $('go').textContent = 'Play'; requestAnimationFrame(t => { last = t; tick(t); });
+})().catch(e => { $('lead').textContent = `Could not start: ${e.message}`; $('go').hidden = true; });
+}
+</script>
+</body>
+</html>

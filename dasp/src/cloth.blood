@@ -9,6 +9,9 @@ priv const AIR_DENSITY: f32 = 1.2
 priv const MAX_SPEED: f32 = 40.0
 priv const TETHER_SLACK: f32 = 1.02
 priv const WELD_SCALE: f32 = 10_000.0
+/// Speed a particle may gain within one step and still have its contacts found.
+priv const REACH_SPEED: f32 = 10.0
+priv const TELEPORT: f32 = 3.0
 priv const HASH_SIZE: u64 = 4096u64
 
 @derive(Copy, Eq)
@@ -300,12 +303,30 @@ pub fn Cloth.release(mut c: Cloth, particle: u32) {
     }
 }
 
-/// Reads the target of every entity pin from the world.
+/// Moves the whole sheet at once without giving it speed.
+pub fn Cloth.shift(mut c: Cloth, by: math.Vec3) {
+    for i in 0u64..c.pos.len() {
+        c.pos[i] = c.pos[i].add(by)
+        c.prev[i] = c.prev[i].add(by)
+    }
+    for k in 0u64..c.pins.len() {
+        c.pins[k].from = c.pins[k].from.add(by)
+        c.pins[k].to = c.pins[k].to.add(by)
+    }
+}
+
+/// Reads the target of every entity pin from the world. When an entity jumps farther than any
+/// real motion could take it, the sheet goes along instead of being whipped across the scene.
 pub fn Cloth.follow_entities(mut c: Cloth, w: dasp.ecs.World) {
     for i in 0u64..c.pins.len() {
         if c.pins[i].entity is .Some(id) {
             if w.world_matrix(id) is .Some(m) {
-                c.pins[i].to = m.transform_point3(c.pins[i].local)
+                let to = m.transform_point3(c.pins[i].local)
+                let leap = to.sub(c.pins[i].from)
+                if leap.length_sq() > TELEPORT * TELEPORT {
+                    c.shift(leap)
+                }
+                c.pins[i].to = to
             }
         }
     }
@@ -430,30 +451,44 @@ priv fn solve_links(mut c: Cloth, h: f32) {
     }
 }
 
+/// Particle and collider pairs that could touch during a step of `dt`, so substeps skip the rest.
+priv fn contact_candidates(c: Cloth, set: dasp.col.ShapeSet, dt: f32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for k in 0u64..set.shapes.len() {
+        let drift = set.shapes[k].velocity.length() + REACH_SPEED
+        for i in 0u64..c.pos.len() {
+            if c.inv_mass[i] > 0.0 {
+                let margin = c.config.thickness + (c.vel[i].length() + drift) * dt
+                if set.shapes[k].surface(c.pos[i]).dist < margin {
+                    out.push((k.to_u32(), i.to_u32()))
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Keeps particles outside colliders and drags them along by friction. `behind` rewinds each moving
 /// collider to where it was during this substep, so fast bodies push the sheet instead of kicking it.
-priv fn solve_colliders(mut c: Cloth, set: dasp.col.ShapeSet, h: f32, behind: f32) {
+priv fn solve_colliders(mut c: Cloth, set: dasp.col.ShapeSet, pairs: Vec<(u32, u32)>, h: f32, behind: f32) {
     let gap = c.config.thickness
     let mu = c.config.friction
-    for s in set.shapes {
-        let shift = s.velocity.scale(behind)
-        for i in 0u64..c.pos.len() {
-            if c.inv_mass[i] <= 0.0 {
-                continue
-            }
-            let p = c.pos[i]
-            let surf = s.surface(p.add(shift))
-            let depth = gap - surf.dist
-            if depth <= 0.0 {
-                continue
-            }
-            let out = p.add(surf.normal.scale(depth))
-            let slide = out.sub(c.prev[i]).sub(s.velocity_at(p).scale(h))
-            let tangent = slide.sub(surf.normal.scale(slide.dot(surf.normal)))
-            let len = tangent.length()
-            let grip = if len > 1e-9 { std.f32.min(mu * depth / len, 1.0) } else { 0.0 }
-            c.pos[i] = out.sub(tangent.scale(grip))
+    for at in 0u64..pairs.len() {
+        let (shape, particle) = pairs[at]
+        let k = shape.to_u64()
+        let i = particle.to_u64()
+        let p = c.pos[i]
+        let surf = set.shapes[k].surface(p.add(set.shapes[k].velocity.scale(behind)))
+        let depth = gap - surf.dist
+        if depth <= 0.0 {
+            continue
         }
+        let out = p.add(surf.normal.scale(depth))
+        let slide = out.sub(c.prev[i]).sub(set.shapes[k].velocity_at(p).scale(h))
+        let tangent = slide.sub(surf.normal.scale(slide.dot(surf.normal)))
+        let len = tangent.length()
+        let grip = if len > 1e-9 { std.f32.min(mu * depth / len, 1.0) } else { 0.0 }
+        c.pos[i] = out.sub(tangent.scale(grip))
     }
 }
 
@@ -495,10 +530,15 @@ priv fn nearby_pairs(c: Cloth, reach: f32, keep_apart: f32) -> Vec<(u32, u32)> {
         for dx in -1i64..2i64 {
             for dy in -1i64..2i64 {
                 for dz in -1i64..2i64 {
+                    // Each pair of cells is visited once, from the lower one.
+                    let order = dx * 9i64 + dy * 3i64 + dz
+                    if order < 0i64 {
+                        continue
+                    }
                     let b = cell_hash(x + dx, y + dy, z + dz)
                     for at in start[b].to_u64()..start[b + 1u64].to_u64() {
                         let j = items[at].to_u64()
-                        if j <= i || c.pos[i].distance_sq(c.pos[j]) > reach * reach {
+                        if (order == 0i64 && j <= i) || c.pos[i].distance_sq(c.pos[j]) > reach * reach {
                             continue
                         }
                         // Two cells can share a bucket; count the pair only from its real cell.
@@ -544,7 +584,7 @@ priv fn reachable(c: Cloth, set: dasp.col.ShapeSet, dt: f32) -> dasp.col.ShapeSe
         fastest = std.f32.max(fastest, c.vel[i].length_sq())
     }
     let radius = bounds.max.sub(bounds.min).length() * 0.5
-    let motion = (std.f32.sqrt(fastest) + 10.0) * dt
+    let motion = (std.f32.sqrt(fastest) + REACH_SPEED) * dt
     set.near(bounds.min.lerp(bounds.max, 0.5), radius + c.config.thickness + motion, dasp.EntityId.INVALID)
 }
 
@@ -577,6 +617,7 @@ pub fn Cloth.step(mut c: Cloth, set: dasp.col.ShapeSet, gravity: math.Vec3, wind
     c.time += dt
     update_air(mut c, wind)
     let shapes = reachable(c, set, dt)
+    let touching = contact_candidates(c, shapes, dt)
     let keep_apart = std.f32.min(c.spacing * 0.7, c.config.thickness * 2.0)
     let pairs: Vec<(u32, u32)> = if c.config.self_collision {
         nearby_pairs(c, keep_apart * 1.6, keep_apart)
@@ -603,7 +644,7 @@ pub fn Cloth.step(mut c: Cloth, set: dasp.col.ShapeSet, gravity: math.Vec3, wind
         }
         solve_links(mut c, h)
         solve_self(mut c, pairs, keep_apart)
-        solve_colliders(mut c, shapes, h, dt * (1.0 - done))
+        solve_colliders(mut c, shapes, touching, h, dt * (1.0 - done))
         for i in 0u64..n {
             let v = c.pos[i].sub(c.prev[i]).scale(1.0 / h)
             let speed_sq = v.length_sq()

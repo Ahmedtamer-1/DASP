@@ -50,13 +50,40 @@ DASP is a general-purpose 3D game engine written in [Blood](https://github.com/a
 
 ---
 
+## Playground
+
+![DASP playground: a caped runner heading for simulated curtains and flags](docs/assets/playground.jpg)
+
+`play/` is a small parkour course that uses every movement ability. The whole game (physics, movement, cloth, scene) is a **217 KB WebAssembly file, 91 KB gzipped**, with no host imports. The page around it is one hand-written HTML file with a WebGL2 renderer.
+
+```sh
+./play/web/build.sh
+python3 -m http.server -d play/web/dist
+```
+
+| Input | Action |
+| --- | --- |
+| `WASD` / left stick / touch drag | Move |
+| Mouse / right stick / touch drag | Look |
+| `Space` | Jump, air jump, wall jump, climb ledges |
+| `Shift` | Sprint |
+| `C` or `Ctrl` | Slide, crouch |
+| `E` or click | Dash |
+| `R` | Restart |
+
+---
+
 ## Features
 
+- **Momentum movement (`dasp.loco`)** — A kinematic capsule with run, sprint, slide, variable-height jump, air jump, wall run, wall jump, dash, ledge climb, stair stepping, slope limits, coyote time, jump buffering, and moving-platform carry. It reports events and a pose (heading, lean, squash, crouch, stride) for a character model to follow, and AI can drive the same code.
+- **Real cloth (`dasp.cloth`)** — XPBD simulation of any triangle mesh: stretch, bend, tethers, wind with gusts, friction against every collider, self-collision, and pins that follow entities. Used for capes, flags, and curtains.
+- **Stable rigid bodies (`dasp.phys`)** — Sequential impulses with warm starting, box SAT manifolds, friction, rolling, tumbling, and stacks that come to rest.
+- **Chase camera (`dasp.cam`)** — Spring follow with look-ahead, speed field of view, landing dip, wall-run roll, and wall avoidance.
 - **Atmospheric Sky & IBL (`dasp.light`)** — Rayleigh/Mie horizon-to-zenith sky dome, procedural Perlin fBm clouds, HDR sun disc, and roughness-aware diffuse/specular IBL (`golden_hour`, `daylight`, `studio_night`).
 - **Soft Shadows & Scene Reflections (`dasp.light`, `dasp.raster`)** — Orthographic directional shadow map with 3×3 PCF soft filtering, analytic proxy reflection tracing (`Sphere`, `Box`, `Plane`), and clearcoat/mirror `reflectivity`.
 - **Linear HDR PBR Rasterizer (`dasp.raster`)** — Cook-Torrance GGX metallic-roughness shading, procedural micro-bump normals, ground-contact AO, near-plane Sutherland-Hodgman clipping, perspective-correct interpolation, half-res separable Gaussian bloom, radial vignette, ACES filmic tonemapping, 6 debug modes, and 24-bit ANSI preview.
 - **In-Engine Studio HUD (`dasp.gui`)** — Porter-Duff alpha blending, shapes, progress bars, built-in 5×7 bitmap font, bordered shadow/depth PiP viewer, and `draw_studio_hud`.
-- **ECS, Geometry, Camera & Physics** — Generational entity IDs with cycle-checked hierarchy, primitives + fBm terrain + Wavefront `.obj` parser, RH `[0, 1]` camera/frustum culling/ray picking, and `FixedStep` sphere/box/plane rigid-body collision physics.
+- **ECS, Geometry, Camera & Physics** — Generational entity IDs with cycle-checked hierarchy, primitives + fBm terrain + Wavefront `.obj` parser, RH `[0, 1]` camera/frustum culling/ray picking, and `FixedStep` sphere/box/capsule/plane rigid-body physics.
 - **GPU Render-Pass Backend (`dasp.gpu_pass`)** — Upgraded `WGSL_PBR_SHADER` (GGX, Schlick Fresnel, sky IBL, fog, ACES), little-endian vertex/index/256B uniform packing, and zero-leak linear typestate submission over `gpu.Gpu`.
 - **Multi-Format Export Suite (`dasp.export`)** — PNG, JPEG, BMP, GIF, PPM, world `.obj` + `.mtl`, JSON scene round-trip (`std.Json`), `.wgsl` shader export, and a self-contained HTML5/WebGL2 Studio viewer.
 
@@ -69,15 +96,20 @@ DASP is a general-purpose 3D game engine written in [Blood](https://github.com/a
 | [`dasp/src/types.blood`](dasp/src/types.blood) | `dasp` | Handles, `Transform3D`, 32-byte `Vertex`, `Mesh`, `Material` (`reflectivity`, `bump_strength`), `Texture2D`, lights, physics & input types |
 | [`dasp/src/ecs.blood`](dasp/src/ecs.blood) | `dasp.ecs` | Generational `World`, slot reuse, cycle-checked parent/child scene graph, transforms, asset registries, world AABBs |
 | [`dasp/src/geometry.blood`](dasp/src/geometry.blood) | `dasp.geom` | `cube`, `plane`, `uv_sphere`, `cylinder`, Perlin fBm `terrain`, normals, transforms, mesh merge, Wavefront `.obj` parser |
-| [`dasp/src/camera.blood`](dasp/src/camera.blood) | `dasp.cam` | Perspective/orthographic `Camera` (RH `+Y` up, `[0, 1]` depth), Gribb-Hartmann `Frustum`, `screen_ray`, `OrbitController`, `FpsController` |
+| [`dasp/src/camera.blood`](dasp/src/camera.blood) | `dasp.cam` | Perspective/orthographic `Camera` (RH `+Y` up, `[0, 1]` depth), Gribb-Hartmann `Frustum`, `screen_ray`, `OrbitController`, `FpsController`, `ChaseCamera` |
 | [`dasp/src/lighting.blood`](dasp/src/lighting.blood) | `dasp.light` | `SkyConfig`, IBL diffuse/specular, `ReflectionScene` analytic ray-trace proxies, `ShadowMap` + 3×3 PCF |
 | [`dasp/src/raster.blood`](dasp/src/raster.blood) | `dasp.raster` | Linear HDR `Framebuffer`, sky dome, `shade_pbr_env`, `draw_mesh_lit`, half-res bloom, vignette, ACES, 6 `RenderMode`s, ANSI preview |
 | [`dasp/src/gui.blood`](dasp/src/gui.blood) | `dasp.gui` | Alpha-blended primitives, 5×7 bitmap font, progress bars, `draw_depth_pip`, `draw_studio_hud` |
 | [`dasp/src/gpu_backend.blood`](dasp/src/gpu_backend.blood) | `dasp.gpu_pass` | `WGSL_PBR_SHADER`, 32B vertex / 256B uniform packing, batched linear `gpu.Gpu` render pass |
-| [`dasp/src/physics.blood`](dasp/src/physics.blood) | `dasp.phys` | `FixedStep` accumulator, gravity/damping/quaternion integration, sphere/box/plane collisions, `raycast_world` |
-| [`dasp/src/loop.blood`](dasp/src/loop.blood) | `dasp.engine` | Swappable `Input` service, `Engine` stepping, shadow/reflection scene building, frustum-culled HDR rendering, `render_with_hud`, `submit_gpu` |
+| [`dasp/src/physics.blood`](dasp/src/physics.blood) | `dasp.phys` | `FixedStep` accumulator, warm-started impulse solver, sphere/box/capsule/plane contacts, `apply_impulse`, `raycast_world` |
+| [`dasp/src/collide.blood`](dasp/src/collide.blood) | `dasp.col` | Collider snapshots, signed distances, capsule and sphere sweeps shared by movement, cloth, and camera |
+| [`dasp/src/locomotion.blood`](dasp/src/locomotion.blood) | `dasp.loco` | `Mover`, `MoveConfig` tuning, `MoveEvents`, `MovePose` |
+| [`dasp/src/cloth.blood`](dasp/src/cloth.blood) | `dasp.cloth` | XPBD `Cloth` from any mesh, `ClothConfig` tuning, pins and attachments |
+| [`dasp/src/loop.blood`](dasp/src/loop.blood) | `dasp.engine` | Swappable `Input` service, `Engine` stepping, `spawn_character`, `dress_character`, `add_cloth`, shadow/reflection scene building, frustum-culled HDR rendering, `render_with_hud`, `submit_gpu` |
 | [`dasp/src/export.blood`](dasp/src/export.blood) | `dasp.export` | PNG, JPEG, BMP, GIF, PPM, world `.obj` + `.mtl`, JSON scene round-trip, `.wgsl`, self-contained HTML5/WebGL2 Studio export |
 | [`demo/src/main.blood`](demo/src/main.blood) | `dasp_demo` | Golden-hour showcase scene, CLI flags, frame-sequence capture, and full 9-file export run |
+| [`play/src/course.blood`](play/src/course.blood) | `dasp_play` | Playground course, orbs, checkpoints, frame blending |
+| [`play/src/web.blood`](play/src/web.blood) | `dasp_play` | WebAssembly exports used by [`play/web/index.html`](play/web/index.html) |
 
 ### Dependencies
 
@@ -98,7 +130,7 @@ blood build dasp_demo.main -o dasp_demo
 ./dasp_demo
 ```
 
-The workspace currently passes **89/89** unit and integration tests with **0 lint warnings**.
+The workspace currently passes **128/128** unit and integration tests with **0 lint warnings**.
 
 ---
 
@@ -139,6 +171,7 @@ The workspace currently passes **89/89** unit and integration tests with **0 lin
 
 - **Native windowing & live input:** Wire `dasp.engine.Input` and a hardware swapchain to Blood's `pkg/ui` (`wgpu-native` + Vulkan on Linux, Metal on macOS, D3D12 on Windows).
 - **Audio:** Integrate Blood's `audio` / `audio.sfx` packages for collision impacts and ambient sound driven by `dasp.phys.Contact`.
-- **Gameplay systems:** Add player controller, triggers/collectibles, AI states, and level loading from `dasp.export.import_scene_json`.
+- **Character:** Rigged model driven by `MovePose`, replacing the playground's stand-in capsule.
+- **Gameplay systems:** Add AI states, and level loading from `dasp.export.import_scene_json`.
 - **Animation & particles:** Drive skeletal/node hierarchies and billboard particle bursts using Blood's `motion` package.
 - **Hardware shadow & reflection passes:** Bind `dasp_pbr.wgsl` into a native `gpu.Gpu` backend with depth attachment and planar reflection targets.

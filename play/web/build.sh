@@ -1,0 +1,7 @@
+#!/bin/sh
+# Builds the browser playground into play/web/dist. Serve that folder over HTTP to play.
+set -eu
+cd "$(dirname "$0")/../.."
+mkdir -p play/web/dist
+blood build dasp_play --target wasm32-unknown-unknown --emit cdylib -o play/web/dist/play.wasm
+cp play/web/index.html play/web/dist/index.html

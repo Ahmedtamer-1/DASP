@@ -96,6 +96,18 @@ pub struct MoveEvents {
     pub landing_speed: f32 = 0.0
 }
 
+/// Combines events from several steps, for a frame that ran more than one.
+pub fn MoveEvents.merge(mut e: MoveEvents, o: MoveEvents) {
+    e.jumped = e.jumped || o.jumped
+    e.air_jumped = e.air_jumped || o.air_jumped
+    e.wall_jumped = e.wall_jumped || o.wall_jumped
+    e.dashed = e.dashed || o.dashed
+    e.slide_started = e.slide_started || o.slide_started
+    e.mantled = e.mantled || o.mantled
+    e.landed = e.landed || o.landed
+    e.landing_speed = std.f32.max(e.landing_speed, o.landing_speed)
+}
+
 /// Smoothed motion cues for animating a body.
 @derive(Copy, Eq)
 pub struct MovePose {
@@ -107,6 +119,8 @@ pub struct MovePose {
     pub squash: f32 = 1.0
     /// Run-cycle phase in `0..1`, advanced by distance so feet do not skate.
     pub stride: f32 = 0.0
+    /// 0 standing to 1 crouched.
+    pub crouch: f32 = 0.0
     /// Height the body still has to catch up after a step, so stairs look smooth.
     pub step_offset: f32 = 0.0
 }
@@ -153,6 +167,7 @@ pub struct Mover {
     priv squash_speed: f32 = 0.0
 }
 
+@derive(Copy)
 priv enum Footing {
     Walkable
     /// Low ledge the mover rolls over, with the height gained.
@@ -226,11 +241,18 @@ pub fn Mover.speed(m: Mover) -> f32 {
     flat(m.velocity.sub(base)).length()
 }
 
-/// Center-of-body transform with heading and lean applied and stair steps smoothed out.
-pub fn Mover.transform(m: Mover) -> dasp.Transform3D {
-    let heading = math.Quat.from_rotation_y(-m.pose.yaw)
-    let tilt = math.Quat.from_rotation_z(-m.pose.lean.x).mul(math.Quat.from_rotation_x(-m.pose.lean.y))
-    dasp.Transform3D.from_pos_rot(m.center().add(math.Vec3.new(0.0, m.pose.step_offset, 0.0)), heading.mul(tilt))
+/// Pose as a transform for a body `config.height` tall and centered on its origin, relative to an
+/// entity at `center()` that faces `pose.yaw`. Lean, squash, crouch, and stair smoothing included.
+pub fn Mover.pose_transform(m: Mover) -> dasp.Transform3D {
+    let squash = m.pose.squash
+    let tall = m.config.height + (m.config.crouch_height - m.config.height) * m.pose.crouch
+    let wide = 1.0 / std.f32.sqrt(squash)
+    let lift = (tall * squash - m.height()) * 0.5 + m.pose.step_offset
+    dasp.Transform3D {
+        pos: math.Vec3.new(0.0, lift, 0.0)
+        rot: math.Quat.from_rotation_z(-m.pose.lean.x).mul(math.Quat.from_rotation_x(-m.pose.lean.y))
+        scale: math.Vec3.new(wide, squash * tall / m.config.height, wide)
+    }
 }
 
 /// Moves the body somewhere else and clears its motion.
@@ -659,6 +681,8 @@ priv fn update_pose(mut m: Mover, before: math.Vec3, wish: math.Vec3, dt: f32) {
     m.squash_speed += ((1.0 - m.pose.squash) * 260.0 - m.squash_speed * 20.0) * dt
     m.pose.squash = std.f32.clamp(m.pose.squash + m.squash_speed * dt, 0.6, 1.35)
     m.pose.step_offset *= std.f32.exp(-16.0 * dt)
+    let low: f32 = if m.crouched { 1.0 } else { 0.0 }
+    m.pose.crouch += (low - m.pose.crouch) * (1.0 - std.f32.exp(-18.0 * dt))
     if m.state is .Ground | .WallRun {
         let phase = m.pose.stride + speed * dt / (1.7 + speed * 0.14)
         m.pose.stride = phase - std.f32.floor(phase)

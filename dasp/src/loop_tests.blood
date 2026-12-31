@@ -510,3 +510,105 @@ test "engine render_with_hud draws top bar telemetry panel and shadow map pip" {
     let st_norm = eng.render_with_hud(mut fb_norm, "NORMALS VIEW")
     assert st_norm.pixels_shaded > 0u64
 }
+
+priv fn arena() -> Engine {
+    let eng = Engine.new(EngineConfig {})
+    let floor = eng.world.spawn("floor", dasp.Transform3D.identity())
+    let _ = eng.world.set_collider(floor, .Some(.Plane { normal: math.Vec3.Y, offset: 0.0 }))
+    eng
+}
+
+priv fn play(mut eng: Engine, input: dasp.InputState, frames: u32) {
+    for _i in 0u32..frames {
+        let _ = eng.advance(input, eng.config.fixed_dt)
+    }
+}
+
+test "the player runs where the chase camera looks and the camera keeps up" {
+    let eng = arena()
+    let who = eng.spawn_character("hero", math.Vec3.ZERO, dasp.loco.MoveConfig {})
+    eng.player = .Some(who)
+    eng.chase = .Some(dasp.cam.ChaseCamera.facing(std.f32.PI * 0.5))
+    play(mut eng, dasp.InputState { move_z: 1.0, sprint: true }, 120u32)
+    let m = eng.characters[who].mover.feet
+    assert m.x > 14.0
+    assert std.f32.abs(m.z) < 0.1
+    let .Some(t) = eng.world.local_transform(eng.characters[who].entity) else {
+        assert false
+        return
+    }
+    assert t.pos.distance(eng.characters[who].mover.center()) < 0.001
+    let back = m.x - eng.camera.eye.x
+    assert back > 3.0 && back < 6.0
+    assert eng.camera.eye.y > 1.5
+}
+
+test "the chase camera pulls in front of walls" {
+    let eng = arena()
+    let wall = eng.world.spawn("wall", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 5.0, 2.5)))
+    let _ = eng.world.set_collider(wall, .Some(.Box { half_extents: math.Vec3.new(9.0, 9.0, 0.5) }))
+    eng.player = .Some(eng.spawn_character("hero", math.Vec3.ZERO, dasp.loco.MoveConfig {}))
+    eng.chase = .Some(dasp.cam.ChaseCamera.facing(0.0))
+    play(mut eng, dasp.InputState.empty(), 60u32)
+    assert eng.camera.eye.z < 2.0
+}
+
+test "a jump tapped between fixed steps is not lost" {
+    let eng = arena()
+    let who = eng.spawn_character("hero", math.Vec3.ZERO, dasp.loco.MoveConfig {})
+    eng.player = .Some(who)
+    play(mut eng, dasp.InputState.empty(), 10u32)
+    let short = eng.config.fixed_dt * 0.3
+    let (ran, _) = eng.advance(dasp.InputState { jump: true }, short)
+    assert ran == 0u32
+    let jumped = false
+    for _i in 0u32..6u32 {
+        let _ = eng.advance(dasp.InputState.empty(), short)
+        jumped = jumped || eng.characters[who].events.jumped
+    }
+    assert jumped
+}
+
+test "a running character shoves crates" {
+    let eng = arena()
+    let crate = eng.world.spawn("crate", dasp.Transform3D.from_pos(math.Vec3.new(0.0, 0.5, -3.0)))
+    let _ = eng.world.set_collider(crate, .Some(.Box { half_extents: math.Vec3.splat(0.5) }))
+    let _ = eng.world.set_body(crate, .Some(dasp.RigidBody.dynamic(12.0, 0.0)))
+    eng.player = .Some(eng.spawn_character("hero", math.Vec3.ZERO, dasp.loco.MoveConfig {}))
+    play(mut eng, dasp.InputState { move_z: 1.0 }, 90u32)
+    let .Some(t) = eng.world.local_transform(crate) else {
+        assert false
+        return
+    }
+    assert t.pos.z < -4.0
+    assert t.pos.is_finite()
+}
+
+test "a cape follows its character, trails behind, and survives a teleport" {
+    let eng = arena()
+    let who = eng.spawn_character("hero", math.Vec3.ZERO, dasp.loco.MoveConfig {})
+    eng.player = .Some(who)
+    let white = eng.world.add_material(dasp.Material.matte(color.Rgb.new(1.0, 1.0, 1.0)))
+    let body = eng.world.add_mesh(dasp.geom.capsule(0.35, 0.55, 9u32, 12u32))
+    let visual = eng.dress_character(who, dasp.Renderable { mesh: body, material: white })?
+    let sheet = dasp.geom.plane(0.7, 1.1, 6u32, 9u32)
+    let hang = dasp.Transform3D.from_pos_rot(math.Vec3.new(0.0, 0.95, 0.42), math.Quat.from_rotation_x(std.f32.PI * 0.5))
+    let cloth = dasp.cloth.Cloth.from_mesh(sheet, hang.to_mat4(), dasp.cloth.ClothConfig {})?
+    for i in 0u64..cloth.particle_count() {
+        if cloth.position(i.to_u32()).y > 1.49 {
+            assert cloth.attach(i.to_u32(), eng.world, visual)
+        }
+    }
+    let hem = cloth.nearest_particle(math.Vec3.new(0.0, 0.4, 0.42))
+    let cape = eng.add_cloth("cape", cloth, sheet, white)?
+    play(mut eng, dasp.InputState.empty(), 60u32)
+    let rest = eng.cloths[cape].cloth.position(hem).sub(eng.characters[who].mover.feet)
+    play(mut eng, dasp.InputState { move_z: 1.0, sprint: true }, 60u32)
+    let run = eng.cloths[cape].cloth.position(hem).sub(eng.characters[who].mover.feet)
+    assert run.z > rest.z + 0.3
+    assert run.y > rest.y + 0.1
+    eng.characters[who].mover.teleport(math.Vec3.new(40.0, 0.0, 40.0))
+    play(mut eng, dasp.InputState.empty(), 2u32)
+    assert eng.cloths[cape].cloth.position(hem).distance(eng.characters[who].mover.feet) < 2.4
+    assert eng.cloths[cape].cloth.max_strain() < 0.25
+}

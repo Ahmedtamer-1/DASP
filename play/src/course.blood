@@ -1,0 +1,463 @@
+/// Playground: a parkour course that uses every movement ability, dressed in simulated cloth.
+///
+/// The route runs north (`-Z`): plaza, curtains, stairs, slide, wall run, ledge climb, and moving
+/// platforms, with orbs to collect along the way.
+namespace dasp_play
+
+priv const STEP: f32 = 0.016_666_668
+priv const MAX_STEPS: u32 = 4u32
+priv const FALL_LIMIT: f32 = 11.0
+priv const ORB_REACH: f32 = 1.15
+
+@derive(Copy, Eq)
+priv struct Orb {
+    entity: dasp.EntityId
+    home: math.Vec3
+    taken: bool = false
+}
+
+/// Platform that glides between two points and back.
+@derive(Copy, Eq)
+priv struct Shuttle {
+    entity: dasp.EntityId
+    from: math.Vec3
+    to: math.Vec3
+    period: f32
+}
+
+pub struct Game {
+    pub eng: dasp.engine.Engine
+    pub chase: dasp.cam.ChaseCamera
+    pub player: u64
+    pub time: f32 = 0.0
+    /// Seconds from the first move to the last orb.
+    pub run_time: f32 = 0.0
+    pub collected: u32 = 0u32
+    pub events: dasp.loco.MoveEvents = dasp.loco.MoveEvents {}
+    pub respawned: bool = false
+    priv orbs: Vec<Orb> = []
+    priv shuttles: Vec<Shuttle> = []
+    priv checkpoints: Vec<math.Vec3> = []
+    priv spawn: math.Vec3 = math.Vec3.ZERO
+    priv left_over: f32 = 0.0
+    priv taps: dasp.InputState = dasp.InputState.empty()
+    /// Every drawn entity, with its matrix one step ago for smooth in-between frames.
+    priv drawn: Vec<dasp.EntityId> = []
+    priv before: Vec<math.Mat4> = []
+    priv cloth_before: Vec<Vec<math.Vec3>> = []
+    priv feet_before: math.Vec3 = math.Vec3.ZERO
+}
+
+@derive(Copy, Eq)
+priv struct Kit {
+    cube: dasp.MeshId
+    stone: dasp.MaterialId
+    trim: dasp.MaterialId
+    accent: dasp.MaterialId
+    wood: dasp.MaterialId
+    dark: dasp.MaterialId
+    glow: dasp.MaterialId
+    red: dasp.MaterialId
+    gold: dasp.MaterialId
+    teal: dasp.MaterialId
+}
+
+priv fn fabric(mut w: dasp.ecs.World, r: f32, g: f32, b: f32) -> dasp.MaterialId {
+    let m = dasp.Material.matte(color.Rgb.new(r, g, b))
+    m.double_sided = true
+    w.add_material(m)
+}
+
+priv fn make_kit(mut w: dasp.ecs.World) -> Kit {
+    let glow = dasp.Material.matte(color.Rgb.new(0.1, 0.7, 0.8))
+    glow.emissive = color.Rgb.new(0.25, 2.2, 2.6)
+    Kit {
+        cube: w.add_mesh(dasp.geom.cube(1.0))
+        stone: w.add_material(dasp.Material.matte(color.Rgb.new(0.56, 0.52, 0.47)))
+        trim: w.add_material(dasp.Material.matte(color.Rgb.new(0.30, 0.34, 0.40)))
+        accent: w.add_material(dasp.Material.matte(color.Rgb.new(0.86, 0.38, 0.14)))
+        wood: w.add_material(dasp.Material.matte(color.Rgb.new(0.48, 0.29, 0.15)))
+        dark: w.add_material(dasp.Material.metal(color.Rgb.new(0.16, 0.18, 0.22), 0.45))
+        glow: w.add_material(glow)
+        red: fabric(mut w, 0.72, 0.06, 0.07)
+        gold: fabric(mut w, 0.90, 0.56, 0.10)
+        teal: fabric(mut w, 0.05, 0.42, 0.45)
+    }
+}
+
+/// Solid box with matching collider. `tilt` pitches it about X, raising the north end.
+priv fn block(mut w: dasp.ecs.World, k: Kit, mat: dasp.MaterialId, pos: math.Vec3, half: math.Vec3, tilt: f32) -> dasp.EntityId {
+    let t = dasp.Transform3D {
+        pos
+        rot: math.Quat.from_rotation_x(tilt)
+        scale: half.scale(2.0)
+    }
+    let id = w.spawn("block", t)
+    let _ = w.set_renderable(id, .Some(dasp.Renderable { mesh: k.cube, material: mat }))
+    let _ = w.set_collider(id, .Some(.Box { half_extents: half }))
+    id
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 {
+    math.Vec3.new(x, y, z)
+}
+
+/// Platform given by its top surface.
+priv fn deck(mut w: dasp.ecs.World, k: Kit, top: math.Vec3, half_x: f32, half_z: f32, depth: f32) {
+    let _ = block(mut w, k, k.stone, top.sub(v(0.0, depth * 0.5, 0.0)), v(half_x, depth * 0.5, half_z), 0.0)
+    let _ = block(mut w, k, k.trim, top.sub(v(0.0, depth + 0.15, 0.0)), v(half_x - 0.25, 0.15, half_z - 0.25), 0.0)
+}
+
+/// Upright sheet facing south with its top edge at `top`.
+priv fn hang(mut eng: dasp.engine.Engine, name: str, top: math.Vec3, width: f32, height: f32, nx: u32, ny: u32, mat: dasp.MaterialId, config: dasp.cloth.ClothConfig) -> u64 fails { dasp.DaspError } {
+    let mesh = dasp.geom.plane(width, height, nx, ny)
+    let at = dasp.Transform3D.from_pos_rot(top.sub(v(0.0, height * 0.5, 0.0)), math.Quat.from_rotation_x(std.f32.PI * 0.5))
+    let cloth = dasp.cloth.Cloth.from_mesh(mesh, at.to_mat4(), config)?
+    eng.add_cloth(name, cloth, mesh, mat)?
+}
+
+priv fn curtain(mut eng: dasp.engine.Engine, top: math.Vec3, width: f32, mat: dasp.MaterialId) fails { dasp.DaspError } {
+    let c = hang(mut eng, "curtain", top, width, 2.75, 9u32, 14u32, mat, dasp.cloth.ClothConfig { density: 0.32, friction: 0.15, drag: 1.0 })?
+    for i in 0u64..eng.cloths[c].cloth.particle_count() {
+        if eng.cloths[c].cloth.position(i.to_u32()).y > top.y - 0.01 {
+            eng.cloths[c].cloth.pin(i.to_u32())
+        }
+    }
+}
+
+priv fn flag(mut eng: dasp.engine.Engine, k: Kit, base: math.Vec3, tall: f32, mat: dasp.MaterialId) fails { dasp.DaspError } {
+    let _ = block(mut eng.world, k, k.dark, base.add(v(0.0, tall * 0.5, 0.0)), v(0.05, tall * 0.5, 0.05), 0.0)
+    let c = hang(mut eng, "flag", base.add(v(1.12, tall - 0.1, 0.0)), 2.1, 1.25, 16u32, 10u32, mat, dasp.cloth.ClothConfig { density: 0.1, drag: 1.6, self_collision: false })?
+    for i in 0u64..eng.cloths[c].cloth.particle_count() {
+        if eng.cloths[c].cloth.position(i.to_u32()).x < base.x + 0.08 {
+            eng.cloths[c].cloth.pin(i.to_u32())
+        }
+    }
+}
+
+priv fn crate_box(mut w: dasp.ecs.World, k: Kit, pos: math.Vec3) {
+    let id = block(mut w, k, k.wood, pos, math.Vec3.splat(0.45), 0.0)
+    let body = dasp.RigidBody.dynamic(9.0, 0.05)
+    body.friction = 0.6
+    let _ = w.set_body(id, .Some(body))
+}
+
+priv fn shuttle(mut g: Game, k: Kit, from: math.Vec3, to: math.Vec3, period: f32) {
+    let id = block(mut g.eng.world, k, k.accent, from, v(1.7, 0.2, 1.7), 0.0)
+    let _ = g.eng.world.set_body(id, .Some(dasp.RigidBody.kinematic(math.Vec3.ZERO, math.Vec3.ZERO)))
+    g.shuttles.push(Shuttle { entity: id, from, to, period })
+}
+
+priv fn build_plaza(mut g: Game, k: Kit) fails { dasp.DaspError } {
+    deck(mut g.eng.world, k, v(0.0, 0.0, 0.0), 14.0, 13.0, 1.2)
+    // Curtain gate on the way to the stairs.
+    for x in [-3.0f32, -1.0, 1.0, 3.0] {
+        let _ = block(mut g.eng.world, k, k.trim, v(x, 1.5, -8.0), v(0.1, 1.5, 0.1), 0.0)
+    }
+    let _ = block(mut g.eng.world, k, k.trim, v(0.0, 3.1, -8.0), v(3.3, 0.12, 0.16), 0.0)
+    curtain(mut g.eng, v(-2.0, 2.95, -8.0), 1.7, k.teal)?
+    curtain(mut g.eng, v(0.0, 2.95, -8.0), 1.7, k.red)?
+    curtain(mut g.eng, v(2.0, 2.95, -8.0), 1.7, k.gold)?
+    flag(mut g.eng, k, v(-6.0, 0.0, -11.0), 5.2, k.red)?
+    flag(mut g.eng, k, v(5.0, 0.0, -11.0), 5.2, k.gold)?
+
+    // Crates to smash.
+    for row in 0u32..4u32 {
+        for i in 0u32..(4u32 - row) {
+            let x = 7.0 + (i.to_f32() + row.to_f32() * 0.5) * 0.98
+            crate_box(mut g.eng.world, k, v(x, 0.45 + row.to_f32() * 0.9, -3.0))
+        }
+    }
+
+    // A sheet dropped over a sphere.
+    let ball = g.eng.world.spawn("ball", dasp.Transform3D.from_pos(v(-8.5, 0.95, 1.0)))
+    let ball_mesh = g.eng.world.add_mesh(dasp.geom.uv_sphere(0.95, 16u32, 24u32))
+    let _ = g.eng.world.set_renderable(ball, .Some(dasp.Renderable { mesh: ball_mesh, material: k.dark }))
+    let _ = g.eng.world.set_collider(ball, .Some(.Sphere { radius: 0.95 }))
+    let sheet = dasp.geom.plane(3.0, 3.0, 20u32, 20u32)
+    let over = dasp.Transform3D.from_pos(v(-8.4, 2.3, 1.1))
+    let cloth = dasp.cloth.Cloth.from_mesh(sheet, over.to_mat4(), dasp.cloth.ClothConfig { friction: 0.9, density: 0.3, gust: 0.2, drag: 0.6 })?
+    let _ = g.eng.add_cloth("sheet", cloth, sheet, k.gold)?
+
+    // Boxes to vault and climb.
+    let _ = block(mut g.eng.world, k, k.accent, v(-9.0, 0.6, -6.0), v(1.6, 0.6, 1.6), 0.0)
+    let _ = block(mut g.eng.world, k, k.accent, v(-11.5, 1.2, -8.0), v(1.4, 1.2, 1.4), 0.0)
+}
+
+priv fn build_route(mut g: Game, k: Kit) fails { dasp.DaspError } {
+    // Stairs up to the slide.
+    for i in 0u32..12u32 {
+        let h = 0.25 * (i + 1u32).to_f32()
+        let _ = block(mut g.eng.world, k, k.stone, v(0.0, h * 0.5 - 0.3, -13.2 - 0.45 * i.to_f32()), v(2.6, h * 0.5 + 0.3, 0.24), 0.0)
+    }
+    deck(mut g.eng.world, k, v(0.0, 3.0, -21.6), 3.6, 3.0, 1.0)
+
+    // Slide down to the canyon, with a beam to duck under near the end.
+    let angle: f32 = 0.33
+    let half_len: f32 = 10.0
+    let top = v(0.0, 3.0, -24.55)
+    let run = half_len * std.f32.cos(angle)
+    let drop = half_len * std.f32.sin(angle)
+    let n = v(0.0, std.f32.cos(angle), -std.f32.sin(angle))
+    let mid = top.add(v(0.0, -drop, -run)).sub(n.scale(0.3))
+    let _ = block(mut g.eng.world, k, k.accent, mid, v(2.6, 0.3, half_len), -angle)
+    let floor_y = 3.0 - 2.0 * drop
+    let floor_z = -24.55 - 2.0 * run
+    deck(mut g.eng.world, k, v(0.0, floor_y, floor_z - 5.8), 3.6, 6.0, 1.0)
+    let _ = block(mut g.eng.world, k, k.trim, v(0.0, floor_y + 2.2, floor_z - 3.0), v(3.6, 0.9, 0.5), 0.0)
+    let _ = block(mut g.eng.world, k, k.trim, v(-3.3, floor_y + 0.7, floor_z - 3.0), v(0.3, 0.7, 0.5), 0.0)
+    let _ = block(mut g.eng.world, k, k.trim, v(3.3, floor_y + 0.7, floor_z - 3.0), v(0.3, 0.7, 0.5), 0.0)
+
+    // Wall runs across the canyon: right wall, then left.
+    let gap_z = floor_z - 11.8
+    let _ = block(mut g.eng.world, k, k.trim, v(3.0, floor_y + 1.8, gap_z - 6.0), v(0.35, 3.4, 5.6), 0.0)
+    let _ = block(mut g.eng.world, k, k.trim, v(-3.0, floor_y + 1.8, gap_z - 15.5), v(0.35, 3.4, 5.2), 0.0)
+    let far_z = gap_z - 21.5
+    deck(mut g.eng.world, k, v(0.0, floor_y, far_z - 3.6), 3.6, 4.0, 1.0)
+
+    // Ledge climb.
+    let ledge_y = floor_y + 2.0
+    let _ = block(mut g.eng.world, k, k.stone, v(0.0, ledge_y - 1.5, far_z - 10.4), v(3.6, 1.5, 3.0), 0.0)
+    flag(mut g.eng, k, v(-3.2, ledge_y, far_z - 12.6), 4.2, k.teal)?
+
+    // Moving platforms to the finish.
+    let start = v(6.2, ledge_y - 0.2, far_z - 10.4)
+    shuttle(mut g, k, start, start.add(v(7.0, 0.0, 0.0)), 7.0)
+    shuttle(mut g, k, start.add(v(11.0, 0.0, 0.0)), start.add(v(11.0, 4.0, 0.0)), 6.0)
+    let end = start.add(v(17.5, 4.2, 0.0))
+    deck(mut g.eng.world, k, end, 4.5, 4.5, 1.2)
+    flag(mut g.eng, k, end.add(v(-3.6, 0.0, -3.6)), 6.0, k.red)?
+    flag(mut g.eng, k, end.add(v(2.0, 0.0, -3.6)), 6.0, k.gold)?
+
+    g.checkpoints = [
+        v(0.0, 0.0, 8.0)
+        v(0.0, 3.0, -21.6)
+        v(0.0, floor_y, floor_z - 8.5)
+        v(0.0, floor_y, far_z - 3.0)
+        v(0.0, ledge_y, far_z - 10.4)
+        end
+    ]
+    let spots: Vec<math.Vec3> = [
+        v(0.0, 1.0, -8.8)
+        v(-11.5, 3.6, -8.0)
+        v(8.5, 4.9, -3.0)
+        v(0.0, 2.6, -16.4)
+        v(0.0, 4.2, -21.6)
+        mid.add(v(0.0, 1.3, 0.0))
+        v(0.0, floor_y + 0.8, floor_z - 3.0)
+        v(2.0, floor_y + 2.6, gap_z - 6.0)
+        v(-2.0, floor_y + 2.6, gap_z - 15.5)
+        v(0.0, ledge_y + 1.1, far_z - 9.6)
+        start.add(v(5.0, 1.8, 0.0))
+        start.add(v(11.0, 6.0, 0.0))
+        end.add(v(0.0, 1.2, 0.0))
+    ]
+    let mesh = g.eng.world.add_mesh(dasp.geom.uv_sphere(0.24, 10u32, 16u32))
+    for home in spots {
+        let entity = g.eng.world.spawn("orb", dasp.Transform3D.from_pos(home))
+        let _ = g.eng.world.set_renderable(entity, .Some(dasp.Renderable { mesh, material: k.glow }))
+        g.orbs.push(Orb { entity, home })
+    }
+}
+
+/// Stand-in body with a cape, until there is a real character model.
+priv fn dress_player(mut g: Game, k: Kit) fails { dasp.DaspError } {
+    let mesh = g.eng.world.add_mesh(dasp.geom.capsule(0.35, 0.55, 13u32, 20u32))
+    let body = g.eng.dress_character(g.player, dasp.Renderable { mesh, material: k.dark })?
+    let visor = g.eng.world.spawn("visor", dasp.Transform3D {
+        pos: v(0.0, 0.58, -0.27)
+        scale: v(0.36, 0.09, 0.16)
+    })
+    let _ = g.eng.world.set_renderable(visor, .Some(dasp.Renderable { mesh: k.cube, material: k.glow }))
+    g.eng.world.set_parent(visor, .Some(body))?
+    g.eng.world.update_transforms()
+
+    let feet = g.eng.characters[g.player].mover.feet
+    let top = feet.add(v(0.0, 1.47, 0.41))
+    let c = hang(mut g.eng, "cape", top, 0.72, 1.15, 8u32, 12u32, k.red, dasp.cloth.ClothConfig { density: 0.3, friction: 0.2, damping: 0.6, drag: 0.8 })?
+    for i in 0u64..g.eng.cloths[c].cloth.particle_count() {
+        if g.eng.cloths[c].cloth.position(i.to_u32()).y > top.y - 0.01 {
+            let _ = g.eng.cloths[c].cloth.attach(i.to_u32(), g.eng.world, body)
+        }
+    }
+}
+
+pub fn Game.new(width: u32, height: u32) -> Game fails { dasp.DaspError } {
+    let eng = dasp.engine.Engine.new(dasp.engine.EngineConfig {
+        width
+        height
+        shadow_map_size: 1024u32
+        shadow_extent: 16.0
+        gravity: v(0.0, -16.0, 0.0)
+    })
+    eng.lights = dasp.SceneLights {
+        ambient: color.Rgb.new(0.12, 0.14, 0.18)
+        lights: [dasp.Light {
+            kind: .Directional { dir: eng.config.sky.sun_dir.normalize_or_zero() }
+            color: color.Rgb.new(1.0, 0.86, 0.66)
+            intensity: 3.6
+        }]
+    }
+    let k = make_kit(mut eng.world)
+    let home = v(0.0, 0.0, 8.0)
+    let who = eng.spawn_character("player", home, dasp.loco.MoveConfig {})
+    eng.player = .Some(who)
+    let g = Game { eng, chase: dasp.cam.ChaseCamera.facing(0.0), player: who, spawn: home, feet_before: home }
+    build_plaza(mut g, k)?
+    build_route(mut g, k)?
+    dress_player(mut g, k)?
+    g.eng.world.update_transforms()
+    for id in g.eng.world.alive_entities() {
+        if g.eng.world.renderable(id).is_some() {
+            g.drawn.push(id)
+        }
+    }
+    remember(mut g)
+    g
+}
+
+/// Saves where everything is, so frames between steps can blend from it.
+priv fn remember(mut g: Game) {
+    g.before = []
+    for id in g.drawn {
+        g.before.push(g.eng.world.world_matrix(id) ?? math.Mat4.IDENTITY)
+    }
+    g.cloth_before = []
+    for c in g.eng.cloths {
+        let spots: Vec<math.Vec3> = []
+        if g.eng.world.mesh_view(c.mesh) is .Some(m) {
+            for p in m.vertices {
+                spots.push(p.pos)
+            }
+        }
+        g.cloth_before.push(spots)
+    }
+    g.feet_before = g.eng.characters[g.player].mover.feet
+}
+
+priv fn drive_shuttles(mut g: Game) {
+    for s in g.shuttles {
+        let .Some(t) = g.eng.world.local_transform(s.entity) else {
+            continue
+        }
+        let swing = 0.5 - 0.5 * std.f32.cos((g.time + STEP) * std.f32.TAU / s.period)
+        let velocity = s.from.lerp(s.to, swing).sub(t.pos).scale(1.0 / STEP)
+        let _ = g.eng.world.set_body(s.entity, .Some(dasp.RigidBody.kinematic(velocity, math.Vec3.ZERO)))
+    }
+}
+
+priv fn update_orbs(mut g: Game) {
+    let center = g.eng.characters[g.player].mover.center()
+    for i in 0u64..g.orbs.len() {
+        let o = g.orbs[i]
+        if o.taken {
+            continue
+        }
+        let at = o.home.add(v(0.0, std.f32.sin(g.time * 2.2 + i.to_f32()) * 0.12, 0.0))
+        let t = dasp.Transform3D.from_pos(at)
+        if at.distance(center) < ORB_REACH + 0.35 {
+            g.orbs[i].taken = true
+            g.collected += 1u32
+            t.scale = math.Vec3.ZERO
+        }
+        let _ = g.eng.world.set_local_transform(o.entity, t)
+    }
+}
+
+priv fn update_checkpoint(mut g: Game) {
+    let feet = g.eng.characters[g.player].mover.feet
+    if g.eng.characters[g.player].mover.grounded() {
+        for c in g.checkpoints {
+            if c.distance(feet) < 3.5 {
+                g.spawn = c
+            }
+        }
+    }
+    if feet.y < g.spawn.y - FALL_LIMIT {
+        g.eng.characters[g.player].mover.teleport(g.spawn.add(v(0.0, 0.05, 0.0)))
+        g.respawned = true
+    }
+}
+
+priv fn fixed_step(mut g: Game, input: dasp.InputState) {
+    remember(mut g)
+    drive_shuttles(mut g)
+    let breeze = 2.6 + 1.3 * std.f32.sin(g.time * 0.43) + 0.7 * std.f32.sin(g.time * 1.3)
+    g.eng.wind = v(breeze, 0.0, breeze * 0.35)
+    let _ = g.eng.advance(input, STEP)
+    g.time += STEP
+    g.events.merge(g.eng.characters[g.player].events)
+    update_orbs(mut g)
+    update_checkpoint(mut g)
+    if g.collected < g.orbs.len().to_u32() && (g.run_time > 0.0 || g.eng.characters[g.player].mover.speed() > 0.1) {
+        g.run_time += STEP
+    }
+}
+
+pub fn Game.orb_count(g: Game) -> u32 {
+    g.orbs.len().to_u32()
+}
+
+/// How far the frame is between the last two fixed steps, `0..1`.
+pub fn Game.blend(g: Game) -> f32 {
+    std.f32.clamp(g.left_over / STEP, 0.0, 1.0)
+}
+
+/// Advances the game by one display frame.
+pub fn Game.frame(mut g: Game, input: dasp.InputState, dt: f32) {
+    let real = std.f32.clamp(dt, 0.0, 0.1)
+    g.events = dasp.loco.MoveEvents {}
+    g.respawned = false
+    g.chase.look(input)
+    g.eng.camera = g.chase.to_camera(g.eng.camera.aspect, 0.1, 220.0)
+    let now = input
+    now.look_dx = 0.0
+    now.look_dy = 0.0
+    now.jump = now.jump || g.taps.jump
+    now.dash = now.dash || g.taps.dash
+    g.left_over += real
+    let steps = 0u32
+    while g.left_over >= STEP && steps < MAX_STEPS {
+        fixed_step(mut g, now)
+        g.left_over -= STEP
+        steps += 1u32
+    }
+    if steps == MAX_STEPS {
+        g.left_over = std.f32.min(g.left_over, STEP)
+    }
+    g.taps = if steps == 0u32 { now } else { dasp.InputState.empty() }
+
+    if g.events.landed && g.events.landing_speed > 8.0 {
+        g.chase.thump(g.events.landing_speed)
+    }
+    let feet = g.eng.characters[g.player].mover.feet
+    let seen = if feet.distance(g.feet_before) > 3.0 { feet } else { g.feet_before.lerp(feet, g.blend()) }
+    let right = g.chase.forward().cross(math.Vec3.Y).normalize_or_zero()
+    let on_wall = g.eng.characters[g.player].mover.state is .WallRun
+    let target = dasp.cam.ChaseTarget {
+        feet: seen
+        velocity: g.eng.characters[g.player].mover.velocity
+        grounded: g.eng.characters[g.player].mover.grounded()
+        roll: if on_wall { g.eng.characters[g.player].mover.wall_normal.dot(right) * 0.12 } else { 0.0 }
+        entity: g.eng.characters[g.player].entity
+    }
+    g.chase.update(target, dasp.col.ShapeSet.from_world(g.eng.world), real)
+    g.eng.camera = g.chase.to_camera(g.eng.camera.aspect, 0.1, 220.0)
+    g.eng.config.shadow_focus = seen
+}
+
+/// Matrix of drawn entity `i`, blended for the current frame.
+priv fn blended_matrix(g: Game, i: u64) -> math.Mat4 {
+    let now = g.eng.world.world_matrix(g.drawn[i]) ?? math.Mat4.IDENTITY
+    let old = g.before[i]
+    let t = g.blend()
+    if now.w_axis.distance_sq(old.w_axis) > 9.0 {
+        return now
+    }
+    math.Mat4 {
+        x_axis: old.x_axis.lerp(now.x_axis, t)
+        y_axis: old.y_axis.lerp(now.y_axis, t)
+        z_axis: old.z_axis.lerp(now.z_axis, t)
+        w_axis: old.w_axis.lerp(now.w_axis, t)
+    }
+}

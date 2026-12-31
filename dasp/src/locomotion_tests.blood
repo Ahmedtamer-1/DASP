@@ -26,15 +26,7 @@ priv fn drive(mut m: Mover, set: dasp.col.ShapeSet, input: dasp.InputState, step
     let all = MoveEvents {}
     for _i in 0u32..steps {
         m.step(set, dasp.EntityId.INVALID, input, NORTH, DT)
-        let e = m.events
-        all.jumped = all.jumped || e.jumped
-        all.air_jumped = all.air_jumped || e.air_jumped
-        all.wall_jumped = all.wall_jumped || e.wall_jumped
-        all.dashed = all.dashed || e.dashed
-        all.slide_started = all.slide_started || e.slide_started
-        all.mantled = all.mantled || e.mantled
-        all.landed = all.landed || e.landed
-        all.landing_speed = std.f32.max(all.landing_speed, e.landing_speed)
+        all.merge(m.events)
     }
     all
 }

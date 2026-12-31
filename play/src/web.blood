@@ -1,0 +1,200 @@
+/// WebAssembly exports for the browser shell in `play/web/shell.html`.
+///
+/// The page owns the window, input devices, and WebGL. Everything else happens here, and results
+/// cross over as flat `f32` buffers that upload straight to the GPU.
+namespace dasp_play
+
+priv const HEADER: u64 = 32u64
+priv const JUMP: u32 = 1u32
+priv const SPRINT: u32 = 2u32
+priv const CROUCH: u32 = 4u32
+priv const DASH: u32 = 8u32
+
+/// Appends to a caller's buffer and counts what would not fit, so a dry run measures the size.
+@derive(Copy)
+priv struct Pen {
+    at: u64
+}
+
+priv fn put(mut p: Pen, mut out: [f32], x: f32) {
+    if p.at < out.len {
+        out[p.at] = x
+    }
+    p.at += 1u64
+}
+
+priv fn put3(mut p: Pen, mut out: [f32], a: math.Vec3) {
+    put(mut p, mut out, a.x)
+    put(mut p, mut out, a.y)
+    put(mut p, mut out, a.z)
+}
+
+priv fn put_mat(mut p: Pen, mut out: [f32], m: math.Mat4) {
+    for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] {
+        put(mut p, mut out, c.x)
+        put(mut p, mut out, c.y)
+        put(mut p, mut out, c.z)
+        put(mut p, mut out, c.w)
+    }
+}
+
+/// Meshes and materials, sent once:
+/// `mesh_count, {vertex_count, index_count, vertices * 8, indices}, entity_count, {mesh, cloth or
+/// -1, albedo * 3, emissive * 3, metallic, roughness}`.
+priv fn write_scene(g: Game, mut out: [f32]) -> u64 {
+    let p = Pen { at: 0u64 }
+    let w = g.eng.world
+    put(mut p, mut out, w.mesh_count().to_f32())
+    for i in 0u64..w.mesh_count() {
+        let .Some(m) = w.mesh_view(dasp.MeshId { raw: i.to_u32() }) else {
+            continue
+        }
+        put(mut p, mut out, m.vertices.len().to_f32())
+        put(mut p, mut out, m.indices.len().to_f32())
+        for vert in m.vertices {
+            put3(mut p, mut out, vert.pos)
+            put3(mut p, mut out, vert.normal)
+            put(mut p, mut out, vert.uv.x)
+            put(mut p, mut out, vert.uv.y)
+        }
+        for k in m.indices {
+            put(mut p, mut out, k.to_f32())
+        }
+    }
+    put(mut p, mut out, g.drawn.len().to_f32())
+    for id in g.drawn {
+        let .Some(r) = w.renderable(id) else {
+            continue
+        }
+        let mat = w.material(r.material) ?? dasp.Material {}
+        let cloth: f32 = -1.0
+        for c in 0u64..g.eng.cloths.len() {
+            if g.eng.cloths[c].entity == id {
+                cloth = c.to_f32()
+            }
+        }
+        put(mut p, mut out, r.mesh.raw.to_f32())
+        put(mut p, mut out, cloth)
+        put3(mut p, mut out, math.Vec3.new(mat.albedo.r, mat.albedo.g, mat.albedo.b))
+        put3(mut p, mut out, math.Vec3.new(mat.emissive.r, mat.emissive.g, mat.emissive.b))
+        put(mut p, mut out, mat.metallic)
+        put(mut p, mut out, mat.roughness)
+    }
+    p.at
+}
+
+priv fn event_bits(g: Game) -> u32 {
+    let e = g.events
+    let bits = 0u32
+    let flags = [e.jumped, e.air_jumped, e.wall_jumped, e.dashed, e.slide_started, e.mantled, e.landed, g.respawned]
+    for i in 0u64..8u64 {
+        if flags[i] {
+            bits |= 1u32 << i.to_u32()
+        }
+    }
+    bits
+}
+
+/// One frame: a 32-float header, a matrix per drawn entity, then position and normal per cloth vertex.
+/// Header: view-projection * 16, eye * 3, feet * 3, speed, state, orbs, orb total, run time, events,
+/// landing speed, camera forward * 3.
+priv fn write_frame(g: Game, mut out: [f32]) -> u64 {
+    let p = Pen { at: 0u64 }
+    put_mat(mut p, mut out, g.eng.camera.view_proj())
+    put3(mut p, mut out, g.eng.camera.eye)
+    put3(mut p, mut out, g.eng.config.shadow_focus)
+    let state: f32 = match g.eng.characters[g.player].mover.state {
+        .Ground => 0.0
+        .Air => 1.0
+        .Slide => 2.0
+        .WallRun => 3.0
+        .Dash => 4.0
+        .Mantle => 5.0
+    }
+    put(mut p, mut out, g.eng.characters[g.player].mover.speed())
+    put(mut p, mut out, state)
+    put(mut p, mut out, g.collected.to_f32())
+    put(mut p, mut out, g.orb_count().to_f32())
+    put(mut p, mut out, g.run_time)
+    put(mut p, mut out, event_bits(g).to_f32())
+    put(mut p, mut out, g.events.landing_speed)
+    put3(mut p, mut out, g.eng.camera.forward())
+    p.at = HEADER
+    for i in 0u64..g.drawn.len() {
+        put_mat(mut p, mut out, blended_matrix(g, i))
+    }
+    let t = g.blend()
+    for c in 0u64..g.eng.cloths.len() {
+        let .Some(m) = g.eng.world.mesh_view(g.eng.cloths[c].mesh) else {
+            continue
+        }
+        for i in 0u64..m.vertices.len() {
+            let now = m.vertices[i].pos
+            let old = g.cloth_before[c][i]
+            put3(mut p, mut out, if old.distance_sq(now) > 4.0 { now } else { old.lerp(now, t) })
+            put3(mut p, mut out, m.vertices[i].normal)
+        }
+    }
+    p.at
+}
+
+/// Creates a game and returns its handle, or 0 on failure.
+@export("play_new")
+pub fn play_new() -> u64 {
+    let made: Option<Game> = try { .Some(Game.new(16u32, 9u32)?) } catch {
+        dasp.DaspError.InvalidEntity => .None
+        dasp.DaspError.CycleDetected => .None
+        dasp.DaspError.InvalidMesh => .None
+        dasp.DaspError.InvalidObj { .. } => .None
+        dasp.DaspError.InvalidTexture => .None
+        dasp.DaspError.InvalidDimensions => .None
+    }
+    let .Some(g) = made else {
+        return 0u64
+    }
+    match std.hot.try_box_new(g) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+/// Writes the static scene and returns its length in floats. Call with an empty buffer to measure.
+@export("play_scene")
+pub fn play_scene(game: u64, mut out: [f32]) -> u32 {
+    let .Some(g) = std.hot.try_box_take<Game>(game) else {
+        return 0u32
+    }
+    let n = write_scene(g, mut out)
+    let _ = std.hot.try_box_put<Game>(game, g)
+    n.to_u32()
+}
+
+/// Advances one display frame, writes what to draw, and returns its length in floats.
+/// `buttons` combines jump 1, sprint 2, crouch 4, and dash 8.
+@export("play_frame")
+pub fn play_frame(game: u64, dt: f32, aspect: f32, buttons: u32, move_x: f32, move_z: f32, look_x: f32, look_y: f32, mut out: [f32]) -> u32 {
+    let input = dasp.InputState {
+        move_x
+        move_z
+        look_dx: look_x
+        look_dy: look_y
+        jump: (buttons & JUMP) != 0u32
+        sprint: (buttons & SPRINT) != 0u32
+        crouch: (buttons & CROUCH) != 0u32
+        dash: (buttons & DASH) != 0u32
+    }
+    let .Some(g) = std.hot.try_box_take<Game>(game) else {
+        return 0u32
+    }
+    g.eng.camera.aspect = aspect
+    g.frame(input, dt)
+    let n = write_frame(g, mut out)
+    let _ = std.hot.try_box_put<Game>(game, g)
+    n.to_u32()
+}
+
+/// Frees a game. Its handle is dead afterwards.
+@export("play_free")
+pub fn play_free(game: u64) {
+    let _ = std.hot.try_box_drop<Game>(game)
+}

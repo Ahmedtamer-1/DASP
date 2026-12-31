@@ -1,0 +1,13 @@
+Package {
+    name: "dasp_play"
+    src: "src"
+    entry: "dasp_play.main"
+    caps: [.Fs, .Stdio]
+    ffi: Ffi { symbols: ["play_*"] }
+    deps: [
+        Dep { name: "dasp" }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

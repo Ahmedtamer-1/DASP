@@ -1,4 +1,4 @@
-/// Engine loop, input service contract, sky/shadow/reflection pipeline, studio HUD, and GPU pass submission.
+/// Engine loop, characters, cloth, input service contract, sky/shadow/reflection pipeline, studio HUD, and GPU pass submission.
 namespace dasp.engine
 
 pub service Input default Input.Idle {
@@ -32,6 +32,27 @@ pub struct FrameReport {
     pub render: dasp.raster.RenderStats
 }
 
+/// A mover in the world. Its entity carries the capsule collider and faces the way it runs.
+pub struct Character {
+    pub mover: dasp.loco.Mover
+    pub entity: dasp.EntityId
+    /// Child entity that shows the character. The engine poses it with lean, squash, and crouch.
+    pub visual: Option<dasp.EntityId> = .None
+    /// What the character is trying to do. `Engine.step` fills this in for the player; AI sets it.
+    pub intent: dasp.InputState = dasp.InputState.empty()
+    /// Direction that `intent` movement is relative to.
+    pub view: math.Vec3 = math.Vec3.NEG_Z
+    /// Everything that happened to the mover during the last frame.
+    pub events: dasp.loco.MoveEvents = dasp.loco.MoveEvents {}
+}
+
+/// Simulated cloth and the mesh it drives.
+pub struct ClothBody {
+    pub cloth: dasp.cloth.Cloth
+    pub mesh: dasp.MeshId
+    pub entity: dasp.EntityId
+}
+
 pub struct Engine {
     pub world: dasp.ecs.World
     pub camera: dasp.cam.Camera
@@ -40,6 +61,15 @@ pub struct Engine {
     pub config: EngineConfig
     pub frame_index: u64 = 0u64
     pub last_input: dasp.InputState = dasp.InputState.empty()
+    pub characters: Vec<Character> = []
+    /// Index of the character driven by `Input`.
+    pub player: Option<u64> = .None
+    /// When set, drives `camera` to follow the player.
+    pub chase: Option<dasp.cam.ChaseCamera> = .None
+    pub cloths: Vec<ClothBody> = []
+    /// Air velocity felt by all cloth, in m/s.
+    pub wind: math.Vec3 = math.Vec3.ZERO
+    priv held_taps: dasp.InputState = dasp.InputState.empty()
 }
 
 priv fn copy_sky(s: dasp.light.SkyConfig) -> dasp.light.SkyConfig {
@@ -174,19 +204,159 @@ pub fn Engine.new(config: EngineConfig) -> Engine {
     }
 }
 
-/// Polls input, runs fixed-timestep physics substeps, updates scene-graph transforms,
-/// and advances `frame_index`. Returns `(substeps_run, total_contacts)`.
-pub fn Engine.step(mut eng: Engine, dt: f32) -> (u32, u64) needs { Input } {
-    eng.last_input = Input.poll()
-    let substeps = dasp.phys.FixedStep.advance(mut eng.stepper, dt)
-    let total_contacts: u64 = 0u64
-    let i: u32 = 0u32
-    while i < substeps {
-        let contacts = dasp.phys.step_world(mut eng.world, eng.stepper.fixed_dt, eng.config.gravity)
-        total_contacts += contacts.len()
-        i += 1u32
+/// Adds a character standing at `feet` and returns its index in `characters`.
+pub fn Engine.spawn_character(mut eng: Engine, name: str, feet: math.Vec3, move config: dasp.loco.MoveConfig) -> u64 {
+    let mover = dasp.loco.Mover.new(feet, config)
+    let entity = eng.world.spawn(name, dasp.Transform3D.from_pos(mover.center()))
+    let _ = eng.world.set_collider(entity, .Some(mover.collider()))
+    let _ = eng.world.set_body(entity, .Some(dasp.RigidBody.kinematic(math.Vec3.ZERO, math.Vec3.ZERO)))
+    eng.characters.push(Character { mover, entity })
+    eng.characters.len() - 1u64
+}
+
+/// Adds cloth to the scene, drawn with `material`. `mesh` must be the mesh `cloth` was built from.
+pub fn Engine.add_cloth(
+    mut eng: Engine,
+    name: str,
+    move cloth: dasp.cloth.Cloth,
+    move mesh: dasp.Mesh,
+    material: dasp.MaterialId
+) -> u64 fails { dasp.DaspError } {
+    let mesh_id = eng.world.add_mesh(mesh)
+    if !cloth.write_mesh(mut eng.world, mesh_id) {
+        fail .InvalidMesh
+    }
+    let entity = eng.world.spawn(name, dasp.Transform3D.from_pos(math.Vec3.ZERO))
+    let _ = eng.world.set_renderable(entity, .Some(dasp.Renderable { mesh: mesh_id, material }))
+    eng.cloths.push(ClothBody { cloth, mesh: mesh_id, entity })
+    eng.cloths.len() - 1u64
+}
+
+/// Attaches a drawn body to a character. `body` should be `config.height` tall around its origin.
+pub fn Engine.dress_character(mut eng: Engine, index: u64, body: dasp.Renderable) -> dasp.EntityId fails { dasp.DaspError } {
+    if index >= eng.characters.len() {
+        fail .InvalidEntity
+    }
+    let visual = eng.world.spawn("body", eng.characters[index].mover.pose_transform())
+    let _ = eng.world.set_renderable(visual, .Some(body))
+    let parent = eng.characters[index].entity
+    eng.world.set_parent(visual, .Some(parent))?
+    eng.world.update_transforms()
+    eng.characters[index].visual = .Some(visual)
+    visual
+}
+
+priv fn step_characters(mut eng: Engine, dt: f32) {
+    let set = dasp.col.ShapeSet.from_world(eng.world)
+    for i in 0u64..eng.characters.len() {
+        let intent = eng.characters[i].intent
+        let view = eng.characters[i].view
+        let entity = eng.characters[i].entity
+        eng.characters[i].mover.step(set, entity, intent, view, dt)
+        let happened = eng.characters[i].mover.events
+        eng.characters[i].events.merge(happened)
+        for p in eng.characters[i].mover.pushes {
+            let _ = dasp.phys.apply_impulse(mut eng.world, p.entity, p.impulse, p.point)
+        }
+        let heading = math.Quat.from_rotation_y(-eng.characters[i].mover.pose.yaw)
+        let place = dasp.Transform3D.from_pos_rot(eng.characters[i].mover.center(), heading)
+        let _ = eng.world.set_local_transform(entity, place)
+        let _ = eng.world.set_collider(entity, .Some(eng.characters[i].mover.collider()))
+        if eng.characters[i].visual is .Some(visual) {
+            let _ = eng.world.set_local_transform(visual, eng.characters[i].mover.pose_transform())
+        }
+        let _ = eng.world.set_body(entity, .Some(dasp.RigidBody.kinematic(eng.characters[i].mover.velocity, math.Vec3.ZERO)))
     }
     eng.world.update_transforms()
+}
+
+priv fn step_cloths(mut eng: Engine, dt: f32) {
+    let set = dasp.col.ShapeSet.from_world(eng.world)
+    let gravity = eng.config.gravity
+    let wind = eng.wind
+    for i in 0u64..eng.cloths.len() {
+        eng.cloths[i].cloth.follow_entities(eng.world)
+        eng.cloths[i].cloth.step(set, gravity, wind, dt)
+    }
+}
+
+priv fn update_chase(mut eng: Engine, dt: f32) {
+    let .Some(chase) = eng.chase else {
+        return
+    }
+    if eng.player is .Some(who) {
+        if who < eng.characters.len() {
+            let c = eng.characters[who]
+            let right = chase.forward().cross(math.Vec3.Y).normalize_or_zero()
+            let roll = if c.mover.state is .WallRun { c.mover.wall_normal.dot(right) * 0.12 } else { 0.0 }
+            if c.events.landed && c.events.landing_speed > 6.0 {
+                chase.thump(c.events.landing_speed)
+            }
+            let target = dasp.cam.ChaseTarget {
+                feet: c.mover.feet
+                velocity: c.mover.velocity
+                grounded: c.mover.grounded()
+                roll
+                entity: c.entity
+            }
+            chase.update(target, dasp.col.ShapeSet.from_world(eng.world), dt)
+        }
+    }
+    eng.camera = chase.to_camera(eng.camera.aspect, 0.1, 200.0)
+    eng.chase = .Some(chase)
+}
+
+/// Polls `Input` and advances the frame. See `Engine.advance`.
+pub fn Engine.step(mut eng: Engine, dt: f32) -> (u32, u64) needs { Input } {
+    let input = Input.poll()
+    eng.advance(input, dt)
+}
+
+/// Runs fixed steps of physics, characters, and cloth, in that order, so riders
+/// see where platforms moved and cloth sees where everyone ended up. Finishes by following the
+/// player with the chase camera and advancing `frame_index`. Returns `(substeps_run, total_contacts)`.
+pub fn Engine.advance(mut eng: Engine, frame_input: dasp.InputState, dt: f32) -> (u32, u64) {
+    let input = frame_input
+    eng.last_input = input
+    if eng.chase is .Some(chase) {
+        let turned = chase
+        turned.look(input)
+        eng.chase = .Some(turned)
+    }
+    // A tap shorter than a fixed step still counts: hold it until a step has seen it.
+    input.jump = input.jump || eng.held_taps.jump
+    input.dash = input.dash || eng.held_taps.dash
+    let substeps = dasp.phys.FixedStep.advance(mut eng.stepper, dt)
+    eng.held_taps = if substeps == 0u32 { input } else { dasp.InputState.empty() }
+    for i in 0u64..eng.characters.len() {
+        eng.characters[i].events = dasp.loco.MoveEvents {}
+    }
+    if eng.player is .Some(who) {
+        if who < eng.characters.len() {
+            eng.characters[who].intent = input
+            eng.characters[who].view = match eng.chase {
+                .Some(chase) => chase.forward()
+                .None => eng.camera.forward()
+            }
+        }
+    }
+    let total_contacts: u64 = 0u64
+    let h = eng.stepper.fixed_dt
+    for _i in 0u32..substeps {
+        let contacts = dasp.phys.step_world(mut eng.world, h, eng.config.gravity)
+        total_contacts += contacts.len()
+        eng.world.update_transforms()
+        step_characters(mut eng, h)
+        step_cloths(mut eng, h)
+    }
+    if substeps > 0u32 {
+        for i in 0u64..eng.cloths.len() {
+            let mesh = eng.cloths[i].mesh
+            let _ = eng.cloths[i].cloth.write_mesh(mut eng.world, mesh)
+        }
+    }
+    eng.world.update_transforms()
+    update_chase(mut eng, dt)
     eng.frame_index += 1u64
     (substeps, total_contacts)
 }

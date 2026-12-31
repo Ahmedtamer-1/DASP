@@ -1,0 +1,116 @@
+/// Proves the course can be finished: a bot runs the whole route with ordinary inputs.
+namespace dasp_play
+
+priv struct Bot {
+    game: Game
+    clock: u32 = 0u32
+}
+
+priv fn feet(b: Bot) -> math.Vec3 {
+    b.game.eng.characters[b.game.player].mover.feet
+}
+
+priv fn platform(b: Bot, i: u64) -> math.Vec3 {
+    match b.game.eng.world.local_transform(b.game.shuttles[i].entity) {
+        .Some(t) => t.pos
+        .None => math.Vec3.ZERO
+    }
+}
+
+/// One step of heading for a point.
+priv fn toward(mut b: Bot, x: f32, z: f32, jump: bool, crouch: bool) {
+    let d = math.Vec3.new(x, 0.0, z).sub(feet(b))
+    b.game.chase.yaw = std.f32.atan2(d.x, -d.z)
+    let far = d.x * d.x + d.z * d.z > 0.04
+    b.game.frame(dasp.InputState { move_z: if far { 1.0 } else { 0.0 }, sprint: d.x * d.x + d.z * d.z > 4.0, jump, crouch }, STEP)
+    b.clock += 1u32
+    assert b.clock < 3600u32
+    assert !b.game.respawned
+}
+
+priv fn hop(mut b: Bot, x: f32, z: f32) {
+    let jumping = true
+    for _i in 0u32..25u32 {
+        toward(mut b, x, z, jumping, false)
+    }
+    while !b.game.eng.characters[b.game.player].mover.grounded() {
+        toward(mut b, x, z, false, false)
+    }
+}
+
+test "a bot finishes the route with ordinary moves" {
+    let b = Bot { game: Game.new(16u32, 9u32)? }
+    while feet(b).z > -26.0 {
+        toward(mut b, 0.0, -60.0, false, false)
+    }
+    let slid = false
+    while feet(b).z > -48.0 {
+        toward(mut b, 0.0, -60.0, false, true)
+        slid = slid || b.game.events.slide_started
+    }
+    assert slid
+    // Wall run right, wall jump, wall run left, jump off.
+    while feet(b).z > -54.4 {
+        toward(mut b, 1.9, -56.0, false, false)
+    }
+    let ran = 0u32
+    while feet(b).z > -65.8 {
+        toward(mut b, 2.6, feet(b).z - 4.0, feet(b).z > -57.0, false)
+        if b.game.eng.characters[b.game.player].mover.state is .WallRun {
+            ran += 1u32
+        }
+    }
+    assert ran > 20u32
+    while feet(b).z > -74.8 {
+        toward(mut b, -2.6, feet(b).z - 4.0, feet(b).z > -67.5, false)
+    }
+    hop(mut b, 0.0, -81.0)
+    // Climb the ledge.
+    while feet(b).y < -1.6 {
+        toward(mut b, 0.0, -87.2, feet(b).z < -82.5, false)
+    }
+    // Ride both platforms.
+    while feet(b).distance(math.Vec3.new(3.0, -1.48, -87.2)) > 0.4 || platform(b, 0u64).x > 6.6 {
+        toward(mut b, 3.0, -87.2, false, false)
+    }
+    hop(mut b, platform(b, 0u64).x, -87.2)
+    while platform(b, 0u64).x < 12.6 || platform(b, 1u64).y > -0.9 {
+        toward(mut b, platform(b, 0u64).x, -87.2, false, false)
+    }
+    hop(mut b, 17.2, -87.2)
+    while platform(b, 1u64).y < 1.9 {
+        toward(mut b, 17.2, -87.2, false, false)
+    }
+    hop(mut b, 22.5, -87.2)
+    assert feet(b).x > 19.0
+    assert feet(b).y > 2.3
+    assert b.game.collected >= 8u32
+}
+
+test "falling returns to the last platform reached" {
+    let g = Game.new(16u32, 9u32)?
+    let fell = false
+    for _i in 0u32..400u32 {
+        g.frame(dasp.InputState { move_x: 1.0, sprint: true }, STEP)
+        fell = fell || g.respawned
+        if fell {
+            break
+        }
+    }
+    assert fell
+    assert g.eng.characters[g.player].mover.feet.distance(math.Vec3.new(0.0, 0.0, 8.0)) < 1.0
+}
+
+test "uneven frame times play the same and stay finite" {
+    let g = Game.new(16u32, 9u32)?
+    let run = dasp.InputState { move_z: 1.0, sprint: true }
+    for i in 0u32..240u32 {
+        g.frame(run, if i % 3u32 == 0u32 { 0.031 } else { 0.007 })
+        assert g.blend() >= 0.0 && g.blend() <= 1.0
+        assert g.eng.camera.eye.is_finite()
+    }
+    assert std.f32.abs(g.time - 3.6) < 0.05
+    for c in g.eng.cloths {
+        assert c.cloth.max_strain() < 0.5
+    }
+}

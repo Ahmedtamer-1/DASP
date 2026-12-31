@@ -340,6 +340,18 @@ pub fn cylinder(radius: f32, height: f32, slices: u32) -> dasp.Mesh {
     dasp.Mesh { vertices, indices, bounds }
 }
 
+/// Builds a capsule around the Y axis with total height `2 * (half_height + radius)`.
+pub fn capsule(radius: f32, half_height: f32, stacks: u32, slices: u32) -> dasp.Mesh {
+    // An odd stack count puts no ring on the equator, so splitting there keeps the ends round.
+    let m = uv_sphere(radius, stacks | 1u32, slices)
+    for i in 0u64..m.vertices.len() {
+        let side = if m.vertices[i].pos.y > 0.0 { half_height } else { -half_height }
+        m.vertices[i].pos.y += side
+    }
+    m.bounds = compute_aabb(m.vertices.view_of())
+    m
+}
+
 /// Builds a procedural heightfield mesh displaced by 5-octave Perlin fBm noise.
 pub fn terrain(
     width: f32,

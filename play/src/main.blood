@@ -1,0 +1,71 @@
+/// Plays a scripted run without a window and saves frames, for checking the course by eye.
+namespace dasp_play
+
+/// Holds `input` for `frames` frames.
+@derive(Copy, Eq)
+priv struct Cue {
+    frames: u32
+    input: dasp.InputState
+}
+
+priv fn script() -> Vec<Cue> {
+    let run = dasp.InputState { move_z: 1.0, sprint: true }
+    let jump = run
+    jump.jump = true
+    let duck = run
+    duck.crouch = true
+    [
+        Cue { frames: 60u32, input: dasp.InputState.empty() }
+        Cue { frames: 120u32, input: run }
+        Cue { frames: 40u32, input: jump }
+        Cue { frames: 60u32, input: run }
+        Cue { frames: 100u32, input: duck }
+        Cue { frames: 60u32, input: run }
+    ]
+}
+
+priv fn frame_path(n: u32) -> str {
+    let name = "out/play_"
+    if n < 100u32 {
+        name.push("0")
+    }
+    if n < 10u32 {
+        name.push("0")
+    }
+    std.text.push_u64(mut name, n.to_u64())
+    name.push(".png")
+    name
+}
+
+priv fn run_capture() needs { std.sys.Fs, std.sys.Stdio } fails { dasp.DaspError, image.Error, std.sys.IoError } {
+    let g = Game.new(640u32, 360u32)?
+    let fb = dasp.raster.Framebuffer.new(640u32, 360u32)?
+    std.sys.Fs.make_dir_all("out")?
+    let n: u32 = 0u32
+    for cue in script() {
+        for _i in 0u32..cue.frames {
+            g.frame(cue.input, STEP)
+            if n % 20u32 == 0u32 {
+                let _ = g.eng.render_into(mut fb)
+                std.sys.Fs.write(frame_path(n), fb.encode_png()?)?
+            }
+            n += 1u32
+        }
+    }
+    let m = g.eng.characters[g.player].mover
+    std.sys.Stdio.eprintln("orbs ${g.collected}/${g.orb_count()} feet ${m.feet.x} ${m.feet.y} ${m.feet.z}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run_capture()?
+            0u8
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("capture failed")
+                1u8
+            }
+        }
+    }
+}
