@@ -35,6 +35,11 @@ pub struct Game {
     pub collected: u32 = 0u32
     pub events: dasp.loco.MoveEvents = dasp.loco.MoveEvents {}
     pub respawned: bool = false
+    /// The player's skeleton: one, or none until there is a character to draw with it.
+    pub body: Vec<dasp.anim.Animator> = []
+    /// Steps that ran during the last frame, and the skeleton after each of them.
+    pub steps: u32 = 0u32
+    priv records: Vec<f32> = []
     priv orbs: Vec<Orb> = []
     priv shuttles: Vec<Shuttle> = []
     priv checkpoints: Vec<math.Vec3> = []
@@ -379,6 +384,18 @@ priv fn update_checkpoint(mut g: Game) {
     }
 }
 
+priv fn animate(mut g: Game) {
+    let look = g.chase.forward()
+    let hero = g.eng.characters[g.player].entity
+    let m = dasp.anim.Motion.of(g.eng.characters[g.player].mover, look)
+    for i in 0u64..g.body.len() {
+        g.body[i].step(m, dasp.col.ShapeSet.from_world(g.eng.world).near(m.feet, 3.0, hero), STEP)
+        for value in g.body[i].record() {
+            g.records.push(value)
+        }
+    }
+}
+
 priv fn fixed_step(mut g: Game, input: dasp.InputState) {
     remember(mut g)
     drive_shuttles(mut g)
@@ -386,6 +403,7 @@ priv fn fixed_step(mut g: Game, input: dasp.InputState) {
     g.eng.wind = v(breeze, 0.0, breeze * 0.35)
     let _ = g.eng.advance(input, STEP)
     g.time += STEP
+    animate(mut g)
     g.events.merge(g.eng.characters[g.player].events)
     update_orbs(mut g)
     update_checkpoint(mut g)
@@ -417,11 +435,13 @@ pub fn Game.frame(mut g: Game, input: dasp.InputState, dt: f32) {
     now.dash = now.dash || g.taps.dash
     g.left_over += real
     let steps = 0u32
+    g.records = []
     while g.left_over >= STEP && steps < MAX_STEPS {
         fixed_step(mut g, now)
         g.left_over -= STEP
         steps += 1u32
     }
+    g.steps = steps
     if steps == MAX_STEPS {
         g.left_over = std.f32.min(g.left_over, STEP)
     }

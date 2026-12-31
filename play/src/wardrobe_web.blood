@@ -159,20 +159,28 @@ pub fn fit_wear_size(fit: u64) -> u32 {
     std.hot.try_with_box<Fitting, u32>(fit) { f => (WEAR_HEADER + f.skirt.vertex_count() * 6u64 + f.tights.vertex_count() * 8u64).to_u32() } ?? 0u32
 }
 
-/// Runs one display frame of the outfit in the game, `play/web/index.html`. Header: the leg swing to
-/// draw, how far that lowers the hips, snapped threads in the skirt and in the tights, damage version
+/// Which bones move the tights and the skirt, 8 floats per vertex, see `read_binds`.
+@export("fit_bind")
+pub fn fit_bind(fit: u64, tights: [f32], skirt: [f32]) {
+    let _ = std.hot.try_with_box_mut<Fitting, bool>(fit) { f =>
+        f.bind(read_binds(tights), read_binds(skirt))
+        true
+    }
+}
+
+/// Runs one display frame of the outfit in the game, `play/web/index.html`, on the steps in
+/// `records`. Header: two unused, then snapped threads in the skirt and in the tights, damage version
 /// of the tights. Then position and normal per vertex of the skirt. Once the tights are ripped,
 /// 8 floats per vertex of them as in `fit_frame`.
 @export("fit_wear")
-pub fn fit_wear(fit: u64, dt: f32, gait: f32, wind_x: f32, wind_y: f32, wind_z: f32, mut out: [f32]) -> u32 {
+pub fn fit_wear(fit: u64, records: [f32], blend: f32, mut out: [f32]) -> u32 {
     let .Some(f) = std.hot.try_box_take<Fitting>(fit) else {
         return 0u32
     }
-    f.wear(gait, math.Vec3.new(wind_x, wind_y, wind_z), dt)
+    f.wear(read_records(records), blend)
     let p = Pen { at: 0u64 }
     let ripped = f.is_ripped()
-    put(mut p, mut out, f.worn_gait())
-    put(mut p, mut out, floor_rise(f.worn_gait()))
+    p.at = 2u64
     put(mut p, mut out, f.skirt.torn_count().to_f32())
     put(mut p, mut out, f.tights.torn_count().to_f32())
     put(mut p, mut out, f.tights.damage_version().to_f32())

@@ -1,0 +1,297 @@
+/// WebAssembly exports for the skeleton that bodies and clothes follow, `play/web/look.js`.
+namespace dasp_play
+
+/// Floats before the records of `put_pose`: a header of 8, a matrix, and 12 per bone.
+priv const POSE_HEADER: u64 = 288u64
+
+/// How much each of four bones moves a point.
+@derive(Copy)
+priv struct Bind {
+    bone: [u64; 4]
+    share: [f32; 4]
+}
+
+/// Reads 8 floats per vertex: four bones, then their shares.
+priv fn read_binds(from: [f32]) -> Vec<Bind> {
+    let out: Vec<Bind> = Vec.with_capacity(from.len / 8u64)
+    for i in 0u64..(from.len / 8u64) {
+        let b = Bind { bone: [0u64, 0u64, 0u64, 0u64], share: [0.0, 0.0, 0.0, 0.0] }
+        for k in 0u64..4u64 {
+            b.bone[k] = std.num.min(from[i * 8u64 + k].to_u64(), dasp.anim.BONES - 1u64)
+            b.share[k] = from[i * 8u64 + 4u64 + k]
+        }
+        out.push(b)
+    }
+    out
+}
+
+/// Moves a point of the standing body along with its bones, as the vertex shaders do.
+priv fn follow(record: Vec<f32>, b: Bind, p: math.Vec3) -> math.Vec3 {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let z: f32 = 0.0
+    for k in 0u64..4u64 {
+        let w = b.share[k]
+        if w > 0.0 {
+            let m = b.bone[k] * 12u64
+            x += w * (record[m] * p.x + record[m + 1u64] * p.y + record[m + 2u64] * p.z + record[m + 3u64])
+            y += w * (record[m + 4u64] * p.x + record[m + 5u64] * p.y + record[m + 6u64] * p.z + record[m + 7u64])
+            z += w * (record[m + 8u64] * p.x + record[m + 9u64] * p.y + record[m + 10u64] * p.z + record[m + 11u64])
+        }
+    }
+    math.Vec3.new(x, y, z)
+}
+
+/// Bit of the limb a bone is part of: trunk, left and right arm, left and right leg.
+priv fn limb_of(bone: u64) -> u32 {
+    match bone {
+        7u64 | 8u64 | 9u64 => 2u32
+        11u64 | 12u64 | 13u64 => 4u32
+        14u64 | 15u64 | 16u64 | 17u64 => 8u32
+        18u64 | 19u64 | 20u64 | 21u64 => 16u32
+        _ => 1u32
+    }
+}
+
+/// The limb each point belongs to most.
+priv fn limbs(binds: Vec<Bind>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(binds.len())
+    for b in binds {
+        let best: u32 = 1u32
+        let most: f32 = 0.0
+        for bit in [1u32, 2u32, 4u32, 8u32, 16u32] {
+            let share: f32 = 0.0
+            for k in 0u64..4u64 {
+                share += if limb_of(b.bone[k]) == bit { b.share[k] } else { 0.0 }
+            }
+            if share > most {
+                most = share
+                best = bit
+            }
+        }
+        out.push(best)
+    }
+    out
+}
+
+/// Limbs a point of a garment may rest on: those that move it. What hangs from the trunk also meets
+/// both legs, but never an arm.
+priv fn rests(binds: Vec<Bind>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(binds.len())
+    for b in binds {
+        let bits = 0u32
+        for k in 0u64..4u64 {
+            if b.share[k] > 0.04 {
+                bits |= limb_of(b.bone[k])
+            }
+        }
+        if (bits & 1u32) != 0u32 && (bits & 6u32) == 0u32 {
+            bits |= 24u32
+        }
+        out.push(bits)
+    }
+    out
+}
+
+priv fn follow_all(record: Vec<f32>, binds: Vec<Bind>, points: Vec<math.Vec3>) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.with_capacity(points.len())
+    for i in 0u64..points.len() {
+        out.push(follow(record, binds[i], points[i]))
+    }
+    out
+}
+
+priv fn pull_in(record: Vec<f32>) -> math.Vec3 {
+    math.Vec3.new(record[264], record[265], record[266])
+}
+
+/// Air passing the body, capped so that falling and dashing do not turn clothes inside out.
+priv fn air_in(record: Vec<f32>, most: f32) -> math.Vec3 {
+    let fast = std.f32.max(std.f32.hypot(record[267], record[269]) / most, 1.0)
+    math.Vec3.new(record[267] / fast, std.f32.clamp(record[268], -1.2, 1.2), record[269] / fast)
+}
+
+/// Splits what the page hands over into the steps it holds.
+priv fn read_records(from: [f32]) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for i in 0u64..(from.len / dasp.anim.RECORD) {
+        let r: Vec<f32> = Vec.with_capacity(dasp.anim.RECORD)
+        for k in 0u64..dasp.anim.RECORD {
+            r.push(from[i * dasp.anim.RECORD + k])
+        }
+        out.push(r)
+    }
+    out
+}
+
+/// A character walking on the spot, for the creator. It really walks along an endless floor, and is
+/// drawn as if the floor moved instead.
+pub struct Walker {
+    pub rig: dasp.anim.Rig
+    /// One, once the recordings are complete.
+    pub body: Vec<dasp.anim.Animator> = []
+    pub speed: f32 = 0.0
+    priv at: f32 = 0.0
+    priv left_over: f32 = 0.0
+    priv records: Vec<f32> = []
+    priv steps: u32 = 0u32
+}
+
+pub fn Walker.update(mut w: Walker, want: f32, look: math.Vec3, dt: f32) {
+    w.records = []
+    w.steps = 0u32
+    w.left_over += std.f32.clamp(dt, 0.0, 0.1)
+    let floor = dasp.col.ShapeSet { shapes: [dasp.col.Shape { entity: dasp.EntityId.INVALID, collider: .Plane { normal: math.Vec3.Y, offset: 0.0 }, pos: math.Vec3.ZERO }] }
+    while w.left_over >= STEP && w.steps < MAX_STEPS {
+        let most = (if want > w.speed { 3.0 } else { 4.5 }) * STEP
+        w.speed += std.f32.clamp(want - w.speed, -most, most)
+        w.at -= w.speed * STEP
+        let m = dasp.anim.Motion { feet: math.Vec3.new(0.0, 0.0, w.at), velocity: math.Vec3.new(0.0, 0.0, -w.speed), look }
+        for i in 0u64..w.body.len() {
+            w.body[i].step(m, floor, STEP)
+            for value in w.body[i].record() {
+                w.records.push(value)
+            }
+        }
+        w.left_over -= STEP
+        w.steps += 1u32
+    }
+    w.left_over = std.f32.min(w.left_over, STEP)
+}
+
+/// How many steps ran, how far the frame is between the last two, and which part of each foot is held
+/// (0 none, 1 heel, 2 ball). Then where the character stands, its bones to draw, and one record per step.
+priv fn put_pose(mut p: Pen, mut out: [f32], body: dasp.anim.Animator, steps: u32, t: f32, records: Vec<f32>, from: math.Vec3) {
+    put(mut p, mut out, steps.to_f32())
+    put(mut p, mut out, t)
+    for side in 0u64..2u64 {
+        put(mut p, mut out, if body.held(side) is .Some(k) { k.to_f32() + 1.0 } else { 0.0 })
+    }
+    p.at += 4u64
+    let m = body.model(t)
+    m.w_axis = m.w_axis.sub(from.extend(0.0))
+    put_mat(mut p, mut out, m)
+    for value in body.bones(t) {
+        put(mut p, mut out, value)
+    }
+    for value in records {
+        put(mut p, mut out, value)
+    }
+}
+
+/// `joints` holds 3 floats per bone and `soles` 3 per point under the feet. Returns a handle, or 0.
+@export("rig_new")
+pub fn rig_new(joints: [f32], soles: [f32]) -> u64 {
+    let rig = dasp.anim.Rig { joints: read_points(joints), soles: read_points(soles) }
+    match std.hot.try_box_new(Walker { rig }) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+priv fn one(move a: Option<dasp.anim.Animator>) -> Vec<dasp.anim.Animator> {
+    match move a {
+        .Some(body) => [body]
+        .None => []
+    }
+}
+
+priv fn read_points(from: [f32]) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.with_capacity(from.len / 3u64)
+    for i in 0u64..(from.len / 3u64) {
+        out.push(math.Vec3.new(from[i * 3u64], from[i * 3u64 + 1u64], from[i * 3u64 + 2u64]))
+    }
+    out
+}
+
+/// Adds a recording: 0 standing, 1 walking, 2 running. `rot` holds 4 floats per bone and frame,
+/// `hips` 3 per frame, and `down` 4 per frame.
+@export("rig_clip")
+pub fn rig_clip(rig: u64, kind: u32, time: f32, speed: f32, rot: [f32], hips: [f32], down: [f32]) -> bool {
+    let turns: Vec<math.Quat> = Vec.with_capacity(rot.len / 4u64)
+    for i in 0u64..(rot.len / 4u64) {
+        turns.push(math.Quat.from_xyzw(rot[i * 4u64], rot[i * 4u64 + 1u64], rot[i * 4u64 + 2u64], rot[i * 4u64 + 3u64]).normalize_or_identity())
+    }
+    let grounded: Vec<bool> = Vec.with_capacity(down.len)
+    for i in 0u64..down.len {
+        grounded.push(down[i] > 0.5)
+    }
+    let clip = dasp.anim.Clip { time, speed, rot: turns, hips: read_points(hips), down: grounded }
+    std.hot.try_with_box_mut<Walker, bool>(rig) { w =>
+        match kind {
+            0u32 => { w.rig.idle = clip.clone() }
+            1u32 => { w.rig.walk = clip.clone() }
+            _ => { w.rig.run = clip.clone() }
+        }
+        true
+    } ?? false
+}
+
+/// Brings the skeleton to life at a size and a sole thickness. False when a recording is missing.
+@export("rig_stand")
+pub fn rig_stand(rig: u64, scale: f32, sole: f32) -> bool {
+    std.hot.try_with_box_mut<Walker, bool>(rig) { w =>
+        w.body = one(dasp.anim.Animator.new(w.rig.clone(), scale, sole))
+        w.speed = 0.0
+        w.left_over = 0.0
+        !w.body.is_empty()
+    } ?? false
+}
+
+/// Changes size and soles while it moves.
+@export("rig_size")
+pub fn rig_size(rig: u64, scale: f32, sole: f32) {
+    let _ = std.hot.try_with_box_mut<Walker, bool>(rig) { w =>
+        for i in 0u64..w.body.len() {
+            w.body[i].scale = std.f32.clamp(scale, 0.5, 2.0)
+            w.body[i].sole = sole
+        }
+        true
+    }
+}
+
+/// Walks on the spot for a display frame, looking along `look`. The layout is that of `put_pose`.
+@export("rig_walk")
+pub fn rig_walk(rig: u64, dt: f32, speed: f32, look_x: f32, look_y: f32, look_z: f32, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<Walker>(rig) else {
+        return 0u32
+    }
+    w.update(speed, math.Vec3.new(look_x, look_y, look_z), dt)
+    let p = Pen { at: 0u64 }
+    if !w.body.is_empty() {
+        // Where the feet are drawn: between the last two steps.
+        let behind = w.speed * STEP * (1.0 - w.left_over / STEP)
+        put_pose(mut p, mut out, w.body[0], w.steps, w.left_over / STEP, w.records, math.Vec3.new(0.0, 0.0, w.at + behind))
+    }
+    let _ = std.hot.try_box_put<Walker>(rig, w)
+    p.at.to_u32()
+}
+
+@export("rig_free")
+pub fn rig_free(rig: u64) {
+    let _ = std.hot.try_box_drop<Walker>(rig)
+}
+
+/// Gives the player of a game the skeleton of `rig`. The game then moves it, see `play_pose`.
+@export("play_body")
+pub fn play_body(game: u64, rig: u64, scale: f32, sole: f32) -> bool {
+    let made = std.hot.try_with_box<Walker, Option<dasp.anim.Animator>>(rig) { w => dasp.anim.Animator.new(w.rig.clone(), scale, sole) } ?? .None
+    std.hot.try_with_box_mut<Game, bool>(game) { g =>
+        g.body = one(made)
+        !g.body.is_empty()
+    } ?? false
+}
+
+/// The player's skeleton after `play_frame`, laid out as by `put_pose`. Nothing without `play_body`.
+@export("play_pose")
+pub fn play_pose(game: u64, mut out: [f32]) -> u32 {
+    let .Some(g) = std.hot.try_box_take<Game>(game) else {
+        return 0u32
+    }
+    let p = Pen { at: 0u64 }
+    if !g.body.is_empty() {
+        put_pose(mut p, mut out, g.body[0], g.steps, g.blend(), g.records, math.Vec3.ZERO)
+    }
+    let _ = std.hot.try_box_put<Game>(game, g)
+    p.at.to_u32()
+}

@@ -69,35 +69,75 @@ function readClothes(bytes) {
 const isHeld = (g, i) => g.tex ? g.verts[i * 6 + 5] > .5 : g.slot === 'bottom' ? g.verts[i * 6 + 5] < .006 : g.verts[i * 6 + 5] < .012 || g.verts[i * 6 + 3] < 0;
 const isMoving = g => g.moving ?? (g.slot === 'bottom' || g.slot === 'top' && g.name !== 'tank');
 
+/* A skeleton with its recordings, from rig_f.bin or rig_m.bin, which tools/characters/scripts/motion.py
+   writes. dasp/src/anim.blood moves it. A pose says how many steps ran, how far the frame is between the
+   last two, where the character stands, where its bones are, and one record per step for the clothes. */
+const BONES = 22, RECORD = 272, POSE_HEAD = 288;
+const readPose = f => ({ steps: f[0], blend: f[1], held: [f[2], f[3]], model: f.slice(8, 24), bones: f.slice(24, POSE_HEAD), records: f.slice(POSE_HEAD, POSE_HEAD + f[0] * RECORD) });
+/* The standing body, as if it had been posed `steps` times. */
+function still(steps = 1, sole = 0) {
+  const r = new Float32Array(RECORD); for (let b = 0; b < BONES; b++) r[b * 12] = r[b * 12 + 5] = r[b * 12 + 10] = 1;
+  r[265] = -9.81; r[270] = -.898 - sole; const records = new Float32Array(RECORD * steps); for (let i = 0; i < steps; i++) records.set(r, i * RECORD);
+  return { steps, blend: 1, held: [2, 2], model: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, .898 + sole, 0, 1]), bones: r.slice(0, BONES * 12), records };
+}
+class Rig {
+  constructor(wasm, bytes) {
+    this.wasm = wasm; const n = new Uint32Array(bytes, 0, 1)[0], base = 4 + n;
+    this.head = JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 4, n))); this.bytes = bytes; this.base = base;
+    const f32 = ([at, len]) => new Float32Array(bytes, base + at, len);
+    this.handle = lend(wasm, [f32(this.head.joints), f32(this.head.soles)], (...a) => wasm.rig_new(...a));
+    ['idle', 'walk', 'run'].forEach((name, kind) => {
+      const c = this.head.clips.find(c => c.name === name), rot = Float32Array.from(new Int16Array(bytes, base + c.rot[0], c.rot[1]), x => x / 32767), down = Float32Array.from(new Uint8Array(bytes, base + c.down[0], c.down[1]));
+      lend(wasm, [rot, f32(c.hips), down], (...a) => wasm.rig_clip(this.handle, kind, c.time, c.speed, ...a));
+    });
+    this.size = POSE_HEAD + 4 * RECORD; this.out = wasm.blood_alloc(this.size * 4, 16) >>> 0; this.stand(1, 0);
+  }
+  /* Which bones move each vertex: four bones and their shares, a byte each. What is not listed is hair, and follows the head. */
+  skin(name, count) {
+    const out = new Uint8Array(count * 8), [at, len] = this.head.skins[name] ?? [0, 0]; out.set(new Uint8Array(this.bytes, this.base + at, Math.min(len, out.length)));
+    for (let i = len; i < out.length; i += 8) { out[i] = 5; out[i + 4] = 255; } return out;
+  }
+  binds(name, count) { const s = this.skin(name, count), out = new Float32Array(s.length); for (let i = 0; i < s.length; i++) out[i] = i % 8 < 4 ? s[i] : s[i] / 255; return out; }
+  stand(scale, sole) { if (!this.wasm.rig_stand(this.handle, scale, sole)) throw Error('the skeleton could not be built'); this.pose = this.walk(1 / 60, 0); }
+  resize(scale, sole) { this.wasm.rig_size(this.handle, scale, sole); }
+  /* Walks on the spot, looking along `look`. */
+  walk(dt, speed, look = [0, 0, 0]) { const n = this.wasm.rig_walk(this.handle, dt, speed, ...look, this.out, this.size); return this.pose = readPose(new Float32Array(this.wasm.memory.buffer, this.out, n)); }
+  free() { this.wasm.rig_free(this.handle); this.wasm.blood_free(this.out, this.size * 4); }
+}
+/* Copies arrays into the simulation for the length of one call. */
+function lend(wasm, arrays, f) {
+  const at = arrays.map(a => { const p = wasm.blood_alloc(Math.max(a.byteLength, 4), 16) >>> 0; new Uint8Array(wasm.memory.buffer).set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), p); return p; });
+  const out = f(...at.flatMap((p, i) => [p, arrays[i].length])); at.forEach((p, i) => wasm.blood_free(p, Math.max(arrays[i].byteLength, 4))); return out;
+}
+
 /* The simulated part of an outfit. Works without a page. */
 class Drape {
-  constructor(wasm, clothes, names, { bare = false, tuck = false, shoes = true, fabrics = {} } = {}) {
+  constructor(wasm, clothes, names, { bare = false, tuck = false, shoes = true, fabrics = {}, rig = null, pose = null } = {}) {
     this.wasm = wasm;
-    const share = a => { const p = wasm.blood_alloc(a.byteLength, 16) >>> 0; new Uint8Array(wasm.memory.buffer).set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), p); return p; };
-    const lend = (arrays, f) => { const at = arrays.map(share), out = f(...at.flatMap((p, i) => [p, arrays[i].length])); at.forEach((p, i) => wasm.blood_free(p, arrays[i].byteLength)); return out; };
+    const binds = (name, n) => rig ? rig.binds(name, n) : new Float32Array(0);
     const moving = names.map(n => clothes.garments[n]).filter(isMoving), under = moving.find(g => g.slot === 'bottom');
     const room = tuck || !under ? 0 : { slim: .009, track: .009, jeans: .012, trousers: .012, wide: .014, skirt: .016, midi: .018, baggy: .030, cargo: .028 }[under.name] ?? .018;
     // Shoes are thicker than feet, and trousers fall over them.
     const skin = clothes.skin.slice();
     if (shoes) { const n = pointNormals(clothes.skin, 4, clothes.skinTris); for (let i = 0; i < skin.length / 4; i++) { const k = .017 * Math.min(1, Math.max(0, (-.70 - skin[i * 4 + 1]) / .08)); for (let j = 0; j < 3; j++) skin[i * 4 + j] += n[i * 3 + j] * k; } }
-    this.handle = lend([skin, clothes.skinTris], (...a) => wasm.look_new(...a, room, -.898 - (shoes ? clothes.sole : 0)));
+    this.handle = lend(wasm, [skin, clothes.skinTris, binds('shape', skin.length / 4)], (...a) => wasm.look_new(...a, room)); this.sole = shoes ? clothes.sole : 0;
     if (!this.handle) throw Error('the body could not be built');
     this.pieces = [];
     let at = 8;
     for (const g of moving) {
       const v = new Float32Array(g.n * 7);
       for (let i = 0; i < g.n; i++) { v.set(g.verts.subarray(i * 6, i * 6 + 3), i * 7); v[i * 7 + 3] = +isHeld(g, i); v.set(g.drape.subarray(i * 3, i * 3 + 3), i * 7 + 4); }
-      if (!lend([v, g.tris], (...a) => wasm.look_wear(this.handle, ...a, fabrics[g.name] ?? g.fabric, +(g.slot === 'top'), +tuck, +bare))) throw Error(`${g.name} could not be put on`);
+      if (!lend(wasm, [v, g.tris, binds(g.name, g.n)], (...a) => wasm.look_wear(this.handle, ...a, fabrics[g.name] ?? g.fabric, +(g.slot === 'top'), +tuck, +bare))) throw Error(`${g.name} could not be put on`);
       this.pieces.push({ g, at, n: g.n }); at += g.n * 8;
     }
     this.size = wasm.look_size(this.handle);
     this.most = Math.max(3, ...moving.map(g => g.tris.length));
     this.out = wasm.blood_alloc(this.size * 4, 16) >>> 0; this.idx = wasm.blood_alloc(this.most * 4, 16) >>> 0;
     // Each garment was baked alone. Layers push each other a little, which is over before anyone looks.
-    if (!bare && (moving.length > 1 || tuck)) for (let i = 0; i < 20; i++) this.step(1 / 60, 0);
+    if (!bare && (moving.length > 1 || tuck)) { const p = pose?.steps ? { ...pose, records: pose.records.slice(-RECORD) } : still(1, this.sole); for (let i = 0; i < 20; i++) this.step(p); }
   }
-  step(dt, gait, wind = [0, 0, 0]) {
-    this.wasm.look_frame(this.handle, dt, gait, ...wind, this.out, this.size);
+  step(pose = still(1, this.sole), wind = [0, 0, 0]) {
+    lend(this.wasm, [pose.records], (...a) => this.wasm.look_frame(this.handle, ...a, pose.blend, ...wind, this.out, this.size));
     return this.f = new Float32Array(this.wasm.memory.buffer, this.out, this.size).slice();
   }
   triangles(k, open) { const n = this.wasm.look_indices(this.handle, k, +open, this.idx, this.most); return new Uint32Array(this.wasm.memory.buffer, this.idx, n).slice(); }
@@ -107,22 +147,24 @@ class Drape {
 }
 
 // --- Drawing -------------------------------------------------------------------------------------
-/* `mode` is 0 for the body, 1 for something that follows the limbs, 2 for simulated cloth, and 3 for hair.
-   The swing is that of swing_body() in play/src/look.blood. */
-const VS = `
+/* `mode` is 0 for the body, 1 for something that follows the bones, 2 for simulated cloth, and 3 for hair.
+   SKIN is shared with the shaders of index.html. A bone is three rows of a matrix. */
+const SKIN = `
+layout(location=7) in uvec4 boneAt; layout(location=8) in vec4 boneShare; uniform vec4 bones[${BONES * 3}];
+void follow(inout vec3 p, inout vec3 m) {
+  vec4 a = vec4(0), b = vec4(0), c = vec4(0);
+  for (int i = 0; i < 4; i++) { int k = int(boneAt[i]) * 3; a += bones[k] * boneShare[i]; b += bones[k + 1] * boneShare[i]; c += bones[k + 2] * boneShare[i]; }
+  vec4 q = vec4(p, 1.); p = vec3(dot(a, q), dot(b, q), dot(c, q)); m = vec3(dot(a.xyz, m), dot(b.xyz, m), dot(c.xyz, m));
+}`;
+const VS = SKIN + `
 layout(location=0) in vec3 pos; layout(location=1) in vec3 nrm; layout(location=2) in vec4 pigment; layout(location=3) in float arm;
 layout(location=4) in vec3 rest; layout(location=5) in vec3 info; layout(location=6) in vec2 state;
-uniform mat4 vp, model, lightVp; uniform vec3 eye; uniform float gait, pull, behind; uniform vec3 drift; uniform int mode, cut; out vec2 uv;
+uniform mat4 vp, model, lightVp; uniform vec3 eye; uniform float pull, behind; uniform vec3 drift; uniform int mode, cut; out vec2 uv;
 out vec3 world, n, home, facts; out vec4 lit, dye; out vec2 wear;
-void turn(inout vec3 p, inout vec3 m, vec2 at, float a) { mat2 r = mat2(cos(a), sin(a), -sin(a), cos(a)); p.yz = r * (p.yz - at) + at; m.yz = r * m.yz; }
 void main() {
   vec3 p = pos, m = nrm;
-  if (mode < 2) {
-    float leg = (1. - smoothstep(-.23, .03, p.y)) * (1. - arm), foot = (1. - smoothstep(-.85, -.76, p.y + .6 * min(p.z, 0.))) * (1. - arm);
-    float a = clamp(p.x / .03, -1., 1.) * gait * .51;
-    turn(p, m, vec2(-.80, .035), -a * foot); turn(p, m, vec2(-.035, .035), a * leg); turn(p, m, vec2(.48, .05), -a * .6 * arm);
-    if (mode == 0) p += drift * pigment.a;
-  }
+  if (mode != 2) follow(p, m);
+  if (mode == 0) p += drift * pigment.a;
   if (mode == 3) p += drift * info.z;
   p -= normalize(m + 1e-6) * pull * smoothstep(-.06, .04, rest.y);   // A waistband under a loose top.
   vec4 w = model * vec4(p, 1.); world = w.xyz; n = mat3(model) * m; home = mode == 2 ? rest : pos; if (cut >= 30 || mode == 3) uv = vec2(info.x, 1. - info.y); facts = info; wear = state; dye = pigment;
@@ -263,7 +305,7 @@ const bright = hex => [1, 3, 5].map(i => Math.pow(parseInt(hex.slice(i, i + 2), 
 class Stage {
   /* `head` holds the page's shared shader code, and must define shade_look(). `get` fetches a file. */
   constructor(gl, wasm, head, get) {
-    this.gl = gl; this.wasm = wasm; this.get = get; this.files = {}; this.pictures = {};
+    this.gl = gl; this.wasm = wasm; this.get = get; this.files = {}; this.pictures = {}; this.rigs = {};
     this.solid = this.program(`#version 300 es\nprecision highp float; precision highp int;` + VS, head + FABRIC);
     this.depth = this.program(`#version 300 es\nprecision highp float; precision highp int;` + VS, `#version 300 es\nprecision highp float; precision highp int; in vec3 home, facts; in vec2 wear, uv; in vec4 dye; uniform sampler2D skin; uniform float tuck, hairEnd; uniform int mode, cut; void main() { if (mode == 3 && texture(skin, uv).a < .42 || mode == 0 && dye.a > .003 && home.y < hairEnd || mode == 2 && (wear.y > .11 || home.y < tuck && (cut >= 30 ? abs(home.x) < .205 : facts.x < .5))) discard; }`);
   }
@@ -280,11 +322,12 @@ class Stage {
   }
   file(name) { return this.files[name] ??= this.get(name).catch(e => { delete this.files[name]; throw e; }); }
   async load(character) {
-    const c = clean(character), [actor, clothes] = await Promise.all([this.file(`${c.body}.bin`), this.file(`clothes_${c.body}.bin`)]);
+    const c = clean(character), [actor, clothes, bones] = await Promise.all([this.file(`${c.body}.bin`), this.file(`clothes_${c.body}.bin`), this.file(`rig_${c.body}.bin`)]);
+    const rig = this.rigs[c.body] ??= new Rig(this.wasm, bones);
     const donor = GROOMS[c.hair] && GROOMS[c.hair] !== c.body ? await this.file(`${GROOMS[c.hair]}.bin`) : null;
     const worn = readClothes(clothes), names = wornBy(c).map(n => worn.garments[n]?.tex).filter(Boolean);
     const pictures = Object.fromEntries((await Promise.all(names.map(n => Promise.all([n, ...n.startsWith('hair') ? [] : [n + '_n']].map(async f => [f, await this.picture(f)]))))).flat());
-    return new Hero(this, c, donor ? regroom(actor, donor, c.body) : actor, worn, pictures);
+    return new Hero(this, c, donor ? regroom(actor, donor, c.body) : actor, worn, pictures, rig);
   }
   /* A texture from play/web/tex, kept for the next character. */
   picture(name) {
@@ -323,30 +366,31 @@ function regroom(actor, donor, to) {
 }
 /* One dressed character, ready to be moved and drawn. */
 class Hero {
-  constructor(stage, c, actor, clothes, pictures = {}) {
-    this.stage = stage; this.c = c; this.groomed = !!GROOMS[c.hair]; this.clothes = clothes; this.buffers = []; this.arrays = [];
+  constructor(stage, c, actor, clothes, pictures, rig) {
+    this.stage = stage; this.rig = rig; this.c = c; this.groomed = !!GROOMS[c.hair]; this.clothes = clothes; this.buffers = []; this.arrays = [];
     const gl = stage.gl, names = wornBy(c);
     this.sole = c.shoes === 'bare' ? 0 : clothes.sole;
-    this.drape = new Drape(stage.wasm, clothes, names, { tuck: tucked(c), shoes: c.shoes !== 'bare' });
+    rig.resize(c.height, this.sole);
+    this.drape = new Drape(stage.wasm, clothes, names, { tuck: tucked(c), shoes: c.shoes !== 'bare', rig, pose: this.pose = rig.pose });
     const [nv, k] = new Uint32Array(actor, 0, 2), plain = new Uint8Array(actor, 8, nv * 28), tris = new Uint32Array(actor, 8 + nv * 28, k), arms = new Float32Array(nv);
     for (let i = 0; i < clothes.count; i++) arms[i] = clothes.arms[i] / 255;
     this.plain = plain; const heights = new Float32Array(plain.slice().buffer); this.plainY = i => heights[i * 7 + 1];
     this.tris = tris; this.drift = i => plain[i * 28 + 27];
     this.body = this.array(); this.skin = this.data(nv * 28); this.point(0, 3, 28, 0); this.point(1, 3, 28, 12);
     gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 28, 24);
-    this.data(arms); this.point(3, 1, 4, 0); this.bodyIndex = this.data(4, gl.ELEMENT_ARRAY_BUFFER, gl.DYNAMIC_DRAW); this.cover();
+    this.data(arms); this.point(3, 1, 4, 0); this.bind('body', nv); this.bodyIndex = this.data(4, gl.ELEMENT_ARRAY_BUFFER, gl.DYNAMIC_DRAW); this.cover();
     // --- Clothes.
     this.parts = names.map(name => {
       const g = clothes.garments[name], piece = this.drape.pieces.findIndex(p => p.g === g), vao = this.array(), part = { g, piece, vao, n: g.tris.length, cut: CUTS[name] ?? 0, look: pictures[g.tex], creases: pictures[g.tex + '_n'] };
       const fixed = this.data(g.verts); this.point(4, 3, 24, 0); this.point(5, 3, 24, 12);
-      if (piece < 0) { gl.bindBuffer(gl.ARRAY_BUFFER, fixed); this.point(0, 3, 24, 0); this.data(pointNormals(g.verts, 6, g.tris)); this.point(1, 3, 12, 0); if (g.tex && g.slot === 'top') { gl.bindBuffer(gl.ARRAY_BUFFER, fixed); this.point(3, 1, 24, 20); } }
+      if (piece < 0) { gl.bindBuffer(gl.ARRAY_BUFFER, fixed); this.point(0, 3, 24, 0); this.data(pointNormals(g.verts, 6, g.tris)); this.point(1, 3, 12, 0); if (g.tex && g.slot === 'top') { gl.bindBuffer(gl.ARRAY_BUFFER, fixed); this.point(3, 1, 24, 20); } this.bind(name, g.n); }
       else { part.stream = this.data(g.n * 32, gl.ARRAY_BUFFER, gl.DYNAMIC_DRAW); this.point(0, 3, 32, 0); this.point(1, 3, 32, 12); this.point(6, 2, 32, 24); }
       part.ib = this.data(g.tris, gl.ELEMENT_ARRAY_BUFFER, piece < 0 ? gl.STATIC_DRAW : gl.DYNAMIC_DRAW);
       return part;
     });
     gl.bindVertexArray(null);
-    this.paint(c); this.gait = this.rise = this.torn = 0; this.version = 0;
-    this.freshen(); for (let i = 0; i < 6; i++) this.step(1 / 60, 0);
+    this.paint(c); this.torn = 0; this.version = 0;
+    this.freshen(); const p = rig.pose.steps ? { ...rig.pose, records: rig.pose.records.slice(-RECORD) } : still(1, this.sole); for (let i = 0; i < 6; i++) this.step(p);
   }
   /* Changes colors and prints only. Below `count` are skin, eyes, and lips; hair is what drifts, and brows follow it. */
   paint(c) {
@@ -369,6 +413,8 @@ class Hero {
   }
   array() { const v = this.stage.gl.createVertexArray(); this.stage.gl.bindVertexArray(v); this.arrays.push(v); return v; }
   data(d, target = this.stage.gl.ARRAY_BUFFER, usage = this.stage.gl.STATIC_DRAW) { const gl = this.stage.gl, b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, d, usage); this.buffers.push(b); return b; }
+  /* Which bones move the vertices of the array at hand. */
+  bind(name, count) { const gl = this.stage.gl; this.data(this.rig.skin(name, count)); gl.enableVertexAttribArray(7); gl.vertexAttribIPointer(7, 4, gl.UNSIGNED_BYTE, 8, 0); gl.enableVertexAttribArray(8); gl.vertexAttribPointer(8, 4, gl.UNSIGNED_BYTE, true, 8, 4); }
   point(at, size, stride, offset) { const gl = this.stage.gl; gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at, size, gl.FLOAT, false, stride, offset); }
   /* Skin that clothes cover for good is left out, so it can never show through. A tear brings it back. */
   cover() {
@@ -379,8 +425,9 @@ class Hero {
     for (let i = 0; i < t.length; i += 3) if (!(open(t[i]) & open(t[i + 1]) & open(t[i + 2])) && (this.groomed || !(this.drift(t[i]) + this.drift(t[i + 1]) + this.drift(t[i + 2])))) keep.push(t[i], t[i + 1], t[i + 2]);
     this.bodyCount = keep.length; gl.bindVertexArray(this.body); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.bodyIndex); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(keep), gl.DYNAMIC_DRAW); gl.bindVertexArray(null);
   }
-  step(dt, gait, wind) {
-    const gl = this.stage.gl, f = this.drape.step(dt, gait, wind); [this.gait, this.rise] = f;
+  /* `pose` comes from the rig, or from the game. The clothes make the same steps, so they fit the body as it is drawn. */
+  step(pose, wind) {
+    const gl = this.stage.gl, f = this.drape.step(this.pose = pose, wind);
     const torn = f[2] > 0, changed = f[3] !== this.version; this.version = f[3];
     for (const p of this.parts) if (p.piece >= 0) {
       const s = this.drape.pieces[p.piece]; gl.bindBuffer(gl.ARRAY_BUFFER, p.stream); gl.bufferSubData(gl.ARRAY_BUFFER, 0, f, s.at, s.n * 8);
@@ -397,8 +444,8 @@ class Hero {
     gl.useProgram(p); gl.uniformMatrix4fv(u.vp, false, view.vp); gl.uniformMatrix4fv(u.model, false, view.model);
     if (u.lightVp) gl.uniformMatrix4fv(u.lightVp, false, view.lightVp ?? view.vp);
     if (u.eye) { gl.uniform3fv(u.eye, view.eye); gl.uniform3fv(u.accent, linear(c.accent)); gl.uniform1i(u.art, ['plain', 'stripes', 'band', 'sun'].indexOf(c.print)); gl.uniform1f(u.sheer, 0); }
-    gl.uniform3fv(u.drift, view.drift ?? [0, 0, 0]); gl.uniform1f(u.gait, this.gait); gl.uniform1f(u.hairEnd, -9); if (u.skin) { gl.uniform1i(u.skin, 6); gl.uniform1i(u.creases, 7); }
-    gl.disable(gl.CULL_FACE); gl.vertexAttrib2f(6, 0, 0); gl.vertexAttrib1f(3, 0); gl.vertexAttrib4f(2, 0, 0, 0, 0); gl.vertexAttrib3f(4, 0, -9, 0);
+    gl.uniform3fv(u.drift, view.drift ?? [0, 0, 0]); gl.uniform4fv(u['bones[0]'], this.pose.bones); gl.uniform1f(u.hairEnd, -9); if (u.skin) { gl.uniform1i(u.skin, 6); gl.uniform1i(u.creases, 7); }
+    gl.disable(gl.CULL_FACE); gl.vertexAttribI4ui(7, 0, 0, 0, 0); gl.vertexAttrib2f(6, 0, 0); gl.vertexAttrib1f(3, 0); gl.vertexAttrib4f(2, 0, 0, 0, 0); gl.vertexAttrib3f(4, 0, -9, 0);
     gl.uniform1i(u.mode, 0); gl.uniform1f(u.pull, 0); if (u.behind) gl.uniform1f(u.behind, isSkirt(c) ? .115 : over ? .085 : 0); gl.uniform1f(u.tuck, -9); gl.uniform1i(u.cut, 0);
     gl.bindVertexArray(this.body); gl.drawElements(gl.TRIANGLES, this.bodyCount, gl.UNSIGNED_INT, 0);
     for (const part of this.parts) {
@@ -417,7 +464,7 @@ class Hero {
     const part = this.parts.find(p => p.g.slot === 'legs'); if (!part) return;
     const gl = this.stage.gl, { p, u } = this.stage.solid;
     gl.useProgram(p); gl.uniformMatrix4fv(u.vp, false, view.vp); gl.uniformMatrix4fv(u.model, false, view.model); gl.uniformMatrix4fv(u.lightVp, false, view.lightVp ?? view.vp); gl.uniform3fv(u.eye, view.eye);
-    gl.uniform1i(u.mode, 1); gl.uniform1i(u.cut, 0); gl.uniform1f(u.behind, isSkirt(this.c) ? .112 : this.c.top !== 'shirt' && !tucked(this.c) ? .082 : 0); gl.uniform1f(u.gait, this.gait); gl.uniform1f(u.pull, 0); gl.uniform1f(u.tuck, -.05); gl.uniform1f(u.sheer, this.c.legs === 'sheer' ? .52 : .90); gl.uniform3fv(u.tint, part.color); gl.vertexAttrib1f(3, 0);
+    gl.uniform1i(u.mode, 1); gl.uniform1i(u.cut, 0); gl.uniform1f(u.behind, isSkirt(this.c) ? .112 : this.c.top !== 'shirt' && !tucked(this.c) ? .082 : 0); gl.uniform4fv(u['bones[0]'], this.pose.bones); gl.uniform1f(u.pull, 0); gl.uniform1f(u.tuck, -.05); gl.uniform1f(u.sheer, this.c.legs === 'sheer' ? .52 : .90); gl.uniform3fv(u.tint, part.color); gl.vertexAttrib1f(3, 0);
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.enable(gl.CULL_FACE); gl.depthMask(false);
     gl.bindVertexArray(part.vao); gl.drawElements(gl.TRIANGLES, part.n, gl.UNSIGNED_INT, 0);
     gl.depthMask(true); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND); gl.uniform1f(u.sheer, 0); gl.bindVertexArray(null);
@@ -433,6 +480,6 @@ const Roster = {
 };
 const toLink = c => encodeURIComponent(JSON.stringify(clean(c)));
 const fromLink = s => { try { return s ? clean(JSON.parse(decodeURIComponent(s))) : null; } catch { return null; } };
-const api = { SLOTS, COLORS, PRESETS, clean, isSkirt, canRip, canPrint, canTuck, canTights, tucked, wornBy, readClothes, isMoving, Drape, Stage, Roster, toLink, fromLink };
+const api = { SLOTS, COLORS, PRESETS, clean, isSkirt, canRip, canPrint, canTuck, canTights, tucked, wornBy, readClothes, isMoving, still, readPose, RECORD, POSE_HEAD, lend, SKIN, Rig, Drape, Stage, Roster, toLink, fromLink };
 if (typeof module !== 'undefined') module.exports = api; else root.DaspLook = api;
 })(this);

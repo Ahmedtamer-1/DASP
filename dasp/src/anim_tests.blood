@@ -1,0 +1,208 @@
+/// Tests for the skeleton: planted feet stay put, legs keep their length, and the body reacts.
+namespace dasp.anim
+
+priv const DT: f32 = 0.016_666_668
+
+/// A rig with made-up recordings: legs swing like scissors, and each foot is down half the time.
+priv fn rig() -> Rig {
+    let joints: Vec<math.Vec3> = [
+        v3(0.0, 0.15, 0.04), v3(0.0, 0.23, 0.05), v3(0.0, 0.32, 0.05), v3(0.0, 0.44, 0.06), v3(0.0, 0.56, 0.07), v3(0.0, 0.63, 0.05)
+        v3(-0.05, 0.54, 0.07), v3(-0.16, 0.51, 0.07), v3(-0.20, 0.29, 0.07), v3(-0.25, 0.04, 0.02)
+        v3(0.05, 0.54, 0.07), v3(0.16, 0.51, 0.07), v3(0.20, 0.29, 0.07), v3(0.25, 0.04, 0.02)
+        v3(-0.10, 0.10, 0.05), v3(-0.13, -0.36, 0.04), v3(-0.16, -0.80, 0.03), v3(-0.16, -0.89, -0.10)
+        v3(0.10, 0.10, 0.05), v3(0.13, -0.36, 0.04), v3(0.16, -0.80, 0.03), v3(0.16, -0.89, -0.10)
+    ]
+    let soles: Vec<math.Vec3> = [
+        v3(-0.16, FLOOR, 0.06), v3(-0.16, FLOOR, -0.10), v3(-0.16, FLOOR, -0.15)
+        v3(0.16, FLOOR, 0.06), v3(0.16, FLOOR, -0.10), v3(0.16, FLOOR, -0.15)
+    ]
+    Rig { joints, soles, idle: gait(0.2, 0.0, 0.0), walk: gait(1.1, 1.5, 0.42), run: gait(0.74, 3.7, 0.55) }
+}
+
+priv fn gait(time: f32, speed: f32, swing: f32) -> Clip {
+    let c = Clip { time, speed }
+    for f in 0u32..33u32 {
+        let t = f.to_f32() / 32.0
+        let a = std.f32.cos(t * std.f32.TAU) * swing
+        let lift = std.f32.sin(t * std.f32.TAU)
+        for b in 0u64..BONES {
+            let bend: f32 = match b {
+                14u64 => a
+                18u64 => -a
+                15u64 => -0.10 - std.f32.max(-lift, 0.0) * swing * 1.6
+                19u64 => -0.10 - std.f32.max(lift, 0.0) * swing * 1.6
+                16u64 => 0.10 - a
+                20u64 => 0.10 + a
+                _ => 0.0
+            }
+            c.rot.push(rx(bend))
+        }
+        c.hips.push(v3(0.0, -0.02 - 0.02 * swing, 0.0))
+        for down in [t < 0.5 || t > 0.98, t < 0.5 || t > 0.98, t >= 0.48 || t < 0.02, t >= 0.48 || t < 0.02] {
+            c.down.push(down || speed == 0.0)
+        }
+    }
+    c
+}
+
+priv fn stand() -> Animator {
+    let .Some(a) = Animator.new(rig(), 1.0, 0.0) else {
+        assert false
+        return Animator { rig: rig(), feet: [], hands: [] }
+    }
+    a
+}
+
+priv fn world(boxes: Vec<dasp.col.Shape>) -> dasp.col.ShapeSet {
+    let shapes: Vec<dasp.col.Shape> = [dasp.col.Shape { entity: dasp.EntityId.INVALID, collider: .Plane { normal: math.Vec3.Y, offset: 0.0 }, pos: math.Vec3.ZERO }]
+    for b in boxes {
+        shapes.push(b.clone())
+    }
+    dasp.col.ShapeSet { shapes }
+}
+
+priv fn block(pos: math.Vec3, half_extents: math.Vec3) -> dasp.col.Shape {
+    dasp.col.Shape { entity: dasp.EntityId.INVALID, collider: .Box { half_extents }, pos }
+}
+
+/// How far held feet moved over the ground, at worst per step, while a mover follows `input`.
+priv fn worst_slide(mut a: Animator, mut m: dasp.loco.Mover, set: dasp.col.ShapeSet, input: dasp.InputState, frames: u32) -> f32 {
+    let worst: f32 = 0.0
+    for _i in 0u32..frames {
+        let was = [a.held(0u64), a.held(1u64)]
+        let at = [a.sole_at(0u64, 0u64), a.sole_at(0u64, 1u64), a.sole_at(1u64, 0u64), a.sole_at(1u64, 1u64)]
+        m.step(set, dasp.EntityId.INVALID, input, math.Vec3.NEG_Z, DT)
+        a.step(Motion.of(m, math.Vec3.ZERO), set, DT)
+        for s in 0u64..2u64 {
+            if was[s] is .Some(k) {
+                if a.held(s) == was[s] {
+                    worst = std.f32.max(worst, a.sole_at(s, k).sub(m.ground_velocity.scale(DT)).distance(at[s * 2u64 + k]))
+                }
+            }
+        }
+        for b in 0u64..BONES {
+            assert a.joint(b).is_finite()
+        }
+    }
+    worst
+}
+
+test "planted feet do not slide while walking, running, and sprinting" {
+    let set = world([])
+    let a = stand()
+    let m = dasp.loco.Mover.new(math.Vec3.ZERO, dasp.loco.MoveConfig {})
+    assert worst_slide(mut a, mut m, set, dasp.InputState {}, 30u32) < 0.004
+    assert worst_slide(mut a, mut m, set, dasp.InputState { move_z: 0.4 }, 150u32) < 0.004
+    assert worst_slide(mut a, mut m, set, dasp.InputState { move_z: 1.0 }, 150u32) < 0.004
+    assert worst_slide(mut a, mut m, set, dasp.InputState { move_z: 1.0, sprint: true }, 150u32) < 0.004
+    // Stopping and turning as well.
+    assert worst_slide(mut a, mut m, set, dasp.InputState { move_x: 1.0 }, 60u32) < 0.004
+    assert worst_slide(mut a, mut m, set, dasp.InputState {}, 90u32) < 0.004
+}
+
+test "a stopped character ends up on both feet, side by side" {
+    let set = world([])
+    let a = stand()
+    let m = dasp.loco.Mover.new(math.Vec3.ZERO, dasp.loco.MoveConfig {})
+    let _ = worst_slide(mut a, mut m, set, dasp.InputState { move_z: 1.0 }, 100u32)
+    let _ = worst_slide(mut a, mut m, set, dasp.InputState {}, 150u32)
+    for s in 0u64..2u64 {
+        assert a.held(s).is_some()
+        assert std.f32.abs(a.sole_at(s, 1u64).y) < 0.01
+        assert std.f32.abs(a.sole_at(s, 1u64).z - m.feet.z + 0.10) < 0.12
+    }
+}
+
+test "feet stand on the stairs and slopes below them" {
+    let steps: Vec<dasp.col.Shape> = []
+    for i in 0u32..8u32 {
+        let h = 0.18 * (i + 1u32).to_f32()
+        steps.push(block(v3(0.0, h * 0.5, -2.0 - 0.32 * i.to_f32()), v3(2.0, h * 0.5, 0.16)))
+    }
+    let set = world(steps)
+    let a = stand()
+    let m = dasp.loco.Mover.new(math.Vec3.ZERO, dasp.loco.MoveConfig {})
+    let seen = 0u32
+    for _i in 0u32..160u32 {
+        m.step(set, dasp.EntityId.INVALID, dasp.InputState { move_z: 0.4 }, math.Vec3.NEG_Z, DT)
+        a.step(Motion.of(m, math.Vec3.ZERO), set, DT)
+        for s in 0u64..2u64 {
+            let ball = a.sole_at(s, 1u64)
+            if a.held(s) is .Some(1u64) && ball.z < -2.0 && ball.z > -4.2 {
+                // On top of one of the steps, neither inside nor above it.
+                let level = ball.y / 0.18
+                assert std.f32.abs(level - std.f32.round(level)) < 0.12
+                seen += 1u32
+            }
+        }
+    }
+    assert seen > 20u32
+
+    let ramp_shape = block(v3(0.0, 0.0, -6.0), v3(3.0, 0.5, 6.0))
+    ramp_shape.rot = math.Quat.from_rotation_x(0.3)
+    let hill = world([ramp_shape])
+    let b = stand()
+    let n = dasp.loco.Mover.new(v3(0.0, 1.6, -7.0), dasp.loco.MoveConfig {})
+    let _ = worst_slide(mut b, mut n, hill, dasp.InputState { move_z: 0.5 }, 60u32)
+    let _ = worst_slide(mut b, mut n, hill, dasp.InputState {}, 90u32)
+    // Both soles lie along the slope.
+    for s in 0u64..2u64 {
+        let rise = b.sole_at(s, 1u64).y - b.sole_at(s, 0u64).y
+        assert rise > 0.03
+    }
+}
+
+test "legs and arms keep their length whatever the body does" {
+    let set = world([block(v3(0.0, 1.0, -9.0), v3(3.0, 1.0, 2.0))])
+    let a = stand()
+    let m = dasp.loco.Mover.new(math.Vec3.ZERO, dasp.loco.MoveConfig {})
+    let climbed = false
+    for i in 0u32..330u32 {
+        let input = dasp.InputState { move_z: 1.0, sprint: i < 60u32, jump: i % 70u32 > 50u32, crouch: i > 60u32 && i < 100u32 }
+        m.step(set, dasp.EntityId.INVALID, input, math.Vec3.NEG_Z, DT)
+        a.step(Motion.of(m, v3(0.4, 0.2, -1.0)), set, DT)
+        climbed = climbed || m.events.mantled
+        for bone in [7u64, 8u64, 11u64, 12u64, 14u64, 15u64, 18u64, 19u64] {
+            let rest = a.rig.joints[bone].distance(a.rig.joints[bone + 1u64])
+            assert std.f32.abs(a.joint(bone).distance(a.joint(bone + 1u64)) - rest) < 0.01
+        }
+    }
+    assert climbed
+}
+
+test "a hard landing bends the knees more than a soft one" {
+    let set = world([])
+    let lowest: Vec<f32> = []
+    for height in [0.3f32, 4.0] {
+        let a = stand()
+        let m = dasp.loco.Mover.new(v3(0.0, height, 0.0), dasp.loco.MoveConfig {})
+        let low = std.f32.INFINITY
+        for _i in 0u32..140u32 {
+            m.step(set, dasp.EntityId.INVALID, dasp.InputState {}, math.Vec3.NEG_Z, DT)
+            a.step(Motion.of(m, math.Vec3.ZERO), set, DT)
+            if m.grounded() {
+                low = std.f32.min(low, a.joint(0u64).y)
+            }
+        }
+        lowest.push(low)
+        // And stands up again.
+        assert a.joint(0u64).y > 0.95
+    }
+    assert lowest[0] - lowest[1] > 0.10
+}
+
+test "hands come up before a wall and the head follows the eyes" {
+    let set = world([block(v3(0.0, 2.0, -4.0), v3(4.0, 2.0, 0.5))])
+    let a = stand()
+    let m = dasp.loco.Mover.new(math.Vec3.ZERO, dasp.loco.MoveConfig {})
+    let _ = worst_slide(mut a, mut m, set, dasp.InputState { move_z: 1.0 }, 60u32)
+    let highest: f32 = 0.0
+    for _i in 0u32..60u32 {
+        m.step(set, dasp.EntityId.INVALID, dasp.InputState { move_z: 1.0 }, math.Vec3.NEG_Z, DT)
+        a.step(Motion.of(m, v3(1.0, 0.0, -1.0)), set, DT)
+        highest = std.f32.max(highest, a.joint(9u64).y)
+        assert a.joint(9u64).z > -3.52
+    }
+    assert highest > 1.15
+    assert a.now.turn[HEAD].mul_vec3(math.Vec3.NEG_Z).x > 0.3
+}

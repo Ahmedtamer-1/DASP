@@ -76,7 +76,8 @@ const TABS = [
   ['Bottom', [['bottom', 'Bottom'], ['bottomColor', 'Color'], ['rips', 'Knees', canRip], ['legs', 'Tights', canTights]]],
   ['Shoes', [['shoes', 'Shoes'], ['shoesColor', 'Color', c => c.shoes !== 'bare'], ['walk', 'Movement'], ['frame', 'View']]],
 ];
-const EXTRA = { walk: [['0', 'Stand'], ['1', 'Walk']], frame: [['0', 'Whole'], ['1', 'Top half'], ['2', 'Face'], ['3', 'Shoes']] };
+const PACES = [0, 1.45, 3.8, 6.8];
+const EXTRA = { walk: [['0', 'Stand'], ['1', 'Walk'], ['2', 'Run'], ['3', 'Sprint']], frame: [['0', 'Whole'], ['1', 'Top half'], ['2', 'Face'], ['3', 'Shoes']] };
 const VIEWS = [[-.10, 4.25], [.36, 2.1], [.72, 1.05], [-.72, 1.35]];   // Height looked at, and distance.
 const free = { walk: '0', frame: '0' };
 let saved = Roster.read(), current = fromLink(location.hash.slice(1)) ?? Roster.playing() ?? clean(PRESETS[0]), hero = null, stage = null, asked = 0, note = 0;
@@ -106,7 +107,7 @@ const say = text => { $('read').textContent = text; clearTimeout(note); if (text
 const SHAPES = ['body', 'hair', 'top', 'tuck', 'bottom', 'rips', 'legs', 'shoes'];
 async function change(next) {
   next = clean(next); current = next; show(); history.replaceState(null, '', '#' + toLink(next));
-  if (hero && SHAPES.every(k => hero.c[k] === next[k])) { asked++; hero.paint(next); return; }
+  if (hero && SHAPES.every(k => hero.c[k] === next[k])) { asked++; hero.paint(next); hero.rig.resize(next.height, hero.sole); return; }
   const mine = ++asked;
   try {
     const h = await stage.load(next);
@@ -184,7 +185,7 @@ const box = (w, h, near, far) => new Float32Array([1 / w, 0, 0, 0, 0, 1 / h, 0, 
 // Shadow lookups use -1..1 depth, so this one is stretched already.
 const stretch = m => { const o = m.slice(); for (let c = 0; c < 4; c++) o[c * 4 + 2] = 2 * m[c * 4 + 2] - m[c * 4 + 3]; return o; };
 const LIGHT = unit([-.50, .80, -.75]), lightFlat = mul(box(1.15, 1.15, .5, 6), look(LIGHT.map(x => x * 3), [0, -.05, 0]));
-const SHADE = 2048; let depth, ground, floor, last = 0, walk = 0, stride = 0, frames = 0;
+const SHADE = 2048; let depth, ground, floor, last = 0, frames = 0;
 function begin() {
   const map = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, map); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, SHADE, SHADE);
   for (const [k, v] of [[gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE], [gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL], [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
@@ -194,18 +195,19 @@ function begin() {
 function frame(now) {
   requestAnimationFrame(frame);
   const dt = Math.min(.05, (now - last) / 1000 || .016); last = now; if (!hero) return;
-  walk += ((free.walk === '1' ? .62 : 0) - walk) * Math.min(1, dt * 5); stride += dt * 6.4 * (walk > .02 ? 1 : 0);
-  hero.step(dt, Math.sin(stride) * walk, [0, 0, walk * 2.2]);
+  // They look at the camera while it is in front of them, and ahead while they move.
+  const speed = PACES[+free.walk], cp = Math.cos(view.pitch), at = speed ? [0, 0, 0] : [Math.sin(view.yaw) * cp, Math.sin(view.pitch) + (view.h - .62) / view.d, Math.cos(view.yaw) * cp];
+  hero.step(hero.rig.walk(dt, speed, at));
   const ease = Math.min(1, dt * 9); view.h += (view.height - view.h) * ease; view.d += (view.dist - view.d) * ease;
   draw();
 }
 function draw() {
   const dpr = Math.min(2, devicePixelRatio || 1), w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
   if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-  const s = current.height, y = -.898, lift = (hero.sole - hero.rise + .898) * s - .898, model = new Float32Array([s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, lift, 0, 1]);
+  const s = current.height, y = -.898, model = hero.pose.model.slice(); model[13] += y;
   const aspect = w / h, far = view.d * Math.max(1, .52 / aspect), to = [0, view.h * s, 0], cp = Math.cos(view.pitch);
   const eye = [to[0] + Math.sin(view.yaw) * cp * far, Math.max(to[1] + Math.sin(view.pitch) * far, y + .06), to[2] + Math.cos(view.yaw) * cp * far];
-  const vp = mul(lens(.5, aspect, .05, 20), look(eye, to)), lit = stretch(lightFlat), scene = { vp, model, eye, lightVp: lit, drift: [0, 0, walk * .02] };
+  const vp = mul(lens(.5, aspect, .05, 20), look(eye, to)), lit = stretch(lightFlat), scene = { vp, model, eye, lightVp: lit, drift: [0, 0, 0] };
   gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.disable(gl.BLEND);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, null);
   gl.bindFramebuffer(gl.FRAMEBUFFER, depth.fb); gl.viewport(0, 0, SHADE, SHADE); gl.clear(gl.DEPTH_BUFFER_BIT);
@@ -213,7 +215,7 @@ function draw() {
   gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, w, h); gl.clearColor(.788, .804, .827, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, depth.map);
   gl.useProgram(ground.p); gl.uniformMatrix4fv(ground.u.vp, false, vp); gl.uniformMatrix4fv(ground.u.lightVp, false, lit); gl.uniform1f(ground.u.y, y); gl.uniform1i(ground.u.shade, 0);
-  const z = Math.sin(hero.gait * .51) * .75 * s; gl.uniform2fv(ground.u['feet[0]'], [.2 * s, -.04 - z, -.2 * s, -.04 + z]);
+  gl.uniform2fv(ground.u['feet[0]'], [16, 20].flatMap(b => { const q = [b === 16 ? -.195 : .195, -.86, -.04], m = hero.pose.bones; return [0, 2].map(r => (m[b * 12 + r * 4] * q[0] + m[b * 12 + r * 4 + 1] * q[1] + m[b * 12 + r * 4 + 2] * q[2] + m[b * 12 + r * 4 + 3]) * s); }));
   gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.bindVertexArray(floor); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.bindVertexArray(null); gl.disable(gl.BLEND);
   gl.useProgram(stage.solid.p); gl.uniform1i(stage.solid.u.shade, 0);
   hero.draw(scene); hero.drawSheer(scene); frames++;

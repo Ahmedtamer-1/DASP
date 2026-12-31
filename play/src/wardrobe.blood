@@ -36,9 +36,14 @@ pub struct Fitting {
     priv was_down: bool = false
     priv grab_from: math.Vec3 = math.Vec3.ZERO
     priv left_over: f32 = 0.0
-    /// Where the skirt and the legs were one step ago, for `wear`.
+    /// Which bones move the tights and the skirt, and where the waistband of the skirt is, for `wear`.
+    priv binds: Vec<Bind> = []
+    priv skirt_binds: Vec<Bind> = []
+    priv band: Vec<(u32, math.Vec3)> = []
+    priv posed: bool = false
+    priv blend: f32 = 1.0
+    /// Where the garments were one step ago.
     priv skirt_was: Vec<math.Vec3> = []
-    priv gait_was: f32 = 0.0
     priv tights_was: Vec<math.Vec3> = []
     priv dice: u32 = 7u32
 }
@@ -285,57 +290,78 @@ priv fn points_of(c: dasp.cloth.Cloth) -> Vec<math.Vec3> {
     at
 }
 
-/// Advances the outfit by one display frame during play. Whole tights simply follow the legs, and are
-/// simulated from the first `rip` on. The skirt always is, while it is worn. `wind` is the air passing the body, in
-/// its own axes. It is capped so that falling or dashing does not turn the skirt inside out, and
-/// running never tears it.
-pub fn Fitting.wear(mut f: Fitting, gait: f32, wind: math.Vec3, dt: f32) {
-    let fast = std.f32.max(std.f32.hypot(wind.x, wind.z) / 5.0, 1.0)
-    let air = math.Vec3.new(wind.x / fast, std.f32.clamp(wind.y, -1.5, 1.5), wind.z / fast)
-    f.skirt.config.tear_strain = 0.0
-    f.left_over += std.f32.clamp(dt, 0.0, 0.1)
-    let steps = 0u32
-    while f.left_over >= STEP && steps < 2u32 {
-        f.skirt_was = points_of(f.skirt)
-        let torn = f.is_ripped()
-        if torn {
-            f.tights_was = points_of(f.tights)
-        }
-        f.gait_was = f.gait
-        let pose = pose_legs(mut f, gait, 12.0, STEP)
-        if torn {
-            pin_toes(mut f, pose)
-        }
-        f.skin.pose(pose)
-        let height = FIT_FLOOR + floor_rise(f.gait)
-        let gravity = math.Vec3.new(0.0, -9.81, 0.0)
-        if torn {
-            f.tights.step_worn(f.skin, fit_ground(height - 0.012), gravity, math.Vec3.ZERO, STEP)
-        }
-        if f.skirt_on {
-            f.skirt.step_worn(f.skin, fit_ground(height), gravity, air, STEP)
-        }
-        f.left_over -= STEP
-        steps += 1u32
+/// Says which bones move each vertex of the tights and of the skirt. Needed before `wear`.
+pub fn Fitting.bind(mut f: Fitting, tights: Vec<Bind>, skirt: Vec<Bind>) {
+    f.binds = per_particle(f.tights, tights)
+    f.skirt_binds = per_particle(f.skirt, skirt)
+    f.band = []
+    let top = std.f32.NEG_INFINITY
+    for i in 0u64..f.skirt.particle_count() {
+        top = std.f32.max(top, f.skirt.position(i.to_u32()).y)
     }
-    f.left_over = std.f32.min(f.left_over, STEP)
+    for i in 0u64..f.skirt.particle_count() {
+        let p = f.skirt.position(i.to_u32())
+        if p.y > top - 0.004 {
+            f.band.push((i.to_u32(), p))
+        }
+    }
 }
 
-/// Leg swing to draw, between the last two steps of `wear`.
-pub fn Fitting.worn_gait(f: Fitting) -> f32 {
-    f.gait_was + (f.gait - f.gait_was) * f.left_over / STEP
+priv fn wear_step(mut f: Fitting, record: Vec<f32>) {
+    let pose = follow_all(record, f.binds, f.shape)
+    if !f.posed {
+        f.posed = true
+        f.skin.pose(pose)
+        let spots = follow_all(record, f.skirt_binds, points_of(f.skirt))
+        f.skirt.place(spots)
+    }
+    f.skirt_was = points_of(f.skirt)
+    let torn = f.is_ripped()
+    if torn {
+        f.tights_was = points_of(f.tights)
+        pin_toes(mut f, pose)
+    }
+    f.skin.pose(pose)
+    let gravity = pull_in(record)
+    if torn {
+        f.tights.step_worn(f.skin, fit_ground(record[270] - 0.012), gravity, math.Vec3.ZERO, STEP)
+    }
+    if f.skirt_on {
+        for (i, home) in f.band {
+            f.skirt.move_pin(i, follow(record, f.skirt_binds[i.to_u64()], home))
+        }
+        f.skirt.step_worn(f.skin, fit_ground(record[270]), gravity, air_in(record, 5.0), STEP)
+    }
+}
+
+/// Advances the outfit by one display frame during play, one step per record of the skeleton, see
+/// `dasp.anim.Animator.record`. Whole tights simply follow the legs, and are simulated from the first
+/// `rip` on. The skirt always is, while it is worn. Running never tears it. `blend` is how far the
+/// frame is between the last two steps.
+pub fn Fitting.wear(mut f: Fitting, records: Vec<Vec<f32>>, blend: f32) {
+    if f.binds.is_empty() {
+        return
+    }
+    f.skirt.config.tear_strain = 0.0
+    let n = records.len()
+    for i in 0u64..n {
+        if i + 2u64 >= n {
+            wear_step(mut f, records[i])
+        }
+    }
+    f.blend = std.f32.clamp(blend, 0.0, 1.0)
 }
 
 /// Where to draw a point of the skirt, between the last two steps of `wear`.
 pub fn Fitting.worn_skirt(f: Fitting, i: u32) -> math.Vec3 {
     let now = f.skirt.position(i)
-    if i.to_u64() < f.skirt_was.len() { f.skirt_was[i.to_u64()].lerp(now, f.left_over / STEP) } else { now }
+    if i.to_u64() < f.skirt_was.len() { f.skirt_was[i.to_u64()].lerp(now, f.blend) } else { now }
 }
 
 /// Where to draw a point of ripped tights, between the last two steps of `wear`.
 pub fn Fitting.worn_tights(f: Fitting, i: u32) -> math.Vec3 {
     let now = f.tights.position(i)
-    if i.to_u64() < f.tights_was.len() { f.tights_was[i.to_u64()].lerp(now, f.left_over / STEP) } else { now }
+    if i.to_u64() < f.tights_was.len() { f.tights_was[i.to_u64()].lerp(now, f.blend) } else { now }
 }
 
 /// Whether a point of the tights has come off the leg. The game does not draw such scraps, because

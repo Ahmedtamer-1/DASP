@@ -170,6 +170,8 @@ pub struct Skin {
     /// Points around point `i` are `near[near_start[i]..near_start[i + 1]]`.
     priv near_start: Vec<u32>
     priv near: Vec<u32>
+    /// Which limb each point is on, as one bit, or empty when it is all one.
+    priv limb: Vec<u32>
 }
 
 pub struct Cloth {
@@ -220,6 +222,8 @@ pub struct Cloth {
     priv hold_to: math.Vec3
     /// Skin point under each particle, once the sheet has been worn.
     priv under: Vec<u32>
+    /// Limbs that each particle can rest on, as bits, or empty for all.
+    priv rests: Vec<u32>
     /// How far each particle goes along with the skin, from 1 in contact to 0 clear of it.
     priv ride: Vec<f32>
     /// A mended garment is being led back to the skin points it was cut from.
@@ -464,6 +468,7 @@ pub fn Cloth.from_mesh(mesh: dasp.Mesh, model: math.Mat4, config: ClothConfig) -
         hold_at: math.Vec3.ZERO
         hold_to: math.Vec3.ZERO
         under: []
+        rests: []
         ride: []
         homing: false
         seek: 0u64
@@ -487,13 +492,14 @@ pub fn Skin.from_cloth(c: Cloth) -> Skin {
         tris: c.tris.clone()
         near_start: c.around_start.clone()
         near
+        limb: []
     }
     refresh_skin(mut skin)
     skin
 }
 
 priv fn Skin.none() -> Skin {
-    Skin { at: [], was: [], normals: [], tris: [], near_start: [], near: [] }
+    Skin { at: [], was: [], normals: [], tris: [], near_start: [], near: [], limb: [] }
 }
 
 /// Moves the skin to a new pose with the same points. Call once before every `Cloth.step_worn`.
@@ -508,6 +514,14 @@ pub fn Skin.pose(mut s: Skin, points: Vec<math.Vec3>) {
         }
     }
     refresh_skin(mut s)
+}
+
+/// Says which limb every point belongs to, as one bit each. With `Cloth.rest_on`, the front of a shirt
+/// then ignores an arm that brushes against it instead of getting caught on it.
+pub fn Skin.set_limbs(mut s: Skin, limbs: Vec<u32>) {
+    if limbs.len() == s.at.len() {
+        s.limb = limbs.clone()
+    }
 }
 
 pub fn Skin.point(s: Skin, i: u32) -> math.Vec3 {
@@ -541,10 +555,14 @@ priv fn refresh_skin(mut s: Skin) {
 }
 
 /// Nearest skin point of all, for a particle that may have crossed from one limb to another.
-priv fn seek_skin(s: Skin, p: math.Vec3) -> u32 {
+priv fn seek_skin(s: Skin, p: math.Vec3, on: u32) -> u32 {
+    let split = !s.limb.is_empty()
     let best: u32 = 0u32
     let best_sq = std.f32.INFINITY
     for i in 0u64..s.at.len() {
+        if split && (s.limb[i] & on) == 0u32 {
+            continue
+        }
         let d = s.was[i].distance_sq(p)
         if d < best_sq {
             best_sq = d
@@ -552,6 +570,18 @@ priv fn seek_skin(s: Skin, p: math.Vec3) -> u32 {
         }
     }
     best
+}
+
+/// Bits of the limbs a particle can rest on, see `Skin.set_limbs`.
+pub fn Cloth.rest_on(mut c: Cloth, limbs: Vec<u32>) {
+    if limbs.len() == c.pos.len() {
+        c.rests = limbs.clone()
+        c.under = []
+    }
+}
+
+priv fn rests_on(c: Cloth, i: u64) -> u32 {
+    if c.rests.is_empty() { 0xFFFF_FFFFu32 } else { c.rests[i] }
 }
 
 /// Keeps every particle's skin point the nearest one. The sheet has not moved yet, so it is matched
@@ -568,8 +598,8 @@ priv fn track_skin(mut c: Cloth, s: Skin) {
     }
     if c.under.len() != n {
         c.under = []
-        for p in c.pos {
-            c.under.push(seek_skin(s, p))
+        for i in 0u64..n {
+            c.under.push(seek_skin(s, c.pos[i], rests_on(c, i)))
         }
         return
     }
@@ -577,9 +607,14 @@ priv fn track_skin(mut c: Cloth, s: Skin) {
         let p = c.pos[i]
         let best = c.under[i]
         let best_sq = s.was[best.to_u64()].distance_sq(p)
+        let split = !s.limb.is_empty()
+        let on = rests_on(c, i)
         for _hop in 0u32..4u32 {
             let from = best.to_u64()
             for k in s.near_start[from].to_u64()..s.near_start[from + 1u64].to_u64() {
+                if split && (s.limb[s.near[k].to_u64()] & on) == 0u32 {
+                    continue
+                }
                 let d = s.was[s.near[k].to_u64()].distance_sq(p)
                 if d < best_sq {
                     best_sq = d
@@ -594,7 +629,7 @@ priv fn track_skin(mut c: Cloth, s: Skin) {
     }
     for _i in 0u32..SKIN_SEEKS {
         c.seek = (c.seek + 1u64) % n
-        c.under[c.seek] = seek_skin(s, c.pos[c.seek])
+        c.under[c.seek] = seek_skin(s, c.pos[c.seek], rests_on(c, c.seek))
     }
 }
 

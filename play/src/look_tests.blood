@@ -25,37 +25,58 @@ priv fn tube(x: f32, radius: f32, top: f32, bottom: f32, around: u32, rows: u32)
 
 /// One leg in one trouser leg, held at the top.
 priv fn dressed() -> Look fails { dasp.DaspError } {
-    let l = Look.new(tube(0.12, 0.07, 0.1, -0.85, 16u32, 24u32), [], 0.02, -0.898)?
+    let l = Look.new(tube(0.12, 0.07, 0.1, -0.85, 16u32, 24u32), [], on_thigh(400u64), 0.02)?
     let trousers = tube(0.12, 0.11, 0.05, -0.8, 24u32, 34u32)
     let held: Vec<bool> = []
     for v in trousers.vertices {
         held.push(v.pos.y > 0.04)
     }
-    l.wear(trousers, held, [], .Denim, false, false)?
+    l.wear(trousers, held, [], .Denim, false, false, on_thigh(840u64))?
     l
 }
 
-test "arms swing against the legs and the chest stays" {
-    let hand = math.Vec3.new(0.28, 0.0, 0.0)
+/// A record of the skeleton with its left thigh, bone 14, swung by `a` radians about the hip.
+priv fn swung(a: f32) -> Vec<f32> {
+    let r: Vec<f32> = Vec.filled(dasp.anim.RECORD, 0.0)
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    for b in 0u64..dasp.anim.BONES {
+        r[b * 12u64] = 1.0
+        r[b * 12u64 + 5u64] = if b == 14u64 { c } else { 1.0 }
+        r[b * 12u64 + 6u64] = if b == 14u64 { -s } else { 0.0 }
+        r[b * 12u64 + 9u64] = if b == 14u64 { s } else { 0.0 }
+        r[b * 12u64 + 10u64] = if b == 14u64 { c } else { 1.0 }
+    }
+    r[265] = -9.81
+    r[269] = 1.5
+    r[270] = -0.898
+    r
+}
+
+priv fn on_thigh(n: u64) -> Vec<Bind> {
+    Vec.filled(n, Bind { bone: [14u64, 0u64, 0u64, 0u64], share: [1.0, 0.0, 0.0, 0.0] })
+}
+
+test "points follow the bones that hold them" {
+    let r = swung(0.5)
     let foot = math.Vec3.new(0.15, -0.85, 0.0)
-    let chest = math.Vec3.new(0.0, 0.3, 0.0)
-    assert swing_body(chest, 0.0, 0.6).distance(chest) < 0.001
-    let h = swing_body(hand, 1.0, 0.6).z - hand.z
-    let f = swing_body(foot, 0.0, 0.6).z - foot.z
-    assert h * f < 0.0
-    assert swing_body(hand, 1.0, 0.0).distance(hand) < 0.0001
+    let half = Bind { bone: [14u64, 0u64, 0u64, 0u64], share: [0.5, 0.5, 0.0, 0.0] }
+    let all = follow(r, on_thigh(1u64)[0], foot)
+    assert std.f32.abs(all.length() - foot.length()) < 0.001
+    assert all.z < -0.3
+    assert follow(r, half, foot).distance(foot.lerp(all, 0.5)) < 0.001
 }
 
 test "trousers hang on a walking leg without tearing" {
     let l = dressed()?
     for i in 0u32..180u32 {
-        l.update(0.6 * std.f32.sin(i.to_f32() * 0.12), math.Vec3.new(0.0, 0.0, 3.0), STEP)
+        l.update([swung(0.35 * std.f32.sin(i.to_f32() * 0.12))], 1.0, math.Vec3.new(0.0, 0.0, 3.0))
     }
     assert l.pieces[0u64].cloth.torn_count() == 0u64
     for i in 0u64..l.pieces[0u64].cloth.particle_count() {
         let p = l.drawn(0u64, i.to_u32())
         assert p.is_finite()
-        assert p.y < 0.1 && p.y > -0.95
+        assert p.y < 0.12 && p.y > -0.95
     }
 }
 
@@ -64,7 +85,7 @@ test "a rip opens the trousers and freshen closes them" {
     let whole = l.pieces[0u64].cloth.live_indices().len()
     assert l.rip(false, 1.0, 0.03) > 0u32
     for i in 0u32..90u32 {
-        l.update(0.6 * std.f32.sin(i.to_f32() * 0.12), math.Vec3.new(0.0, 0.0, 8.0), STEP)
+        l.update([swung(0.35 * std.f32.sin(i.to_f32() * 0.12))], 1.0, math.Vec3.new(0.0, 0.0, 3.0))
     }
     for i in 0u64..l.pieces[0u64].cloth.particle_count() {
         assert l.drawn(0u64, i.to_u32()).length() < 1.2
@@ -72,7 +93,7 @@ test "a rip opens the trousers and freshen closes them" {
     assert l.pieces[0u64].cloth.live_indices().len() < whole
     l.freshen()
     for _i in 0u32..200u32 {
-        l.update(0.0, math.Vec3.ZERO, STEP)
+        l.update([swung(0.0)], 1.0, math.Vec3.ZERO)
     }
     assert l.pieces[0u64].cloth.torn_count() == 0u64
     assert l.pieces[0u64].cloth.live_indices().len() == whole

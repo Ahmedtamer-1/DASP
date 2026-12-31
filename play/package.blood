@@ -3,7 +3,7 @@ Package {
     src: "src"
     entry: "dasp_play.main"
     caps: [.Fs, .Stdio]
-    ffi: Ffi { symbols: ["play_*", "lab_*", "fit_*", "look_*"] }
+    ffi: Ffi { symbols: ["play_*", "lab_*", "fit_*", "look_*", "rig_*"] }
     deps: [
         Dep { name: "dasp" }
         Dep { name: "math", source: .Blood }

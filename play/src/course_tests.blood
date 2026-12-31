@@ -40,6 +40,9 @@ priv fn hop(mut b: Bot, x: f32, z: f32) {
 
 test "a bot finishes the route with ordinary moves" {
     let b = Bot { game: Game.new(16u32, 9u32)? }
+    // Flags and curtains never push the player, and simulating them takes most of the time.
+    b.game.eng.cloths = []
+    b.game.cloth_before = []
     while feet(b).z > -26.0 {
         toward(mut b, 0.0, -60.0, false, false)
     }
