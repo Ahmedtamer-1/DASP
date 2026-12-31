@@ -3,17 +3,49 @@
 /// Any triangle mesh can be cloth. Edges resist stretch, opposite corners of neighbouring triangles
 /// resist bending, and tethers to the nearest pin keep long sheets from sagging like rubber. Air
 /// pushes on every triangle, so flags flap and capes trail without scripted motion.
+///
+/// Knit fabric can also be pinched, torn, laddered, and mended. Every stretch link stands for a
+/// thread: threads snap past a strain limit, and triangles that lose most of their edges open up.
 namespace dasp.cloth
 
 priv const AIR_DENSITY: f32 = 1.2
 priv const MAX_SPEED: f32 = 40.0
 priv const TETHER_SLACK: f32 = 1.02
+/// Most that a tether of elastic cloth pulls, in multiples of the particle's weight.
+priv const TETHER_LIFT: f32 = 2.0
 priv const WELD_SCALE: f32 = 10_000.0
 /// Speed a particle may gain within one step and still have its contacts found.
 priv const REACH_SPEED: f32 = 10.0
 priv const TELEPORT: f32 = 3.0
 priv const HASH_SIZE: u64 = 4096u64
+/// Compliance of a snapped link. The solver then computes a zero correction, so intact cloth pays
+/// nothing for being able to tear.
+priv const SNAPPED: f32 = std.f32.INFINITY
+priv const NO_TRI: u32 = 0xffff_ffffu32
+/// Threads that may snap from overload in one step, so a tear travels instead of shattering.
+priv const MAX_SNAPS: u64 = 4u64
+/// Ladder tips that may advance in one step.
+priv const MAX_RUNS: u64 = 6u64
+priv const LADDER_SPEED: f32 = 1.5
+/// Pull of a grab in N per metre of lag, and the most it can reach.
+priv const GRAB_STIFFNESS: f32 = 220.0
+priv const GRAB_FORCE: f32 = 200.0
+priv const GRAB_SPEED: f32 = 4.0
+/// Stretch compliance a grab assumes for cloth that does not stretch at all.
+priv const GRAB_MIN_COMPLIANCE: f32 = 0.005
+/// Slowest speed at which mended threads are reeled in, and the time in which far scraps return.
+priv const MEND_SPEED: f32 = 4.0
+priv const MEND_REEL: f32 = 0.5
+/// How long torn-off scraps are led back, and how quickly they close in on their place.
+priv const LEAD_TIME: f32 = 0.7
+priv const LEAD_RATE: f32 = 12.0
+priv const MEND_DAMPING: f32 = 15.0
+priv const MEND_TIME: f32 = 3.0
+/// Links solved back to back should not share a particle, or each waits for the one before it.
+priv const LINK_GAP: u64 = 6u64
+priv const LINK_WINDOW: u64 = 48u64
 
+/// Density and both compliances are built into the sheet; the rest may be changed while it runs.
 @derive(Copy, Eq)
 pub struct ClothConfig {
     /// Mass per area in kg/m^2. Silk is near 0.1, denim near 0.4.
@@ -32,6 +64,24 @@ pub struct ClothConfig {
     pub friction: f32 = 0.4
     pub substeps: u32 = 10u32
     pub self_collision: bool = true
+    /// Edge strain (length / rest - 1) at which a thread snaps. Zero never tears.
+    pub tear_strain: f32 = 0.0
+    /// Lower strain at which existing damage spreads along the wale. Zero never ladders.
+    pub ladder_strain: f32 = 0.0
+    /// Direction of the knit columns in rest space, after `model` is applied in `from_mesh`.
+    pub wale: math.Vec3 = math.Vec3.Z
+}
+
+/// Where a ray meets the sheet.
+@derive(Copy, Eq)
+pub struct ClothHit {
+    pub dist: f32
+    pub point: math.Vec3
+    /// Unit normal of the triangle, on the side the ray came from.
+    pub normal: math.Vec3
+    /// Render vertices of the triangle, and the weight of each at `point`.
+    pub vertices: [u32; 3]
+    pub weights: math.Vec3
 }
 
 /// Distance constraint between two particles.
@@ -43,12 +93,46 @@ priv struct Link {
     compliance: f32
 }
 
+/// The stretch link two triangles fold around. A bend link gives way once any of the three is torn.
+@derive(Copy, Eq)
+priv struct Hinge {
+    link: u32
+    left: u32
+    right: u32
+}
+
+/// The triangles on either side of a stretch link; `NO_TRI` past the border of the sheet.
+@derive(Copy, Eq)
+priv struct Sides {
+    left: u32
+    right: u32
+}
+
 /// One-sided limit: `particle` may not get farther than `length` from the pinned `anchor`.
+/// Elastic cloth has compliant tethers, which carry its weight but give way to a pull.
 @derive(Copy, Eq)
 priv struct Tether {
     particle: u32
     anchor: u32
     length: f32
+    compliance: f32
+}
+
+/// A particle held by a grab. The weights of one grab add up to 1.
+@derive(Copy, Eq)
+priv struct Grip {
+    particle: u32
+    offset: math.Vec3
+    weight: f32
+}
+
+/// How hard a grab pulls during one step.
+@derive(Copy, Eq)
+priv struct Pull {
+    from: math.Vec3
+    to: math.Vec3
+    stiffness: f32
+    force: f32
 }
 
 /// A pinned particle. `entity` pins follow that entity; the rest hold a world position.
@@ -81,6 +165,32 @@ pub struct Cloth {
     priv vertex_particle: Vec<u32>
     priv spacing: f32
     priv time: f32
+    priv stretch_compliance: f32
+    priv bend_compliance: f32
+    priv mean_mass: f32
+    /// One per bend link, in the same order.
+    priv hinges: Vec<Hinge>
+    /// One per stretch link.
+    priv sides: Vec<Sides>
+    /// The three stretch links of each triangle, and its render vertices.
+    priv tri_links: Vec<u32>
+    priv render_tris: Vec<u32>
+    priv open: Vec<bool>
+    /// Stretch links around particle `i` are `around[around_start[i]..around_start[i + 1]]`.
+    priv around_start: Vec<u32>
+    priv around: Vec<u32>
+    priv snapped: Vec<u32>
+    priv damage_version: u32
+    priv run_budget: f32
+    priv mending: f32
+    priv mend_speed: f32
+    /// Where every particle was just before the first thread snapped.
+    priv whole: Vec<math.Vec3>
+    /// Particles that hung on nothing when the sheet was mended, each with its way home.
+    priv strays: Vec<(u32, math.Vec3)>
+    priv grips: Vec<Grip>
+    priv hold_at: math.Vec3
+    priv hold_to: math.Vec3
 }
 
 @derive(Copy, Eq, Hash)
@@ -93,6 +203,8 @@ priv struct WeldKey {
 @derive(Copy, Eq)
 priv struct EdgeSide {
     opposite: u32
+    link: u32
+    tri: u32
 }
 
 priv fn weld_key(p: math.Vec3) -> WeldKey {
@@ -105,6 +217,60 @@ priv fn weld_key(p: math.Vec3) -> WeldKey {
 
 priv fn edge_key(a: u32, b: u32) -> u64 {
     if a < b { (a.to_u64() << 32u64) | b.to_u64() } else { (b.to_u64() << 32u64) | a.to_u64() }
+}
+
+/// Fabric knitted from yarn of `denier`: 10 is sheer, light, and runs easily; 80 is opaque, heavier,
+/// and takes far more force to stretch or tear. Set `wale` to match how the mesh is laid out.
+pub fn ClothConfig.knit(denier: f32) -> ClothConfig {
+    let d = if std.f32.is_nan(denier) { 40.0 } else { std.f32.clamp(denier, 5.0, 120.0) }
+    // Powers of the thickness ratio reach the 80 denier value at a ratio of 8.
+    let ratio = d / 10.0
+    ClothConfig {
+        density: 0.12 * std.f32.pow(ratio, 0.5)
+        stretch_compliance: 0.05 * std.f32.pow(ratio, -0.5)
+        bend_compliance: 0.05 * std.f32.pow(ratio, -0.8)
+        damping: 1.0
+        drag: 0.8
+        thickness: 0.01
+        friction: 0.3
+        substeps: 8u32
+        self_collision: false
+        tear_strain: 0.55 * std.f32.pow(ratio, 0.1)
+        ladder_strain: 0.08 * std.f32.pow(ratio, 0.65)
+    }
+}
+
+/// Order that keeps links sharing a particle a few places apart but otherwise close to where they
+/// were, so the processor can overlap their square roots and corrections still sweep the sheet.
+priv fn interleave(links: Vec<Link>, particles: u64) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity(links.len())
+    let ready: Vec<u64> = Vec.filled(particles, 0u64)
+    let window: Vec<u32> = []
+    let next: u64 = 0u64
+    while order.len() < links.len() {
+        while window.len() < LINK_WINDOW && next < links.len() {
+            window.push(next.to_u32())
+            next += 1u64
+        }
+        let pick: u64 = 0u64
+        for w in 0u64..window.len() {
+            let l = links[window[w].to_u64()]
+            if ready[l.a.to_u64()] <= order.len() && ready[l.b.to_u64()] <= order.len() {
+                pick = w
+                break
+            }
+        }
+        let k = window[pick]
+        for w in (pick + 1u64)..window.len() {
+            window[w - 1u64] = window[w]
+        }
+        window.truncate(window.len() - 1u64)
+        order.push(k)
+        let l = links[k.to_u64()]
+        ready[l.a.to_u64()] = order.len() + LINK_GAP
+        ready[l.b.to_u64()] = order.len() + LINK_GAP
+    }
+    order
 }
 
 /// Builds cloth from any triangle mesh placed by `model`. Vertices at the same position are welded,
@@ -137,6 +303,10 @@ pub fn Cloth.from_mesh(mesh: dasp.Mesh, model: math.Mat4, config: ClothConfig) -
     let tris: Vec<u32> = []
     let links: Vec<Link> = []
     let bends: Vec<Link> = []
+    let hinges: Vec<Hinge> = []
+    let sides: Vec<Sides> = []
+    let tri_links: Vec<u32> = []
+    let render_tris: Vec<u32> = []
     let edges: Map<u64, EdgeSide> = Map.new()
     let total_len: f32 = 0.0
     for t in 0u64..(mesh.indices.len() / 3u64) {
@@ -151,6 +321,7 @@ pub fn Cloth.from_mesh(mesh: dasp.Mesh, model: math.Mat4, config: ClothConfig) -
         if corner[0] == corner[1] || corner[1] == corner[2] || corner[2] == corner[0] {
             continue
         }
+        let tri = (tris.len() / 3u64).to_u32()
         let p0 = pos[corner[0].to_u64()]
         let area = pos[corner[1].to_u64()].sub(p0).cross(pos[corner[2].to_u64()].sub(p0)).length() * 0.5
         for k in 0u64..3u64 {
@@ -158,15 +329,24 @@ pub fn Cloth.from_mesh(mesh: dasp.Mesh, model: math.Mat4, config: ClothConfig) -
             let b = corner[(k + 1u64) % 3u64]
             let opposite = corner[(k + 2u64) % 3u64]
             tris.push(a)
+            render_tris.push(mesh.indices[t * 3u64 + k])
             mass[a.to_u64()] += area * config.density / 3.0
             let key = edge_key(a, b)
             if edges.lookup(key) is .Some(other) {
                 if other.opposite != opposite {
                     let rest = pos[opposite.to_u64()].distance(pos[other.opposite.to_u64()])
                     bends.push(Link { a: other.opposite, b: opposite, rest, compliance: config.bend_compliance })
+                    hinges.push(Hinge { link: other.link, left: other.tri, right: tri })
+                }
+                tri_links.push(other.link)
+                if sides[other.link.to_u64()].right == NO_TRI {
+                    sides[other.link.to_u64()].right = tri
                 }
             } else {
-                edges.insert(key, EdgeSide { opposite })
+                let link = links.len().to_u32()
+                edges.insert(key, EdgeSide { opposite, link, tri })
+                tri_links.push(link)
+                sides.push(Sides { left: tri, right: NO_TRI })
                 let rest = pos[a.to_u64()].distance(pos[b.to_u64()])
                 total_len += rest
                 links.push(Link { a, b, rest, compliance: config.stretch_compliance })
@@ -177,9 +357,35 @@ pub fn Cloth.from_mesh(mesh: dasp.Mesh, model: math.Mat4, config: ClothConfig) -
         fail .InvalidMesh
     }
     let stretch_links = links.len()
+    if config.stretch_compliance > 0.0 || config.tear_strain > 0.0 {
+        let order = interleave(links, n)
+        let place: Vec<u32> = Vec.filled(stretch_links, 0u32)
+        let old_links = links.clone()
+        let old_sides = sides.clone()
+        for k in 0u64..stretch_links {
+            let from = order[k].to_u64()
+            place[from] = k.to_u32()
+            links[k] = old_links[from]
+            sides[k] = old_sides[from]
+        }
+        for k in 0u64..tri_links.len() {
+            tri_links[k] = place[tri_links[k].to_u64()]
+        }
+        let bend_order = interleave(bends, n)
+        let old_bends = bends.clone()
+        let old_hinges = hinges.clone()
+        for k in 0u64..bends.len() {
+            let from = bend_order[k].to_u64()
+            bends[k] = old_bends[from]
+            hinges[k] = Hinge { link: place[old_hinges[from].link.to_u64()], left: old_hinges[from].left, right: old_hinges[from].right }
+        }
+    }
+    let (around_start, around) = links_around(links, n)
     links.append_copy(bends)
     let inv_mass: Vec<f32> = []
+    let total_mass: f32 = 0.0
     for m in mass {
+        total_mass += m
         inv_mass.push(if m > 0.0 { 1.0 / m } else { 0.0 })
     }
     Cloth {
@@ -201,7 +407,48 @@ pub fn Cloth.from_mesh(mesh: dasp.Mesh, model: math.Mat4, config: ClothConfig) -
         vertex_particle
         spacing: total_len / stretch_links.to_f32()
         time: 0.0
+        stretch_compliance: config.stretch_compliance
+        bend_compliance: config.bend_compliance
+        mean_mass: total_mass / n.to_f32()
+        hinges
+        sides
+        open: Vec.filled(tri_links.len() / 3u64, false)
+        tri_links
+        render_tris
+        around_start
+        around
+        snapped: []
+        damage_version: 0u32
+        run_budget: 0.0
+        mending: 0.0
+        mend_speed: MEND_SPEED
+        whole: []
+        strays: []
+        grips: []
+        hold_at: math.Vec3.ZERO
+        hold_to: math.Vec3.ZERO
     }
+}
+
+/// Lists the links at each particle, packed into one array with a start index per particle.
+priv fn links_around(links: Vec<Link>, particles: u64) -> (Vec<u32>, Vec<u32>) {
+    let start: Vec<u32> = Vec.filled(particles + 1u64, 0u32)
+    for l in links {
+        start[l.a.to_u64() + 1u64] += 1u32
+        start[l.b.to_u64() + 1u64] += 1u32
+    }
+    for i in 0u64..particles {
+        start[i + 1u64] += start[i]
+    }
+    let cursor = start.clone()
+    let items: Vec<u32> = Vec.filled(links.len() * 2u64, 0u32)
+    for k in 0u64..links.len() {
+        for i in [links[k].a.to_u64(), links[k].b.to_u64()] {
+            items[cursor[i].to_u64()] = k.to_u32()
+            cursor[i] += 1u32
+        }
+    }
+    (start, items)
 }
 
 /// Rectangular sheet in the local XZ plane, centered at the origin and placed by `t`.
@@ -313,6 +560,12 @@ pub fn Cloth.shift(mut c: Cloth, by: math.Vec3) {
         c.pins[k].from = c.pins[k].from.add(by)
         c.pins[k].to = c.pins[k].to.add(by)
     }
+    for k in 0u64..c.strays.len() {
+        let (particle, home) = c.strays[k]
+        c.strays[k] = (particle, home.add(by))
+    }
+    c.hold_at = c.hold_at.add(by)
+    c.hold_to = c.hold_to.add(by)
 }
 
 /// Reads the target of every entity pin from the world. When an entity jumps farther than any
@@ -347,10 +600,16 @@ priv fn rebuild_tethers(mut c: Cloth) {
         source[p.particle.to_u64()] = p.particle
     }
     // Bellman-Ford over the edge graph; it settles in about as many sweeps as the sheet is wide.
-    for _sweep in 0u64..n {
+    // Damaged cloth repeats this often, so every other sweep runs backwards and it settles sooner.
+    let damaged = !c.snapped.is_empty()
+    for sweep in 0u64..n {
         let changed = false
-        for k in 0u64..c.stretch_links {
+        for at in 0u64..c.stretch_links {
+            let k = if damaged && sweep % 2u64 == 1u64 { c.stretch_links - 1u64 - at } else { at }
             let l = c.links[k]
+            if l.compliance == SNAPPED {
+                continue
+            }
             let a = l.a.to_u64()
             let b = l.b.to_u64()
             if dist[a] + l.rest < dist[b] {
@@ -367,9 +626,19 @@ priv fn rebuild_tethers(mut c: Cloth) {
             break
         }
     }
+    // Threads of cloth that tears without stretching must still be able to reach their limit.
+    let slack = if c.stretch_compliance > 0.0 { TETHER_SLACK } else { TETHER_SLACK + std.f32.max(c.config.tear_strain, 0.0) }
     for i in 0u64..n {
         if dist[i] > 0.0 && std.f32.is_finite(dist[i]) {
-            c.tethers.push(Tether { particle: i.to_u32(), anchor: source[i], length: dist[i] * TETHER_SLACK })
+            // A chain of `count` links is that much softer than one, and about `count` tethers run
+            // along it to the pin.
+            let count = dist[i] / c.spacing
+            c.tethers.push(Tether {
+                particle: i.to_u32()
+                anchor: source[i]
+                length: dist[i] * slack
+                compliance: c.stretch_compliance * count * count
+            })
         }
     }
 }
@@ -398,6 +667,9 @@ priv fn update_air(mut c: Cloth, wind: math.Vec3) {
 priv fn apply_air(mut c: Cloth, h: f32) {
     let k = 0.5 * AIR_DENSITY * c.config.drag * h / 3.0
     for t in 0u64..(c.tris.len() / 3u64) {
+        if c.open[t] {
+            continue
+        }
         let i0 = c.tris[t * 3u64].to_u64()
         let i1 = c.tris[t * 3u64 + 1u64].to_u64()
         let i2 = c.tris[t * 3u64 + 2u64].to_u64()
@@ -418,7 +690,7 @@ priv fn apply_air(mut c: Cloth, h: f32) {
     }
 }
 
-priv fn solve_links(mut c: Cloth, h: f32) {
+priv fn solve_links(mut c: Cloth, h: f32, lift: f32) {
     let inv_h2 = 1.0 / (h * h)
     for k in 0u64..c.links.len() {
         let l = c.links[k]
@@ -446,7 +718,16 @@ priv fn solve_links(mut c: Cloth, h: f32) {
         let d = c.pos[i].sub(anchor)
         let len_sq = d.length_sq()
         if len_sq > t.length * t.length {
-            c.pos[i] = anchor.add(d.scale(t.length / std.f32.sqrt(len_sq)))
+            let len = std.f32.sqrt(len_sq)
+            if t.compliance > 0.0 {
+                let w = c.inv_mass[i]
+                // Limited to a few times the particle's weight: enough to hold the sheet up, too
+                // little to fight a stretch or a pinch.
+                let back = std.f32.min((len - t.length) * w / (w + t.compliance * inv_h2), lift)
+                c.pos[i] = c.pos[i].sub(d.scale(back / len))
+            } else {
+                c.pos[i] = anchor.add(d.scale(t.length / len))
+            }
         }
     }
 }
@@ -593,6 +874,9 @@ priv fn refresh_normals(mut c: Cloth) {
         c.normals[i] = math.Vec3.ZERO
     }
     for t in 0u64..(c.tris.len() / 3u64) {
+        if c.open[t] {
+            continue
+        }
         let i0 = c.tris[t * 3u64].to_u64()
         let i1 = c.tris[t * 3u64 + 1u64].to_u64()
         let i2 = c.tris[t * 3u64 + 2u64].to_u64()
@@ -604,6 +888,534 @@ priv fn refresh_normals(mut c: Cloth) {
     for i in 0u64..c.normals.len() {
         c.normals[i] = c.normals[i].try_normalize() ?? math.Vec3.Y
     }
+}
+
+/// Moves the grab along its path and decides how hard it may pull during this step.
+///
+/// One pass per substep leaves a fine mesh softer than its material: each link gives by about
+/// `2 h^2 / mass` more than its compliance. The pull is weakened by the same ratio, so a pinch
+/// stretches the fabric alike at any resolution, but it can always lift the sheet.
+priv fn plan_pull(mut c: Cloth, gravity: math.Vec3, h: f32, dt: f32) -> Pull {
+    let from = c.hold_at
+    if c.grips.is_empty() || c.mean_mass <= 0.0 {
+        return Pull { from, to: from, stiffness: 0.0, force: 0.0 }
+    }
+    let way = c.hold_to.sub(from)
+    let reach = GRAB_SPEED * dt
+    let far = way.length()
+    let to = if far > reach { from.add(way.scale(reach / far)) } else { c.hold_to }
+    c.hold_at = to
+    let given = std.f32.max(c.stretch_compliance, GRAB_MIN_COMPLIANCE)
+    let ratio = given / (given + 2.0 * h * h / c.mean_mass)
+    let weight = c.mean_mass * c.pos.len().to_f32() * gravity.length()
+    Pull { from, to, stiffness: GRAB_STIFFNESS * ratio, force: std.f32.max(GRAB_FORCE * ratio, weight * 2.0) }
+}
+
+priv fn solve_grips(mut c: Cloth, pull: Pull, h: f32, done: f32) {
+    let hold = pull.from.lerp(pull.to, done)
+    for k in 0u64..c.grips.len() {
+        let g = c.grips[k]
+        let i = g.particle.to_u64()
+        let give = c.inv_mass[i] * h * h * g.weight
+        let d = hold.add(g.offset).sub(c.pos[i])
+        let len = d.length()
+        if len <= 1e-7 {
+            continue
+        }
+        let stiff = pull.stiffness * give
+        let move_by = std.f32.min(len * stiff / (1.0 + stiff), pull.force * give)
+        c.pos[i] = c.pos[i].add(d.scale(move_by / len))
+    }
+}
+
+/// Snaps overloaded threads and lets ladders run, judged on the solved positions.
+priv fn update_damage(mut c: Cloth, dt: f32) {
+    let limit = c.config.tear_strain
+    if c.mending > 0.0 {
+        c.mending -= dt
+        if c.mending < MEND_TIME - LEAD_TIME {
+            c.strays = []
+        }
+        let calm = if limit > 0.0 { limit * 0.6 } else { 0.05 }
+        if c.strays.is_empty() && c.max_strain() < calm {
+            c.mending = 0.0
+        }
+        return
+    }
+    if !(limit > 0.0) {
+        return
+    }
+    let before = c.snapped.len()
+    // Ladders first: they follow damage that was already there when the step was solved.
+    if before > 0u64 && c.config.ladder_strain > 0.0 {
+        run_ladders(mut c, dt)
+    }
+    snap_overloaded(mut c, limit)
+    if c.snapped.len() > before {
+        refresh_damage(mut c)
+    }
+}
+
+priv fn snap(mut c: Cloth, link: u64) {
+    if c.links[link].compliance != SNAPPED {
+        if c.snapped.is_empty() {
+            c.whole = c.pos.clone()
+        }
+        c.links[link].compliance = SNAPPED
+        c.snapped.push(link.to_u32())
+    }
+}
+
+/// Finds the particles that no intact thread connects to a pin, and where they belong now.
+priv fn find_strays(c: Cloth) -> Vec<(u32, math.Vec3)> {
+    let out: Vec<(u32, math.Vec3)> = []
+    if c.pins.is_empty() {
+        return out
+    }
+    let held: Vec<bool> = Vec.filled(c.pos.len(), false)
+    let moved = math.Vec3.ZERO
+    for p in c.pins {
+        let i = p.particle.to_u64()
+        held[i] = true
+        moved = moved.add(c.pos[i].sub(c.whole[i]).scale(1.0 / c.pins.len().to_f32()))
+    }
+    let changed = true
+    let backwards = false
+    while changed {
+        changed = false
+        for at in 0u64..c.stretch_links {
+            let l = c.links[if backwards { c.stretch_links - 1u64 - at } else { at }]
+            if l.compliance != SNAPPED && held[l.a.to_u64()] != held[l.b.to_u64()] {
+                held[l.a.to_u64()] = true
+                held[l.b.to_u64()] = true
+                changed = true
+            }
+        }
+        backwards = !backwards
+    }
+    for i in 0u64..held.len() {
+        if !held[i] {
+            out.push((i.to_u32(), c.whole[i].add(moved)))
+        }
+    }
+    out
+}
+
+/// Leads torn-off scraps back to their place in order. Threads alone would drag them in as a
+/// tangle that never unfolds.
+priv fn lead_strays(mut c: Cloth, h: f32) {
+    let share = std.f32.min(LEAD_RATE * h, 1.0)
+    for k in 0u64..c.strays.len() {
+        let (particle, home) = c.strays[k]
+        let i = particle.to_u64()
+        if c.inv_mass[i] > 0.0 {
+            c.pos[i] = c.pos[i].lerp(home, share)
+        }
+    }
+}
+
+priv fn strain_of(c: Cloth, link: u64) -> f32 {
+    let l = c.links[link]
+    if l.rest > 0.0 { c.pos[l.a.to_u64()].distance(c.pos[l.b.to_u64()]) / l.rest - 1.0 } else { 0.0 }
+}
+
+/// Snaps the few most overloaded threads.
+priv fn snap_overloaded(mut c: Cloth, limit: f32) {
+    let worst: [f32; 4] = [0.0f32; 4]
+    let chosen: [u32; 4] = [NO_TRI; 4]
+    let reach = (1.0 + limit) * (1.0 + limit)
+    for k in 0u64..c.stretch_links {
+        let l = c.links[k]
+        let len_sq = c.pos[l.a.to_u64()].distance_sq(c.pos[l.b.to_u64()])
+        let rest_sq = l.rest * l.rest
+        if len_sq <= reach * rest_sq || l.compliance == SNAPPED || rest_sq <= 0.0 {
+            continue
+        }
+        let strain = len_sq / rest_sq
+        let at = MAX_SNAPS
+        while at > 0u64 && strain > worst[at - 1u64] {
+            at -= 1u64
+            if at + 1u64 < MAX_SNAPS {
+                worst[at + 1u64] = worst[at]
+                chosen[at + 1u64] = chosen[at]
+            }
+        }
+        if at < MAX_SNAPS {
+            worst[at] = strain
+            chosen[at] = k.to_u32()
+        }
+    }
+    for k in chosen {
+        if k != NO_TRI {
+            snap(mut c, k.to_u64())
+        }
+    }
+}
+
+/// The thread of triangle `tri` that `link` hands a run on to: the one straight above or below it
+/// along the wale. A thread that itself follows the wale has none, so the run starts sideways, on
+/// the most strained of the other two, unless that column is already damaged.
+priv fn next_in_run(c: Cloth, link: u32, tri: u32, wale: math.Vec3) -> Option<u32> {
+    let base = tri.to_u64() * 3u64
+    let mid = rest_middle(c, link)
+    let p0 = c.rest[c.tris[base].to_u64()]
+    let normal = c.rest[c.tris[base + 1u64].to_u64()].sub(p0).cross(c.rest[c.tris[base + 2u64].to_u64()].sub(p0)).normalize_or_zero()
+    let .Some(along) = wale.sub(normal.scale(wale.dot(normal))).try_normalize() else {
+        return .None
+    }
+    let l = c.links[link.to_u64()]
+    let thread = c.rest[l.b.to_u64()].sub(c.rest[l.a.to_u64()]).normalize_or_zero()
+    let follows = std.f32.abs(thread.dot(along)) > 0.95
+    let best: Option<u32> = .None
+    let best_score: f32 = if follows { -1.0 } else { 0.85 }
+    for k in 0u64..3u64 {
+        let other = c.tri_links[base + k]
+        if other == link {
+            continue
+        }
+        if follows {
+            if c.links[other.to_u64()].compliance == SNAPPED {
+                return .None
+            }
+            let strain = strain_of(c, other.to_u64())
+            if strain > best_score {
+                best_score = strain
+                best = .Some(other)
+            }
+        } else {
+            let straight = std.f32.abs(rest_middle(c, other).sub(mid).normalize_or_zero().dot(along))
+            if straight > best_score {
+                best_score = straight
+                best = .Some(other)
+            }
+        }
+    }
+    best
+}
+
+/// Strain that drives a run through `link`, entered from triangle `tri`. A slanted link in a sheet
+/// pulled sideways stretches far less than the rung behind it, so the larger of the two counts.
+priv fn strain_ahead(c: Cloth, link: u32, tri: u32, wale: math.Vec3) -> f32 {
+    let here = strain_of(c, link.to_u64())
+    let side = c.sides[link.to_u64()]
+    let beyond = if side.left == tri { side.right } else { side.left }
+    if beyond == NO_TRI {
+        return here
+    }
+    let .Some(rung) = next_in_run(c, link, beyond, wale) else {
+        return here
+    }
+    if c.links[rung.to_u64()].compliance == SNAPPED { here } else { std.f32.max(here, strain_of(c, rung.to_u64())) }
+}
+
+priv fn rest_middle(c: Cloth, link: u32) -> math.Vec3 {
+    let l = c.links[link.to_u64()]
+    c.rest[l.a.to_u64()].lerp(c.rest[l.b.to_u64()], 0.5)
+}
+
+/// Advances every ladder tip whose next thread is strained enough, at a limited speed.
+priv fn run_ladders(mut c: Cloth, dt: f32) {
+    let rung = c.spacing * 0.5
+    c.run_budget = std.f32.min(c.run_budget + LADDER_SPEED * dt, rung * 2.0)
+    if c.run_budget < rung {
+        return
+    }
+    let .Some(wale) = c.config.wale.try_normalize() else {
+        return
+    }
+    let tips: Vec<(f32, u32)> = []
+    for k in 0u64..c.snapped.len() {
+        let link = c.snapped[k]
+        let side = c.sides[link.to_u64()]
+        for tri in [side.left, side.right] {
+            if tri == NO_TRI {
+                continue
+            }
+            if next_in_run(c, link, tri, wale) is .Some(next) {
+                let strain = strain_ahead(c, next, tri, wale)
+                if c.links[next.to_u64()].compliance != SNAPPED && strain > c.config.ladder_strain {
+                    tips.push((strain, next))
+                }
+            }
+        }
+    }
+    // Strongest first, and never two threads that meet: once one gives way its neighbour goes
+    // slack, which is what keeps a run one column wide.
+    let run: Vec<u32> = []
+    while run.len() < MAX_RUNS {
+        let best_strain: f32 = 0.0
+        let best: u32 = NO_TRI
+        for t in tips {
+            let (strain, link) = t
+            if strain > best_strain && !meets_any(c, link, run) {
+                best_strain = strain
+                best = link
+            }
+        }
+        if best == NO_TRI {
+            break
+        }
+        run.push(best)
+    }
+    if !run.is_empty() {
+        c.run_budget -= rung
+    }
+    for link in run {
+        snap(mut c, link.to_u64())
+    }
+}
+
+priv fn meets_any(c: Cloth, link: u32, others: Vec<u32>) -> bool {
+    let l = c.links[link.to_u64()]
+    for o in others {
+        let m = c.links[o.to_u64()]
+        if l.a == m.a || l.a == m.b || l.b == m.a || l.b == m.b {
+            return true
+        }
+    }
+    false
+}
+
+/// Brings triangles, bend links, and tethers in line with the snapped threads. A triangle opens
+/// when two of its three edges are gone, which is what a cut across it leaves behind.
+priv fn refresh_damage(mut c: Cloth) {
+    for t in 0u64..c.open.len() {
+        let gone: u32 = 0u32
+        for k in 0u64..3u64 {
+            if c.links[c.tri_links[t * 3u64 + k].to_u64()].compliance == SNAPPED {
+                gone += 1u32
+            }
+        }
+        c.open[t] = gone >= 2u32
+    }
+    for k in 0u64..c.hinges.len() {
+        let hinge = c.hinges[k]
+        let torn = c.links[hinge.link.to_u64()].compliance == SNAPPED || c.open[hinge.left.to_u64()] || c.open[hinge.right.to_u64()]
+        c.links[c.stretch_links + k].compliance = if torn { SNAPPED } else { c.bend_compliance }
+    }
+    c.tethers_stale = true
+    c.damage_version = c.damage_version.wrapping_add(1u32)
+}
+
+/// Takes hold of the free particles within `radius` of `point`, or of the nearest one when the
+/// mesh is coarser than that. The pull fades towards the rim, so it raises a soft tent.
+/// Returns false, and drops any earlier grab, when there is nothing in reach.
+pub fn Cloth.grab(mut c: Cloth, point: math.Vec3, radius: f32) -> bool {
+    c.grips = []
+    if !point.is_finite() || !std.f32.is_finite(radius) {
+        return false
+    }
+    let reach = std.f32.max(radius, c.spacing * 1.5)
+    let total: f32 = 0.0
+    for i in 0u64..c.pos.len() {
+        let near = c.pos[i].distance_sq(point) / (reach * reach)
+        if near < 1.0 && c.inv_mass[i] > 0.0 {
+            let weight = (1.0 - near) * (1.0 - near)
+            total += weight
+            c.grips.push(Grip { particle: i.to_u32(), offset: c.pos[i].sub(point), weight })
+        }
+    }
+    if total <= 1e-6 {
+        c.grips = []
+        return false
+    }
+    for k in 0u64..c.grips.len() {
+        c.grips[k].weight /= total
+    }
+    c.hold_at = point
+    c.hold_to = point
+    true
+}
+
+/// Sets where the grabbed spot should go. It travels there at a limited speed and force.
+pub fn Cloth.move_grab(mut c: Cloth, to: math.Vec3) {
+    if to.is_finite() {
+        c.hold_to = to
+    }
+}
+
+pub fn Cloth.let_go(mut c: Cloth) {
+    c.grips = []
+}
+
+pub fn Cloth.grabbing(c: Cloth) -> bool {
+    !c.grips.is_empty()
+}
+
+/// Snaps the threads within `radius` of `point`, or just the nearest one when none is that close,
+/// and returns how many broke. Cloth without a `tear_strain` cannot be snagged.
+pub fn Cloth.snag(mut c: Cloth, point: math.Vec3, radius: f32) -> u32 {
+    if !(c.config.tear_strain > 0.0) || !point.is_finite() || !std.f32.is_finite(radius) {
+        return 0u32
+    }
+    let before = c.snapped.len()
+    let nearest: u64 = 0u64
+    let nearest_dist = c.spacing * 2.0
+    let found = false
+    for k in 0u64..c.stretch_links {
+        let l = c.links[k]
+        if l.compliance == SNAPPED {
+            continue
+        }
+        let dist = dasp.col.closest_on_segment(point, c.pos[l.a.to_u64()], c.pos[l.b.to_u64()]).distance(point)
+        if dist <= radius {
+            snap(mut c, k)
+        } else if dist < nearest_dist {
+            nearest_dist = dist
+            nearest = k
+            found = true
+        }
+    }
+    if c.snapped.len() == before && found {
+        snap(mut c, nearest)
+    }
+    let count = c.snapped.len() - before
+    if count > 0u64 {
+        refresh_damage(mut c)
+    }
+    count.to_u32()
+}
+
+/// Joins every snapped thread again. Particles stay where they are, and the sheet draws itself
+/// back together over the next steps; nothing tears until it has.
+pub fn Cloth.mend(mut c: Cloth) {
+    if c.snapped.is_empty() {
+        return
+    }
+    c.strays = find_strays(c)
+    let widest: f32 = 0.0
+    for k in 0u64..c.snapped.len() {
+        let link = c.snapped[k].to_u64()
+        let l = c.links[link]
+        widest = std.f32.max(widest, c.pos[l.a.to_u64()].distance(c.pos[l.b.to_u64()]))
+        c.links[link].compliance = c.stretch_compliance
+    }
+    c.mend_speed = std.f32.max(MEND_SPEED, widest / MEND_REEL)
+    c.snapped.clear()
+    c.run_budget = 0.0
+    c.mending = MEND_TIME
+    refresh_damage(mut c)
+}
+
+/// Number of snapped threads.
+pub fn Cloth.torn_count(c: Cloth) -> u64 {
+    c.snapped.len()
+}
+
+/// Changes whenever threads snap or are mended, so index buffers are rebuilt only when needed.
+pub fn Cloth.damage_version(c: Cloth) -> u32 {
+    c.damage_version
+}
+
+/// Mean strain of the intact threads at a render vertex. Negative means the fabric is slack.
+pub fn Cloth.strain_at(c: Cloth, vertex: u32) -> f32 {
+    if vertex.to_u64() >= c.vertex_particle.len() {
+        return 0.0
+    }
+    let i = c.vertex_particle[vertex.to_u64()].to_u64()
+    let sum: f32 = 0.0
+    let count: f32 = 0.0
+    for at in c.around_start[i].to_u64()..c.around_start[i + 1u64].to_u64() {
+        let k = c.around[at].to_u64()
+        if c.links[k].compliance != SNAPPED {
+            sum += strain_of(c, k)
+            count += 1.0
+        }
+    }
+    if count > 0.0 { sum / count } else { 0.0 }
+}
+
+/// Fraction of the threads at a render vertex that have snapped, from 0 to 1.
+pub fn Cloth.damage_at(c: Cloth, vertex: u32) -> f32 {
+    if c.snapped.is_empty() || vertex.to_u64() >= c.vertex_particle.len() {
+        return 0.0
+    }
+    let i = c.vertex_particle[vertex.to_u64()].to_u64()
+    let first = c.around_start[i].to_u64()
+    let end = c.around_start[i + 1u64].to_u64()
+    let gone: f32 = 0.0
+    for at in first..end {
+        if c.links[c.around[at].to_u64()].compliance == SNAPPED {
+            gone += 1.0
+        }
+    }
+    if end > first { gone / (end - first).to_f32() } else { 0.0 }
+}
+
+/// Render-vertex indices of the triangles that are still closed.
+pub fn Cloth.live_indices(c: Cloth) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(c.render_tris.len())
+    for t in 0u64..c.open.len() {
+        if !c.open[t] {
+            for k in 0u64..3u64 {
+                out.push(c.render_tris[t * 3u64 + k])
+            }
+        }
+    }
+    out
+}
+
+/// Two stubs per snapped thread: where each hangs on, and the direction it points in, about a
+/// third of the thread long.
+pub fn Cloth.loose_ends(c: Cloth) -> Vec<(math.Vec3, math.Vec3)> {
+    let out: Vec<(math.Vec3, math.Vec3)> = Vec.with_capacity(c.snapped.len() * 2u64)
+    for k in c.snapped {
+        let l = c.links[k.to_u64()]
+        let a = c.pos[l.a.to_u64()]
+        let b = c.pos[l.b.to_u64()]
+        let stub = (b.sub(a).try_normalize() ?? c.normals[l.a.to_u64()]).scale(l.rest / 3.0)
+        out.push((a, stub))
+        out.push((b, stub.neg()))
+    }
+    out
+}
+
+/// First closed triangle that `ray` meets, from either side. `dist` is in world units even when
+/// the ray direction is not a unit vector.
+pub fn Cloth.raycast(c: Cloth, ray: math.Ray) -> Option<ClothHit> {
+    if !ray.is_finite() {
+        return .None
+    }
+    let .Some(dir) = ray.dir.try_normalize() else {
+        return .None
+    }
+    let best: Option<ClothHit> = .None
+    let best_dist = std.f32.INFINITY
+    for t in 0u64..c.open.len() {
+        if c.open[t] {
+            continue
+        }
+        let p0 = c.pos[c.tris[t * 3u64].to_u64()]
+        let e1 = c.pos[c.tris[t * 3u64 + 1u64].to_u64()].sub(p0)
+        let e2 = c.pos[c.tris[t * 3u64 + 2u64].to_u64()].sub(p0)
+        let across = dir.cross(e2)
+        let det = e1.dot(across)
+        if std.f32.abs(det) <= 1e-12 {
+            continue
+        }
+        let from = ray.origin.sub(p0)
+        let u = from.dot(across) / det
+        // A hair of tolerance keeps rays from slipping between two triangles.
+        if u < -1e-5 || u > 1.000_01 {
+            continue
+        }
+        let turn = from.cross(e1)
+        let v = dir.dot(turn) / det
+        let dist = e2.dot(turn) / det
+        if v < -1e-5 || u + v > 1.000_01 || dist < 0.0 || dist >= best_dist {
+            continue
+        }
+        let normal = e1.cross(e2).normalize_or_zero()
+        best_dist = dist
+        best = .Some(ClothHit {
+            dist
+            point: ray.origin.add(dir.scale(dist))
+            normal: if normal.dot(dir) > 0.0 { normal.neg() } else { normal }
+            vertices: [c.render_tris[t * 3u64], c.render_tris[t * 3u64 + 1u64], c.render_tris[t * 3u64 + 2u64]]
+            weights: math.Vec3.new(1.0 - u - v, u, v)
+        })
+    }
+    best
 }
 
 /// Advances the sheet by `dt` under gravity and wind, colliding with `set` and with itself.
@@ -626,8 +1438,11 @@ pub fn Cloth.step(mut c: Cloth, set: dasp.col.ShapeSet, gravity: math.Vec3, wind
     }
     let substeps = if c.config.substeps == 0u32 { 1u32 } else { c.config.substeps }
     let h = dt / substeps.to_f32()
-    let keep = 1.0 / (1.0 + std.f32.max(c.config.damping, 0.0) * h)
+    let damping = std.f32.max(c.config.damping, if c.mending > 0.0 { MEND_DAMPING } else { 0.0 })
+    let keep = 1.0 / (1.0 + damping * h)
     let n = c.pos.len()
+    let pull = plan_pull(mut c, gravity, h, dt)
+    let speed_limit = if c.mending > 0.0 { c.mend_speed } else { MAX_SPEED }
     for step in 0u32..substeps {
         let done = (step + 1u32).to_f32() / substeps.to_f32()
         apply_air(mut c, h)
@@ -642,29 +1457,41 @@ pub fn Cloth.step(mut c: Cloth, set: dasp.col.ShapeSet, gravity: math.Vec3, wind
             let p = c.pins[k]
             c.pos[p.particle.to_u64()] = p.from.lerp(p.to, done)
         }
-        solve_links(mut c, h)
+        if !c.strays.is_empty() {
+            lead_strays(mut c, h)
+        }
+        solve_grips(mut c, pull, h, done)
+        solve_links(mut c, h, gravity.length() * TETHER_LIFT * h * h)
         solve_self(mut c, pairs, keep_apart)
         solve_colliders(mut c, shapes, touching, h, dt * (1.0 - done))
         for i in 0u64..n {
             let v = c.pos[i].sub(c.prev[i]).scale(1.0 / h)
             let speed_sq = v.length_sq()
-            c.vel[i] = if speed_sq > MAX_SPEED * MAX_SPEED { v.scale(MAX_SPEED / std.f32.sqrt(speed_sq)) } else { v }
+            if speed_sq > speed_limit * speed_limit {
+                c.vel[i] = v.scale(speed_limit / std.f32.sqrt(speed_sq))
+                // Mended threads can span the whole tear. Reeling them in slowly keeps it from cracking
+                // like a whip.
+                if c.mending > 0.0 && c.inv_mass[i] > 0.0 {
+                    c.pos[i] = c.prev[i].add(c.vel[i].scale(h))
+                }
+            } else {
+                c.vel[i] = v
+            }
         }
     }
     for k in 0u64..c.pins.len() {
         c.pins[k].from = c.pins[k].to
     }
+    update_damage(mut c, dt)
     refresh_normals(mut c)
 }
 
-/// Largest edge stretch as a fraction of rest length: 0.05 means some edge is 5% too long.
+/// Largest stretch of an intact edge as a fraction of rest length: 0.05 means some edge is 5% too long.
 pub fn Cloth.max_strain(c: Cloth) -> f32 {
     let worst: f32 = 0.0
     for k in 0u64..c.stretch_links {
-        let l = c.links[k]
-        if l.rest > 0.0 {
-            let len = c.pos[l.a.to_u64()].distance(c.pos[l.b.to_u64()])
-            worst = std.f32.max(worst, len / l.rest - 1.0)
+        if c.links[k].compliance != SNAPPED {
+            worst = std.f32.max(worst, strain_of(c, k))
         }
     }
     worst

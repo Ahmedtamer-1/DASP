@@ -1,0 +1,405 @@
+/// Tests for knit fabric: pinching, tearing, ladders, mending, and picking.
+namespace dasp.cloth
+
+/// Upright 1 m knit sheet centred on the origin, with its wale running up.
+priv fn knit_sheet(config: ClothConfig, seg: u32) -> Cloth fails { dasp.DaspError } {
+    let t = dasp.Transform3D.from_pos_rot(math.Vec3.ZERO, math.Quat.from_rotation_x(std.f32.PI * 0.5))
+    Cloth.sheet(1.0, 1.0, seg, seg, t, ClothConfig { wale: math.Vec3.Y, ..config })?
+}
+
+priv fn pin_border(mut c: Cloth) {
+    for i in 0u64..c.particle_count() {
+        let p = c.position(i.to_u32())
+        if std.f32.max(std.f32.abs(p.x), std.f32.abs(p.y)) > 0.499 {
+            c.pin(i.to_u32())
+        }
+    }
+}
+
+/// Pins the two borders facing `axis` and slowly pulls them apart to `1 + strain` times the width.
+priv fn stretch_apart(mut c: Cloth, axis: math.Vec3, strain: f32) {
+    let sides: Vec<(u32, math.Vec3)> = []
+    for i in 0u64..c.particle_count() {
+        let p = c.position(i.to_u32())
+        if std.f32.abs(p.dot(axis)) > 0.499 {
+            c.pin(i.to_u32())
+            sides.push((i.to_u32(), p))
+        }
+    }
+    for step in 1u32..41u32 {
+        for s in sides {
+            let (particle, from) = s
+            c.move_pin(particle, from.add(axis.scale(from.dot(axis) * strain * step.to_f32() / 40.0)))
+        }
+        calm(mut c, 1u32)
+    }
+    calm(mut c, 20u32)
+}
+
+priv fn calm(mut c: Cloth, steps: u32) {
+    simulate(mut c, dasp.col.ShapeSet.empty(), math.Vec3.ZERO, steps)
+}
+
+/// Pinches the middle and pulls it `far` out of the sheet, then waits for it to settle.
+priv fn pinch(mut c: Cloth, far: f32) -> u32 {
+    let mid = c.nearest_particle(math.Vec3.ZERO)
+    assert c.grab(c.position(mid), 0.1)
+    c.move_grab(math.Vec3.new(0.0, 0.0, far))
+    calm(mut c, 50u32)
+    mid
+}
+
+priv fn all_finite(c: Cloth) -> bool {
+    for i in 0u64..c.pos.len() {
+        if !c.pos[i].is_finite() || !c.vel[i].is_finite() || !c.normals[i].is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+/// Rest-space size of the damaged area.
+priv fn damage_size(c: Cloth) -> math.Vec3 {
+    let bounds = math.Aabb.EMPTY
+    for k in c.snapped {
+        bounds = bounds.expand(rest_middle(c, k))
+    }
+    bounds.max.sub(bounds.min)
+}
+
+test "knit gets heavier, stiffer, and tougher with denier" {
+    let last = ClothConfig.knit(5.0)
+    for d in [10.0f32, 20.0f32, 40.0f32, 80.0f32, 120.0f32] {
+        let next = ClothConfig.knit(d)
+        assert next.density > last.density
+        assert next.stretch_compliance < last.stretch_compliance
+        assert next.tear_strain > last.tear_strain
+        assert next.ladder_strain > last.ladder_strain
+        assert next.ladder_strain < next.tear_strain
+        last = next
+    }
+    assert ClothConfig.knit(-3.0) == ClothConfig.knit(5.0)
+    assert ClothConfig.knit(9000.0) == ClothConfig.knit(120.0)
+    assert std.f32.is_finite(ClothConfig.knit(std.f32.NAN).density)
+}
+
+test "hung knit carries its own weight" {
+    let c = knit_sheet(ClothConfig.knit(10.0), 32u32)?
+    assert pin_top(mut c, 0.5) == 33u64
+    calm(mut c, 180u32)
+    let (lo, _) = extent_y(c)
+    assert lo > -0.55 && lo < -0.45
+    assert c.torn_count() == 0u64
+}
+
+test "a pinch raises a smooth tent and springs back" {
+    let c = knit_sheet(ClothConfig.knit(10.0), 24u32)?
+    pin_border(mut c)
+    let mid = pinch(mut c, 0.42)
+    assert c.grabbing()
+    assert c.torn_count() == 0u64
+    assert c.max_strain() > 0.3
+    let peak = c.position(mid).z
+    assert peak > 0.12
+    // Walk from the peak to the pinned side: always downhill, and no cliff.
+    let last = peak
+    for k in 1u32..13u32 {
+        let z = c.position(mid + k).z
+        assert z < last
+        assert last - z < peak * 0.3
+        last = z
+    }
+    assert c.position(mid + 1u32).z > peak * 0.8
+    c.let_go()
+    assert !c.grabbing()
+    calm(mut c, 180u32)
+    assert std.f32.abs(c.position(mid).z) < 0.06
+    assert c.max_strain() < 0.1
+}
+
+test "sheer fabric gives more than dense fabric" {
+    let sheer = knit_sheet(ClothConfig.knit(10.0), 20u32)?
+    let dense = knit_sheet(ClothConfig.knit(80.0), 20u32)?
+    pin_border(mut sheer)
+    pin_border(mut dense)
+    let a = pinch(mut sheer, 0.3)
+    let b = pinch(mut dense, 0.3)
+    assert sheer.position(a).z > dense.position(b).z * 1.1
+    assert sheer.max_strain() > dense.max_strain() * 1.2
+    assert sheer.strain_at(a) > dense.strain_at(b)
+}
+
+test "a pinch holds about as well on a fine mesh as on a coarse one" {
+    let coarse = knit_sheet(ClothConfig.knit(20.0), 12u32)?
+    let fine = knit_sheet(ClothConfig.knit(20.0), 36u32)?
+    pin_border(mut coarse)
+    pin_border(mut fine)
+    let a = pinch(mut coarse, 0.25)
+    let b = pinch(mut fine, 0.25)
+    let ratio = fine.position(b).z / coarse.position(a).z
+    assert ratio > 0.8 && ratio < 1.25
+}
+
+test "sheer fabric tears where dense fabric holds, a few threads at a time" {
+    let sheer = knit_sheet(ClothConfig.knit(10.0), 24u32)?
+    let dense = knit_sheet(ClothConfig.knit(80.0), 24u32)?
+    pin_border(mut sheer)
+    pin_border(mut dense)
+    let _ = pinch(mut dense, 0.6)
+    assert dense.torn_count() == 0u64
+    assert sheer.grab(math.Vec3.ZERO, 0.1)
+    sheer.move_grab(math.Vec3.new(0.0, 0.0, 0.6))
+    let version = sheer.damage_version()
+    for _i in 0u32..90u32 {
+        let before = sheer.torn_count()
+        calm(mut sheer, 1u32)
+        assert sheer.torn_count() - before <= MAX_SNAPS + MAX_RUNS
+        assert (sheer.torn_count() > before) == (sheer.damage_version() != version)
+        version = sheer.damage_version()
+    }
+    assert sheer.torn_count() > 10u64
+    let left = sheer.live_indices().len() / 3u64
+    assert left < sheer.triangle_count()
+    assert left * 2u64 > sheer.triangle_count()
+    assert dense.live_indices().len() / 3u64 == dense.triangle_count()
+}
+
+test "the denser the fabric the more force a tear takes, but it can be torn" {
+    let c = knit_sheet(ClothConfig.knit(80.0), 20u32)?
+    pin_border(mut c)
+    let _ = pinch(mut c, 2.0)
+    assert c.torn_count() > 0u64
+}
+
+test "a snagged thread runs along the wale" {
+    let c = knit_sheet(ClothConfig.knit(10.0), 24u32)?
+    stretch_apart(mut c, math.Vec3.X, 0.14)
+    assert c.torn_count() == 0u64
+    assert c.snag(math.Vec3.new(0.02, 0.0, 0.0), 0.0) == 1u32
+    calm(mut c, 5u32)
+    let early = damage_size(c).y
+    calm(mut c, 40u32)
+    let size = damage_size(c)
+    assert early < 0.4
+    assert size.y > 0.6
+    assert size.y > size.x * 4.0
+}
+
+test "the wale setting turns the ladder" {
+    let c = knit_sheet(ClothConfig.knit(10.0), 24u32)?
+    c.config.wale = math.Vec3.X.scale(5.0)
+    stretch_apart(mut c, math.Vec3.Y, 0.14)
+    assert c.torn_count() == 0u64
+    assert c.snag(math.Vec3.new(0.0, 0.02, 0.0), 0.0) == 1u32
+    calm(mut c, 45u32)
+    let size = damage_size(c)
+    assert size.x > 0.6
+    assert size.x > size.y * 4.0
+}
+
+test "ladders need both tension and a ladder limit" {
+    let slack = knit_sheet(ClothConfig.knit(10.0), 16u32)?
+    stretch_apart(mut slack, math.Vec3.X, 0.0)
+    assert slack.snag(math.Vec3.ZERO, 0.0) == 1u32
+    calm(mut slack, 40u32)
+    assert slack.torn_count() == 1u64
+    let firm = knit_sheet(ClothConfig.knit(10.0), 16u32)?
+    firm.config.ladder_strain = 0.0
+    stretch_apart(mut firm, math.Vec3.X, 0.14)
+    assert firm.snag(math.Vec3.ZERO, 0.0) == 1u32
+    calm(mut firm, 40u32)
+    assert firm.torn_count() == 1u64
+}
+
+test "mending closes a tear and the sheet settles" {
+    let c = knit_sheet(ClothConfig.knit(10.0), 20u32)?
+    pin_border(mut c)
+    let whole = c.live_indices()
+    let mid = pinch(mut c, 0.8)
+    assert c.torn_count() > 10u64
+    c.let_go()
+    let before = c.position(mid)
+    let version = c.damage_version()
+    c.mend()
+    assert c.damage_version() != version
+    assert c.position(mid) == before
+    assert c.torn_count() == 0u64
+    assert c.live_indices() == whole
+    assert c.loose_ends().is_empty()
+    assert c.damage_at(mid) == 0.0
+    calm(mut c, 240u32)
+    assert c.torn_count() == 0u64
+    assert c.max_strain() < 0.12
+    assert std.f32.abs(c.position(mid).z) < 0.06
+    // Mending a whole sheet changes nothing.
+    let settled = c.damage_version()
+    c.mend()
+    assert c.damage_version() == settled
+}
+
+test "mending brings back a piece that fell off, without a tangle" {
+    let c = knit_sheet(ClothConfig.knit(20.0), 20u32)?
+    let _ = pin_top(mut c, 0.5)
+    for k in 0u32..21u32 {
+        let _ = c.snag(math.Vec3.new(k.to_f32() * 0.05 - 0.5, 0.0, 0.0), 0.04)
+    }
+    let foot = c.nearest_particle(math.Vec3.new(0.5, -0.5, 0.0))
+    calm(mut c, 60u32)
+    assert c.position(foot).y < -2.0
+    assert c.position(c.nearest_particle(math.Vec3.new(0.0, 0.5, 0.0))).y > 0.49
+    c.mend()
+    for _i in 0u32..240u32 {
+        calm(mut c, 1u32)
+        assert c.torn_count() == 0u64
+    }
+    assert c.position(foot).distance(math.Vec3.new(0.5, -0.5, 0.0)) < 0.1
+    assert c.max_strain() < 0.12
+}
+
+test "pins hold and nothing explodes under violent pulling" {
+    for denier in [5.0f32, 120.0f32] {
+        let c = knit_sheet(ClothConfig.knit(denier), 14u32)?
+        pin_border(mut c)
+        let held: Vec<math.Vec3> = []
+        for p in c.pins {
+            held.push(c.position(p.particle))
+        }
+        let corner = c.position(c.nearest_particle(math.Vec3.new(0.4, 0.4, 0.0)))
+        assert c.grab(corner, 0.4)
+        for i in 0u32..80u32 {
+            let far = if i % 2u32 == 0u32 { 1e6 } else { -1e6 }
+            c.move_grab(math.Vec3.new(far, -far, far))
+            calm(mut c, 1u32)
+            assert all_finite(c)
+        }
+        for i in 0u64..held.len() {
+            assert c.position(c.pins[i].particle).distance(held[i]) < 0.000_1
+        }
+        for i in 0u64..c.pos.len() {
+            assert c.pos[i].length() < 20.0
+        }
+    }
+}
+
+test "grabbing skips pinned particles and empty space" {
+    let fixed = knit_sheet(ClothConfig.knit(20.0), 8u32)?
+    assert fixed.pin_near(math.Vec3.ZERO, 2.0) == fixed.particle_count()
+    assert !fixed.grab(math.Vec3.ZERO, 0.5)
+    let c = knit_sheet(ClothConfig.knit(20.0), 8u32)?
+    pin_border(mut c)
+    assert !c.grab(math.Vec3.new(9.0, 0.0, 0.0), 0.5)
+    assert !c.grab(math.Vec3.new(std.f32.NAN, 0.0, 0.0), 0.5)
+    assert !c.grab(math.Vec3.ZERO, std.f32.INFINITY)
+    assert !c.grabbing()
+    assert c.grab(math.Vec3.ZERO, 0.0)
+    c.move_grab(math.Vec3.new(0.0, std.f32.NAN, 0.0))
+    calm(mut c, 10u32)
+    assert all_finite(c)
+    assert c.position(c.nearest_particle(math.Vec3.ZERO)).length() < 0.02
+}
+
+test "a loose sheet can be lifted by a pinch without tearing" {
+    for denier in [10.0f32, 80.0f32] {
+        let c = knit_sheet(ClothConfig.knit(denier), 16u32)?
+        let top = c.nearest_particle(math.Vec3.new(0.0, 0.5, 0.0))
+        assert c.grab(c.position(top), 0.1)
+        for i in 0u32..120u32 {
+            c.move_grab(math.Vec3.new(0.0, 0.5 + i.to_f32() / 119.0, 0.0))
+            calm(mut c, 1u32)
+        }
+        assert c.position(top).y > 1.3
+        assert c.torn_count() == 0u64
+    }
+}
+
+test "a ray finds the sheet from either side and passes through holes" {
+    let c = knit_sheet(ClothConfig.knit(10.0), 10u32)?
+    let at = math.Vec3.new(0.13, 0.07, 0.0)
+    for side in [2.0f32, -2.0f32] {
+        // Direction length must not change the reported distance.
+        let ray = math.Ray.new(math.Vec3.new(at.x, at.y, side), math.Vec3.new(0.0, 0.0, -side * 3.0))
+        let .Some(hit) = c.raycast(ray) else {
+            assert false
+            return
+        }
+        assert std.f32.abs(hit.dist - 2.0) < 0.001
+        assert hit.point.distance(at) < 0.001
+        assert hit.normal.z * side > 1.99
+        let sum = math.Vec3.ZERO
+        let weights = [hit.weights.x, hit.weights.y, hit.weights.z]
+        for k in 0u64..3u64 {
+            sum = sum.add(c.position(c.vertex_particle[hit.vertices[k].to_u64()]).scale(weights[k]))
+        }
+        assert sum.distance(at) < 0.001
+    }
+    let ray = math.Ray.new(math.Vec3.new(at.x, at.y, 2.0), math.Vec3.NEG_Z)
+    assert c.snag(at, 0.06) > 2u32
+    assert c.raycast(ray).is_none()
+    c.mend()
+    assert c.raycast(ray).is_some()
+    assert c.raycast(math.Ray.new(ray.origin, math.Vec3.Z)).is_none()
+    assert c.raycast(math.Ray.new(ray.origin, math.Vec3.ZERO)).is_none()
+    assert c.raycast(math.Ray.new(ray.origin, math.Vec3.splat(std.f32.NAN))).is_none()
+}
+
+test "damage reads out per vertex and as loose ends" {
+    let c = knit_sheet(ClothConfig.knit(10.0), 10u32)?
+    let mid = c.nearest_particle(math.Vec3.ZERO)
+    assert c.damage_at(mid) == 0.0
+    let count = c.snag(math.Vec3.ZERO, 0.01)
+    assert count >= 4u32
+    assert c.snag(math.Vec3.ZERO, 0.01) <= 1u32
+    assert c.damage_at(mid) == 1.0
+    assert c.strain_at(mid) == 0.0
+    let rim = c.damage_at(mid + 1u32)
+    assert rim > 0.0 && rim < 1.0
+    assert c.damage_at(0u32) == 0.0
+    let ends = c.loose_ends()
+    assert ends.len() == c.torn_count() * 2u64
+    for e in ends {
+        let (_, out) = e
+        assert out.length() > 0.03 && out.length() < 0.05
+    }
+    assert c.damage_at(99_999u32) == 0.0
+    assert c.strain_at(99_999u32) == 0.0
+    assert c.snag(math.Vec3.new(0.0, 0.0, 5.0), 0.1) == 0u32
+    assert c.snag(math.Vec3.new(0.0, std.f32.NAN, 0.0), 0.1) == 0u32
+}
+
+test "strain is read through render vertices on a welded mesh" {
+    let cube = dasp.geom.cube(1.0)
+    let c = Cloth.from_mesh(cube, math.Mat4.IDENTITY, ClothConfig.knit(20.0))?
+    assert c.live_indices() == cube.indices
+    for i in 0u64..c.pos.len() {
+        c.pos[i] = c.pos[i].scale(1.5)
+    }
+    for v in 0u32..24u32 {
+        assert std.f32.abs(c.strain_at(v) - 0.5) < 0.001
+    }
+}
+
+test "default cloth never tears" {
+    let c = banner(1.0, 1.0, 12u32, 12u32, 0.5)
+    pin_border(mut c)
+    assert c.snag(math.Vec3.ZERO, 0.5) == 0u32
+    let _ = pinch(mut c, 5.0)
+    calm(mut c, 60u32)
+    assert c.torn_count() == 0u64
+    assert c.damage_version() == 0u32
+    assert c.live_indices().len() / 3u64 == c.triangle_count()
+    assert all_finite(c)
+}
+
+test "cloth that hardly stretches tears too, and the cut piece falls" {
+    let c = knit_sheet(ClothConfig { tear_strain: 0.3 }, 12u32)?
+    let _ = pin_top(mut c, 0.5)
+    calm(mut c, 60u32)
+    assert c.torn_count() == 0u64
+    for k in 0u32..13u32 {
+        let _ = c.snag(math.Vec3.new(k.to_f32() / 12.0 - 0.5, 0.0, 0.0), 0.06)
+    }
+    calm(mut c, 60u32)
+    let (lo, hi) = extent_y(c)
+    assert lo < -2.0
+    assert hi > 0.49
+}
