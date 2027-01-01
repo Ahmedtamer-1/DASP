@@ -85,6 +85,8 @@ pub struct Hero {
     /// Which body of the library.
     pub body: u64
     priv shape: app.shape.Shape
+    /// The shape that the simulated clothes were cut for. Sculpting leaves it behind.
+    priv cut: app.shape.Shape
     pub rig: app.sim.Rig
     priv look: dasp_play.Look
     priv out: Vec<f32>
@@ -387,6 +389,11 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
     let same = known && old[0].body == b
     let sole = if c.has(app.pick.SHOES, "bare") { 0.0 } else { lib.bodies.items[b].sole }
     let rig = new_rig(lib.bodies.items[b], shape, c.get(app.dial.HEIGHT), sole)
+    if same {
+        // The one before goes on breathing or walking in the new measures.
+        std.mem.swap(mut rig, mut old[0].rig)
+        rig.walker.reshape(shape.joints(), lib.bodies.items[b].soles, c.get(app.dial.HEIGHT), sole)
+    }
     let pose = if same { old[0].pose.clone() } else { rig.walk(TICK, 0.0, math.Vec3.ZERO) }
     let tops = 0u32
     for w in worn {
@@ -400,7 +407,9 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
     let .Some(look) = dasp_play.look_of(skin_of(lib.bodies.items[b], shape, sole > 0.0), lib.bodies.items[b].skin_tris, binds(lib.bodies.items[b].skin_holds), room_for(c, lib, worn)) else {
         fail app.pack.Trouble { why: "the body could not be built" }
     }
-    let hand = same && old[0].shape.same(shape) && old[0].c.tucked() == c.tucked() && old[0].sole == sole && old[0].hung
+    let keep = same && old[0].c.tucked() == c.tucked() && old[0].hung
+    // Cloth cut for this very shape is handed over as it is. Otherwise it is cut anew, and takes up where it was.
+    let hand = keep && old[0].cut.same(shape) && old[0].sole == sole
     let parts: Vec<Part> = []
     let at = 8u64
     let count = 0u64
@@ -411,12 +420,16 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
         let n = lib.garments.items[w].at.len()
         let part = Part { g: w, slot: about.slot, bit: about.bit, stuff, sim: about.moving, number: count, start: at, drift: [], worn: [] }
         if about.moving {
-            let taken = if hand { old[0].hand_over(w, stuff) } else { [] }
-            if taken.is_empty() {
+            let moved = if keep && !hand { old[0].drifted(lib, w, stuff) } else { [] }
+            let taken = if keep { old[0].hand_over(w, stuff) } else { [] }
+            if taken.is_empty() || !hand {
                 if !look.dress(hang(lib.garments.items[w], shape), lib.garments.items[w].tris, binds(lib.garments.items[w].holds), stuff, about.slot == app.body.TOP, c.tucked(), false) {
                     fail app.pack.Trouble { why: "${about.name} could not be put on" }
                 }
                 fresh = true
+                for t in taken {
+                    let _ = look.take_up(count, t, moved)
+                }
             } else {
                 look.pieces.append_move(move taken)
             }
@@ -453,7 +466,7 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
         bones_was: pose.bones.clone(), model_was: pose.model, sway, sway_was: sway, style: style_of(hair_name), hair, hair_from, brows
         brow_guides: lib.bodies.items[b].brows.to_u32(), down: app.gpu.Buffer {}, down_face: 0u32, down_body: 0u32, skull: skull_of(lib.bodies.items[b], shape), eyes: eyes_of(lib.bodies.items[b])
         mind: if known { old[0].mind } else { app.face.Mind.new() }, feel: app.face.Feel {}, watch: .None, moods: moods_of(mut g, lib.bodies.items[b], body_rest, shape)
-        version: -1.0, torn: false, sole, stale: -1.0, bare: false, slid: 0.0, shape, body_rest, pose
+        version: -1.0, torn: false, sole, stale: -1.0, bare: false, slid: 0.0, cut: shape.clone(), shape, body_rest, pose
     }
     h.paint(lib, c)
     h.cover(mut g, lib)
@@ -504,6 +517,18 @@ priv fn Hero.hand_over(mut h: Hero, g: u64, stuff: u32) -> Vec<dasp_play.Piece> 
         }
     }
     []
+}
+/// How far sculpting has taken each vertex of a simulated garment since it was hung, as the body stands now.
+priv fn Hero.drifted(h: Hero, lib: app.library.Library, g: u64, stuff: u32) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.filled(lib.garments.items[g].at.len(), math.Vec3.ZERO)
+    for p in h.parts {
+        if p.g == g && p.sim && p.stuff == stuff {
+            for j in 0u64..p.drift.len() {
+                out[j] = carry(h.pose.bones, lib.garments.items[g].holds[j], p.drift[j], 0.0)
+            }
+        }
+    }
+    out
 }
 /// Changes what needs no new clothes: colors, prints, and the face.
 pub fn Hero.paint(mut h: Hero, lib: app.library.Library, c: app.character.Character) {
@@ -558,12 +583,12 @@ pub fn place_in(list: [str], word: str) -> i32 {
 pub fn Hero.sculpt(mut h: Hero, lib: app.library.Library, mut g: app.gpu.Gpu, c: app.character.Character) needs { app.gpu.Card, std.Unsafe, std.tasks.Tasks } {
     let b = h.body
     let shape = app.shape.Shape.new(c, lib.bodies.items[b].joints, [lib.bodies.items[b].eyes[0].at, lib.bodies.items[b].eyes[1].at])
-    if c.get(app.dial.HEIGHT) != h.c.get(app.dial.HEIGHT) {
-        h.rig.walker.resize(c.get(app.dial.HEIGHT), h.sole)
-    }
     let bent = !shape.same(h.shape)
+    if bent || c.get(app.dial.HEIGHT) != h.c.get(app.dial.HEIGHT) {
+        // The same skeleton goes on living, only with other measures.
+        h.rig.walker.reshape(shape.joints(), lib.bodies.items[b].soles, c.get(app.dial.HEIGHT), h.sole)
+    }
     if bent {
-        h.rig = new_rig(lib.bodies.items[b], shape, c.get(app.dial.HEIGHT), h.sole)
         let tops = 0u32
         for p in h.parts {
             if p.slot == app.body.TOP {
@@ -595,10 +620,8 @@ pub fn Hero.sculpt(mut h: Hero, lib: app.library.Library, mut g: app.gpu.Gpu, c:
         g.free(h.brows.guides)
         h.brows.guides = g.fixed(guides_of(lib.bodies.items[b].face, shape))
         h.skull = skull_of(lib.bodies.items[b], shape)
-        for m in h.moods {
-            g.free(m)
-        }
-        h.moods = moods_of(mut g, lib.bodies.items[b], h.body_rest, shape)
+        // Expressions are fitted again once the dial is let go: that takes longer than all the rest together, and
+        // they only say how far the face moves from where it is.
         h.stale = 0.0
         h.shape = shape
     }
@@ -838,6 +861,10 @@ priv fn Hero.clothe(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library, r
                 }
             }
         }
+        // What was sculpted since the cloth was hung. Where it goes along with the skin, below, that is in the skin.
+        for j in 0u64..h.parts[i].drift.len() {
+            put_at(mut out, j * 8u64, at_of(out, j * 8u64).add(carry(h.pose.bones, lib.garments.items[k].holds[j], h.parts[i].drift[j], 0.0)))
+        }
         // Cloth that is caught between arm and chest has nowhere to go. There, and where it lies on the shoulders, it
         // goes along with the skin instead.
         for w in h.parts[i].worn {
@@ -847,9 +874,6 @@ priv fn Hero.clothe(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library, r
             let n = carry(h.pose.bones, hold, w.n, 0.0).normalize_or_zero()
             put_at(mut out, o, at_of(out, o).lerp(to, w.much))
             put_at(mut out, o + 3u64, at_of(out, o + 3u64).lerp(n, w.much).normalize_or_zero())
-        }
-        for j in 0u64..h.parts[i].drift.len() {
-            put_at(mut out, j * 8u64, at_of(out, j * 8u64).add(carry(h.pose.bones, lib.garments.items[k].holds[j], h.parts[i].drift[j], 0.0)))
         }
         h.pieces[i + 1u64].next = move out
     }
@@ -917,4 +941,116 @@ pub fn Hero.tan(h: Hero) -> [f32; 3] {
     }
     let l = app.character.light(c)
     [l[0] * 0.62 / 0.47, l[1] * 0.62 / 0.255, l[2] * 0.62 / 0.175]
+}
+priv fn walker_of(b: app.body.Body, weight: f32, height: f32) -> (app.shape.Shape, app.sim.Rig) {
+    let c = app.character.Character.new()
+    c.set(app.dial.WEIGHT, weight)
+    let s = app.shape.Shape.new(c, b.joints, [b.eyes[0].at, b.eyes[1].at])
+    let rig = new_rig(b, s, height, b.sole)
+    (s, rig)
+}
+/// Where the ankles are in the world, and the head.
+priv fn stands(s: app.shape.Shape, p: app.sim.Pose) -> [math.Vec3; 3] {
+    let out: [math.Vec3; 3] = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let bones: [u64; 3] = [16u64, 20u64, 5u64]
+    for i in 0u64..3u64 {
+        out[i] = p.model.transform_point3(app.sim.through(p.bones, bones[i], s.rest_joint(bones[i]), 1.0))
+    }
+    out
+}
+test "sculpting does not start the pose anew, and feet stay on the floor at every size and weight" {
+    provide { std.sys.Host } {
+        for sex in ["f", "m"] {
+            let b = app.body.Body.read("play/web", sex)?
+            for speed in [0.0f32, 1.4] {
+                let (plain, rig) = walker_of(b, 0.0, 1.0)
+                let (_, twin) = walker_of(b, 0.0, 1.0)
+                for _ in 0u64..150u64 {
+                    let _ = rig.walk(0.016666668, speed, math.Vec3.ZERO)
+                    let _ = twin.walk(0.016666668, speed, math.Vec3.ZERO)
+                }
+                // The same measures again change nothing: it breathes and walks on.
+                rig.walker.reshape(plain.joints(), b.soles, 1.0, b.sole)
+                let a = stands(plain, rig.walk(0.016666668, speed, math.Vec3.ZERO))
+                let t = stands(plain, twin.walk(0.016666668, speed, math.Vec3.ZERO))
+                for i in 0u64..3u64 {
+                    assert a[i].distance(t[i]) < 0.0005
+                }
+            }
+            let (plain, rig) = walker_of(b, 0.0, 1.0)
+            let first = stands(plain, rig.walk(0.016666668, 0.0, math.Vec3.ZERO))
+            for _ in 0u64..60u64 {
+                let _ = rig.walk(0.016666668, 0.0, math.Vec3.ZERO)
+            }
+            // A drag to both ends and back, a little at every frame, as a dial is moved.
+            for k in 0u64..=120u64 {
+                let x = std.f32.sin(k.to_f32() / 120.0 * std.f32.TAU)
+                let tall = 1.0 + 0.08 * x
+                let (s, _) = walker_of(b, x, tall)
+                rig.walker.reshape(s.joints(), b.soles, tall, b.sole)
+                let now = stands(s, rig.walk(0.016666668, 0.0, math.Vec3.ZERO))
+                for i in 0u64..2u64 {
+                    assert std.f32.abs(now[i].y - first[i].y * tall) < 0.004
+                    assert std.f32.abs(now[i].x - first[i].x * tall) < 0.01 && std.f32.abs(now[i].z - first[i].z * tall) < 0.01
+                }
+                assert std.f32.abs(now[2].y - first[2].y * tall) < 0.01
+            }
+        }
+    }
+}
+/// Every point of the simulated clothes in the world.
+priv fn cloth_of_hero(h: Hero) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for i in 0u64..h.parts.len() {
+        if h.parts[i].sim {
+            for k in 0u64..(h.pieces[i + 1u64].next.len() / 8u64) {
+                out.push(h.pose.model.transform_point3(at_of(h.pieces[i + 1u64].next, k * 8u64)))
+            }
+        }
+    }
+    out
+}
+/// How far two lists of points are apart, on the whole.
+priv fn apart(a: Vec<math.Vec3>, b: Vec<math.Vec3>) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0u64..a.len() {
+        sum += a[i].distance(b[i])
+    }
+    sum / a.len().to_f32()
+}
+priv fn live(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library, frames: u64) needs { app.gpu.Card, std.Unsafe } {
+    for _ in 0u64..frames {
+        let p = h.rig.walk(0.016666668, 0.0, math.Vec3.ZERO)
+        h.step(mut g, lib, move p, math.Vec3.ZERO)
+    }
+}
+test "clothes hung anew after sculpting are cut for the new body, and take up where they were" {
+    provide { std.sys.Host, std.Unsafe, app.gpu.Card } {
+        provide { std.tasks.PoolTasks } {
+            // Cloth is put on the card, so this needs a Vulkan device, as the program does. One in software will do.
+            let g = app.gpu.open([], false)?
+            g.start(0u64, true)?
+            let lib = app.library.Library.new("play/web")
+            let c = app.character.Character.new()
+            c.choose(app.pick.TOP, "tee")
+            c.choose(app.pick.BOTTOM, "jeans")
+            let h = Hero.new(mut lib, mut g, c, move Option.None<Hero>)?
+            live(mut h, mut g, lib, 90u64)
+            let before = cloth_of_hero(h)
+            c.set(app.dial.WEIGHT, 1.0)
+            h.sculpt(lib, mut g, c)
+            live(mut h, mut g, lib, 1u64)
+            let sculpted = cloth_of_hero(h)
+            assert apart(before, sculpted) > 0.003
+            let new = Hero.new(mut lib, mut g, c, move Option.Some(move h))?
+            let hung = cloth_of_hero(new)
+            // Not back to the cloth of the thin body, and not falling into place again.
+            assert new.cut.same(new.shape)
+            assert apart(sculpted, hung) < 0.004 && apart(sculpted, hung) < 0.5 * apart(before, hung)
+            live(mut new, mut g, lib, 30u64)
+            assert apart(hung, cloth_of_hero(new)) < 0.012
+            new.free(mut g)
+            g.idle()
+        }
+    }
 }

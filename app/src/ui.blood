@@ -292,6 +292,10 @@ pub struct Ui {
     priv at: [f32; 2] = [-1.0, -1.0]
     /// What the pointer holds.
     pub held: u64 = 0u64
+    /// How far beside the middle of a knob it was taken hold of.
+    priv grip: f32 = 0.0
+    /// A double click put the dial back, and it stays there until the button is let go.
+    priv spent: bool = false
     pub typing: u64 = 0u64
     priv glow: Map<u64, f32>
     priv scroll: Map<u64, Scroll>
@@ -509,20 +513,29 @@ pub fn Ui.slider(mut ui: Ui, name: str, r: Rect, title: str, mut v: f32, lo: f32
     let m = Moved {}
     let holds = ui.held == i
     if holds {
-        let part = std.f32.clamp((ui.at[0] - track.x - 8.0) / (track.w - 16.0), 0.0, 1.0)
-        let to = lo + (hi - lo) * part
-        if std.f32.abs(to - usual) < (hi - lo) * 0.018 {
-            to = usual
+        let knob = track.x + 8.0 + (track.w - 16.0) * (v - lo) / (hi - lo)
+        if ui.input.pressed {
+            // A knob that is taken hold of beside its middle does not jump there.
+            let off = ui.at[0] - knob
+            ui.grip = if std.f32.abs(off) <= 10.0 { off } else { 0.0 }
+            ui.spent = false
         }
-        if ui.input.double {
+        let part = std.f32.clamp((ui.at[0] - ui.grip - track.x - 8.0) / (track.w - 16.0), 0.0, 1.0)
+        let to = lo + (hi - lo) * part
+        // Near the usual value it catches there, but not while the knob has not moved.
+        if std.f32.abs(ui.at[0] - ui.grip - knob) > 0.01 && std.f32.abs(to - usual) < (hi - lo) * 0.018 {
             to = usual
+        } else if std.f32.abs(ui.at[0] - ui.grip - knob) <= 0.01 {
+            to = v
+        }
+        if ui.input.double && ui.input.pressed {
+            to = usual
+            ui.spent = true
+        } else if ui.spent {
+            to = v
         }
         m = Moved { now: to != v, begun: ui.input.pressed }
-        if ui.input.double && !ui.input.pressed {
-            m.now = false
-        } else {
-            v = to
-        }
+        v = to
     }
     m.ended = ui.input.released && holds
     let glow = ui.eased(i, t.over || holds)
@@ -868,4 +881,51 @@ test "the cover of a square is whole inside and half on a half pixel" {
     let b = raster(p)
     assert b.w == 3u64 && b.h == 2u64
     assert b.bits == [255u8, 255u8, 127u8, 255u8, 255u8, 127u8]
+}
+/// One frame of a dial with the pointer at `x`, on a track from 108 to 380 as it is on the Body page.
+priv fn dial_at(mut ui: Ui, mut v: f32, x: f32, pressed: bool, down: bool, double: bool) -> Moved {
+    ui.begin(app.input.Input { mouse: [x, 134.0], pressed, down, double, released: !down }, 1280u32, 720u32, 1.0, 0.016666668)
+    let m = ui.slider("weight", rect(100.0, 100.0, 288.0, 46.0), "Weight", mut v, -1.0, 1.0, 0.0)
+    ui.end()
+    m
+}
+test "a dial's knob stays under the pointer, and is not lost outside its track" {
+    provide { std.sys.Host } {
+        let ui = Ui.new("play/web")?
+        let v: f32 = 0.0
+        let m = dial_at(mut ui, mut v, 312.0, true, true, false)
+        assert m.begun && std.f32.abs(v - 0.5) < 0.001
+        for x in [330.0f32, 500.0, -40.0, 176.0] {
+            let _ = dial_at(mut ui, mut v, x, false, true, false)
+            assert std.f32.abs(v - std.f32.clamp((x - 108.0) / 136.0 - 1.0, -1.0, 1.0)) < 0.001
+        }
+        assert dial_at(mut ui, mut v, 176.0, false, false, false).ended
+        let _ = dial_at(mut ui, mut v, 300.0, false, false, false)
+        assert std.f32.abs(v + 0.5) < 0.001
+    }
+}
+test "a knob taken beside its middle does not jump, and then keeps its distance to the pointer" {
+    provide { std.sys.Host } {
+        let ui = Ui.new("play/web")?
+        let v: f32 = 0.5 // The knob is at 312.
+        assert !dial_at(mut ui, mut v, 318.0, true, true, false).now
+        assert v == 0.5
+        let _ = dial_at(mut ui, mut v, 352.0, false, true, false)
+        assert std.f32.abs(v - (0.5 + 34.0 / 136.0)) < 0.001
+    }
+}
+test "a double click puts a dial back, and it stays while the button is held" {
+    provide { std.sys.Host } {
+        let ui = Ui.new("play/web")?
+        let v: f32 = 0.5
+        assert dial_at(mut ui, mut v, 340.0, true, true, true).now
+        assert v == 0.0
+        for x in [340.0f32, 341.0, 370.0] {
+            assert !dial_at(mut ui, mut v, x, false, true, false).now
+            assert v == 0.0
+        }
+        let _ = dial_at(mut ui, mut v, 370.0, false, false, false)
+        let _ = dial_at(mut ui, mut v, 370.0, true, true, false)
+        assert v > 0.8
+    }
 }

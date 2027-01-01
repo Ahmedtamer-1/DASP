@@ -237,6 +237,29 @@ pub fn Look.wear(mut l: Look, mesh: dasp.Mesh, held: Vec<bool>, drape: Vec<math.
     l.pieces.push(Piece { binds: moved_by, held: pins, cloth: c, is_top, was: at.clone(), hung: at, reach, hold, sewn })
 }
 
+/// Lets a garment that was just put on go on where `old`, the same garment on another shape of the body, is now,
+/// so that it does not fall into place a second time. `moved` says for each vertex how far the body has taken it
+/// since `old` was put on, as posed. False when they are not the same garment.
+pub fn Look.take_up(mut l: Look, piece: u64, old: Piece, moved: Vec<math.Vec3>) -> bool {
+    if piece >= l.pieces.len() || old.fresh {
+        return false
+    }
+    let n = l.pieces[piece].cloth.vertex_count()
+    if old.cloth.vertex_count() != n || moved.len() != n {
+        return false
+    }
+    let by: Vec<math.Vec3> = Vec.filled(l.pieces[piece].cloth.particle_count(), math.Vec3.ZERO)
+    for v in 0u64..n {
+        by[l.pieces[piece].cloth.particle_of(v.to_u32()).to_u64()] = moved[v]
+    }
+    if !l.pieces[piece].cloth.carry_on(old.cloth, by) {
+        return false
+    }
+    l.pieces[piece].was = points_of(l.pieces[piece].cloth)
+    l.pieces[piece].fresh = false
+    true
+}
+
 /// One step of the clothes on the pose in `record`, see `dasp.anim.Animator.record`.
 priv fn look_step(mut l: Look, record: Vec<f32>, wind: math.Vec3) {
     let under = follow_all(record, l.binds, l.shape)

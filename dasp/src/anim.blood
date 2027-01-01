@@ -249,6 +249,25 @@ pub fn Animator.new(move rig: Rig, scale: f32, sole: f32) -> Option<Animator> {
     .Some(Animator { rig, scale, sole, middle, touches, feet: [Foot {}, Foot {}], hands: [Hand {}, Hand {}] })
 }
 
+/// Gives a living body other proportions, size, and soles, without starting it anew: it goes on breathing or
+/// walking where it was. `joints` and `soles` are as in `Rig`.
+pub fn Animator.reshape(mut a: Animator, joints: Vec<math.Vec3>, soles: Vec<math.Vec3>, scale: f32, sole: f32) {
+    if joints.len() != a.rig.joints.len() || soles.len() != a.rig.soles.len() || !(scale > 0.1) {
+        return
+    }
+    // Feet that stand on something are remembered in the world. They move in or out with the body, or its legs
+    // would be left spread, or crossed.
+    let grown = scale / a.scale
+    let root = a.now.root.at
+    for side in 0u64..a.feet.len() {
+        a.feet[side].at = root.add(a.feet[side].at.sub(root).scale(grown))
+    }
+    a.rig.joints = joints.clone()
+    a.rig.soles = soles.clone()
+    a.scale = scale
+    a.sole = sole
+}
+
 // --- Small helpers ---------------------------------------------------------------------------------
 
 priv fn v3(x: f32, y: f32, z: f32) -> math.Vec3 {

@@ -198,3 +198,23 @@ test "a recorded drape is worn at once and stays there" {
     fresh.place(drape)
     assert fresh.position(40u32) == before
 }
+
+test "a sheet sewn anew goes on where the old one was" {
+    let old = banner(1.0, 1.0, 8u32, 8u32, 2.0)
+    let _ = pin_top(mut old, 2.0)
+    let none = dasp.col.ShapeSet { shapes: [] }
+    simulate(mut old, none, math.Vec3.new(0.0, 0.0, 3.0), 30u32)
+    // A wider one, as for a heavier body, moved a little aside.
+    let new = banner(1.1, 1.0, 8u32, 8u32, 2.0)
+    let _ = pin_top(mut new, 2.0)
+    let moved = math.Vec3.new(0.02, 0.0, 0.0)
+    assert new.carry_on(old, Vec.filled(new.particle_count(), moved))
+    for i in 0u32..new.particle_count().to_u32() {
+        assert new.position(i).distance(old.position(i).add(moved)) < 0.000001
+    }
+    let was = new.position(40u32)
+    simulate(mut new, none, math.Vec3.ZERO, 1u32)
+    assert new.position(40u32).distance(was) < 0.03
+    let other = banner(1.0, 1.0, 4u32, 4u32, 2.0)
+    assert !other.carry_on(old, Vec.filled(other.particle_count(), moved))
+}
