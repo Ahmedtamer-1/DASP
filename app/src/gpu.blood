@@ -26,7 +26,12 @@ pub struct Gpu {
     pub layout: u64 = 0u64
     set: u64 = 0u64
     samplers: [u64; 3] = [0u64, 0u64, 0u64]
+    /// The kinds of memory of the card. `real` is the card's own number of each, `room` how much it may hold and `used`
+    /// how much it does; these differ from the card's only for a check that imagines another card.
     kinds: Vec<app.vk.MemoryType> = []
+    real: Vec<u32> = []
+    room: Vec<u64> = []
+    used: Vec<u64> = []
     blocks: Vec<Block> = []
     next_texture: u32 = 0u32
     next_store: u32 = 0u32
@@ -38,7 +43,9 @@ priv struct Block { mem: u64, size: u64, kind: u32, image: bool, map: u64, free:
 @derive(Copy) pub struct Spot { block: u64 = 0u64, at: u64 = 0u64, size: u64 = 0u64 }
 @derive(Copy) priv enum Kind { Buffer, Image, View, Accel }
 @derive(Copy) priv struct Grave { time: u64, kind: Kind, raw: u64, spot: Spot }
-@derive(Copy, Eq) pub enum Home { Card, Upload, Readback }
+/// Where memory is wanted: on the card; written by us and read by the card every frame; only on the way to the card; or
+/// written by the card and read by us.
+@derive(Copy, Eq) pub enum Home { Card, Upload, Staging, Readback }
 
 /// `at` is its address for programs, `map` its address for us or 0.
 @derive(Copy) pub struct Buffer { pub raw: u64 = 0u64, spot: Spot = Spot {}, pub at: u64 = 0u64, pub map: u64 = 0u64, pub size: u64 = 0u64 }
@@ -222,6 +229,12 @@ pub fn Gpu.start(mut g: Gpu, surface: u64, no_rays: bool) -> () needs { Card, st
     let mem = g.pad.room(1024u64)
     app.vk.Vk.get_physical_device_memory_properties(g.phys, mem)
     g.kinds = app.raw.read_list<app.vk.MemoryType>(mem + 4u64, app.raw.read<u32>(mem).to_u64())
+    g.real = []
+    for i in 0u32..g.kinds.len().to_u32() {
+        g.real.push(i)
+    }
+    g.room = Vec.filled(g.kinds.len(), std.u64.MAX)
+    g.used = Vec.filled(g.kinds.len(), 0u64)
 
     let sharp = can.sampler_anisotropy != 0u32
     g.samplers = [g.sampler(1u32, 0u32, sharp)?, g.sampler(1u32, 2u32, false)?, g.sampler(0u32, 2u32, false)?]
@@ -280,32 +293,45 @@ priv fn Gpu.tables(mut g: Gpu, family: u32) -> () needs { Card, std.Unsafe } fai
     g.pool = app.raw.read<u64>(out)
 }
 
-/// A call that should not fail on a working card.
-priv fn sure(r: i32) {
+/// A call that should not fail on a working card. When it does, the program ends at once with a code that says why,
+/// which whoever watches over it puts into words: see `app.trouble`.
+priv fn sure(r: i32) needs { app.raw.C, std.Unsafe } {
     if r != app.vk.SUCCESS {
-        dbg(r)
+        die(r)
     }
-    assert r == app.vk.SUCCESS
+}
+/// 150 and on are Vulkan's results below zero, and 149 is any other.
+priv fn die(r: i32) needs { app.raw.C, std.Unsafe } {
+    app.raw.C.complain(c"DASP: a call to the graphics driver failed")
+    app.raw.C.quit(if r < 0i32 && r > -50i32 { 150i32 - r } else { 149i32 })
+    assert false
 }
 
 // --- Memory ---
-priv fn Gpu.kind(g: Gpu, bits: u32, home: Home) -> u32 {
-    let wishes = match home {
-        .Card => [1u32, 0u32]
-        .Upload => [7u32, 6u32]
-        .Readback => [14u32, 6u32]
+/// The numbers of the kinds of memory that would do for `home`, the best first. `bits` are the ones the thing can live
+/// in. Where the best is full, the next is used: a card without "resizable BAR", such as an RTX 2060 Super, has only
+/// about 214 MB that is both its own and written by us.
+priv fn fitting(kinds: Vec<app.vk.MemoryType>, bits: u32, home: Home) -> Vec<u32> {
+    // Properties a kind must have, and ones it should not: 1 the card's own, 2 seen by us, 4 kept in step, 8 cached.
+    let wishes: [[u32; 2]; 3] = match home {
+        .Card => [[1u32, 0u32], [0u32, 0u32], [0u32, 0u32]]
+        .Upload => [[7u32, 0u32], [6u32, 0u32], [6u32, 0u32]]
+        .Staging => [[6u32, 1u32], [6u32, 0u32], [6u32, 0u32]]
+        .Readback => [[14u32, 1u32], [14u32, 0u32], [6u32, 0u32]]
     }
+    let out: Vec<u32> = []
     for w in wishes {
-        for i in 0u64..g.kinds.len() {
-            if (bits >> i.to_u32() & 1u32) == 1u32 && (g.kinds[i].property_flags & w) == w {
-                return i.to_u32()
+        for i in 0u64..kinds.len() {
+            let has = kinds[i].property_flags
+            if (bits >> i.to_u32() & 1u32) == 1u32 && (has & w[0]) == w[0] && (has & w[1]) == 0u32 && !out.contains(i.to_u32()) {
+                out.push(i.to_u32())
             }
         }
     }
-    0u32
+    out
 }
-priv fn Gpu.take(mut g: Gpu, need: app.vk.MemoryRequirements, home: Home, image: bool) -> Spot needs { Card, std.Unsafe } {
-    let kind = g.kind(need.memory_type_bits, home)
+/// Room in a block that is there already.
+priv fn Gpu.place(mut g: Gpu, need: app.vk.MemoryRequirements, kind: u32, home: Home, image: bool) -> Option<Spot> {
     for b in 0u64..g.blocks.len() {
         if g.blocks[b].kind != kind || g.blocks[b].image != image || (home == .Card) != (g.blocks[b].map == 0u64) {
             continue
@@ -323,23 +349,111 @@ priv fn Gpu.take(mut g: Gpu, need: app.vk.MemoryRequirements, home: Home, image:
                 if f.at + f.size > end {
                     g.blocks[b].free.push(Span { at: end, size: f.at + f.size - end })
                 }
-                return Spot { block: b, at, size: need.size }
+                return .Some(Spot { block: b, at, size: need.size })
             }
         }
     }
-    let size = std.num.max(need.size, if home == .Card { 67108864u64 } else { 16777216u64 })
+    .None
+}
+/// Asks the card for a new block of `size` bytes. False when it has none to give.
+priv fn Gpu.grow(mut g: Gpu, size: u64, kind: u32, home: Home, image: bool) -> bool needs { Card, std.Unsafe } {
+    let k = kind.to_u64()
+    if size > g.room[k] - g.used[k] {
+        return false
+    }
     let flags = g.pad.put(app.vk.MemoryAllocateFlagsInfo { flags: 2u32 })
-    let ask = app.vk.MemoryAllocateInfo { p_next: if image { 0u64 } else { flags }, allocation_size: size, memory_type_index: kind }
+    let ask = app.vk.MemoryAllocateInfo { p_next: if image { 0u64 } else { flags }, allocation_size: size, memory_type_index: g.real[k] }
     let out = g.pad.room(8u64)
-    sure(app.vk.Vk.allocate_memory(g.dev, g.pad.put(ask), 0u64, out))
+    if app.vk.Vk.allocate_memory(g.dev, g.pad.put(ask), 0u64, out) != app.vk.SUCCESS {
+        return false
+    }
     let mem = app.raw.read<u64>(out)
     let map = 0u64
     if home != .Card {
-        sure(app.vk.Vk.map_memory(g.dev, mem, 0u64, size, 0u32, out))
+        if app.vk.Vk.map_memory(g.dev, mem, 0u64, size, 0u32, out) != app.vk.SUCCESS {
+            app.vk.Vk.free_memory(g.dev, mem, 0u64)
+            return false
+        }
         map = app.raw.read<u64>(out)
     }
-    g.blocks.push(Block { mem, size, kind, image, map, free: [Span { at: 0u64, size }] })
-    g.take(need, home, image)
+    g.used[k] += size
+    let block = Block { mem, size, kind, image, map, free: [Span { at: 0u64, size }] }
+    for b in 0u64..g.blocks.len() {
+        if g.blocks[b].mem == 0u64 {
+            g.blocks[b] = move block
+            return true
+        }
+    }
+    g.blocks.push(move block)
+    true
+}
+priv fn Gpu.find(mut g: Gpu, need: app.vk.MemoryRequirements, home: Home, image: bool) -> Option<Spot> needs { Card, std.Unsafe } {
+    for kind in fitting(g.kinds, g.bits_for(need.memory_type_bits), home) {
+        if g.place(need, kind, home, image) is .Some(s) {
+            return .Some(s)
+        }
+        let usual: u64 = if home == .Card { 67108864u64 } else { 16777216u64 }
+        // A whole block, or failing that only what is needed.
+        if g.grow(std.num.max(need.size, usual), kind, home, image) || g.grow(need.size, kind, home, image) {
+            return g.place(need, kind, home, image)
+        }
+    }
+    .None
+}
+priv fn Gpu.take(mut g: Gpu, need: app.vk.MemoryRequirements, home: Home, image: bool) -> Spot needs { Card, std.Unsafe } {
+    if g.find(need, home, image) is .Some(s) {
+        return s
+    }
+    // Full. What was let go of is freed now, rather than some frames later, and empty blocks are handed back.
+    g.idle()
+    g.sweep(true)
+    g.release()
+    if g.find(need, home, image) is .Some(s) {
+        return s
+    }
+    die(-2i32)
+    Spot {}
+}
+/// Hands back every block that holds nothing.
+priv fn Gpu.release(mut g: Gpu) needs { Card, std.Unsafe } {
+    for b in 0u64..g.blocks.len() {
+        if g.blocks[b].mem != 0u64 && g.blocks[b].free.len() == 1u64 && g.blocks[b].free[0].size == g.blocks[b].size {
+            app.vk.Vk.free_memory(g.dev, g.blocks[b].mem, 0u64)
+            g.used[g.blocks[b].kind.to_u64()] -= g.blocks[b].size
+            g.blocks[b] = Block { mem: 0u64, size: 0u64, kind: WHOLE, image: false, map: 0u64, free: [] }
+        }
+    }
+}
+/// For checks, which run on a card with one kind of memory: from now on behave as on a card without resizable BAR,
+/// with only `mb` megabytes that are both its own and written by us. To be called before anything is made.
+pub fn Gpu.imagine_small_heap(mut g: Gpu, mb: u64) {
+    assert g.blocks.is_empty()
+    let kinds: Vec<app.vk.MemoryType> = []
+    let real: Vec<u32> = []
+    for want in [1u32, 6u32, 14u32, 7u32] {
+        for i in 0u64..g.kinds.len() {
+            if (g.kinds[i].property_flags & want) == want {
+                kinds.push(app.vk.MemoryType { property_flags: want, ..g.kinds[i] })
+                real.push(g.real[i])
+                break
+            }
+        }
+    }
+    g.room = Vec.filled(kinds.len(), std.u64.MAX)
+    g.used = Vec.filled(kinds.len(), 0u64)
+    if kinds.len() == 4u64 {
+        g.room[3] = mb * 1048576u64
+    }
+    g.kinds = move kinds
+    g.real = move real
+}
+/// `bits` is about the card's numbers of the kinds; this is the same about ours.
+priv fn Gpu.bits_for(g: Gpu, bits: u32) -> u32 {
+    let out = 0u32
+    for i in 0u64..g.real.len() {
+        out |= (bits >> g.real[i] & 1u32) << i.to_u32()
+    }
+    out
 }
 priv fn Gpu.give(mut g: Gpu, s: Spot) {
     let b = s.block
@@ -406,7 +520,7 @@ pub fn Gpu.fixed<T: std.Copy>(mut g: Gpu, data: [T]) -> Buffer needs { Card, std
     let usage = g.geometry_usage()
     let out = g.buffer(size, usage, .Card)
     if size > 0u64 {
-        let up = g.buffer(size, app.vk.BUFFER_USAGE_TRANSFER_SRC, .Upload)
+        let up = g.buffer(size, app.vk.BUFFER_USAGE_TRANSFER_SRC, .Staging)
         up.write(0u64, data)
         let c = g.begin_now()
         app.vk.Vk.cmd_copy_buffer(c, up.raw, out.raw, 1u32, g.pad.put(app.vk.BufferCopy { src_offset: 0u64, dst_offset: 0u64, size }))
@@ -576,7 +690,7 @@ pub fn Gpu.texture(mut g: Gpu, w: u32, h: u32, format: u32, data: [u8], filter: 
     im
 }
 pub fn Gpu.fill(mut g: Gpu, im: Image, data: [u8]) needs { Card, std.Unsafe } {
-    let up = g.buffer(data.len(), app.vk.BUFFER_USAGE_TRANSFER_SRC, .Upload)
+    let up = g.buffer(data.len(), app.vk.BUFFER_USAGE_TRANSFER_SRC, .Staging)
     up.write_bytes(0u64, data)
     let c = g.begin_now()
     app.vk.Vk.cmd_copy_buffer_to_image(c, up.raw, im.raw, app.vk.IMAGE_LAYOUT_GENERAL, 1u32, g.pad.put(whole(im)))
@@ -866,4 +980,20 @@ pub fn Gpu.took(mut g: Gpu, pool: u64, first: u32) -> Option<f32> needs { Card, 
     }
     let t = app.raw.read<[u64; 2]>(out)
     .Some(if t[1] > t[0] { (t[1] - t[0]).to_f32() * g.period * 0.000001 } else { 0.0 })
+}
+
+test "where the best memory is full or missing, the next is used" {
+    // The kinds of an RTX 2060 Super, as Windows lists them: ordinary memory, the card's own, both for reading back,
+    // and the small window of the card's own memory that we can write to.
+    let nvidia = [0u32, 1u32, 6u32, 14u32, 7u32].to_vec().map { f => app.vk.MemoryType { property_flags: f } }
+    assert fitting(nvidia, 31u32, .Card) == [1u32, 4u32, 0u32, 2u32, 3u32]
+    assert fitting(nvidia, 31u32, .Upload) == [4u32, 2u32, 3u32]
+    assert fitting(nvidia, 31u32, .Staging) == [2u32, 3u32, 4u32]
+    assert fitting(nvidia, 31u32, .Readback) == [3u32]
+    // A card with one kind for everything, and a thing that may not live in all of them.
+    let one = [app.vk.MemoryType { property_flags: 15u32 }].to_vec()
+    for home in [Home.Card, Home.Upload, Home.Staging, Home.Readback] {
+        assert fitting(one, 1u32, home) == [0u32]
+    }
+    assert fitting(nvidia, 4u32, .Upload) == [2u32]
 }

@@ -521,7 +521,9 @@ fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mu
     f.meshes = r.turns[k].meshes.at
 
     // --- Points ---
-    let frozen = paths && r.samples > 0u32
+    // Each turn has its own scene and hair for rays. They are left as they are only once both have been made since
+    // things came to rest: at few frames a second, rest begins before the second turn has had one.
+    let frozen = paths && r.samples >= app.gpu.FRAMES.to_u32()
     let data: Vec<app.mesh.Mesh> = Vec.with_capacity(list.len() + 1u64)
     for i in list {
         let posed = all[i].posed

@@ -4,6 +4,10 @@ namespace app.raw
 pub extern service C {
     fn alloc(n: u64) -> u64 = "malloc"
     fn release(at: u64) = "free"
+    /// Writes a line about the last failure where errors go.
+    fn complain(text: std.ffi.CStr) = "perror"
+    /// Ends the program at once, without putting anything away: a driver that has failed cannot be asked to.
+    fn quit(code: i32) = "_exit"
     fn put_f32(to: u64, @ptr from: [f32], bytes: u64) -> u64 = "memcpy"
     fn put_u32(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "memcpy"
     fn put_u8(to: u64, @ptr from: [u8], bytes: u64) -> u64 = "memcpy"
