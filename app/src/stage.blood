@@ -51,6 +51,11 @@ pub struct Stage {
     /// Someone reads files ahead, so a frame does not wait for them.
     priv reads_ahead: bool = false
     priv error: str = ""
+    /// The folder where notes are left for a report of a failure, or nothing. And the last note.
+    pub notes: str = ""
+    priv doing: str = ""
+    /// Seconds for which the character that is shown has been the one that was last edited.
+    priv worn: f32 = 0.0
     priv seen: Option<Seen> = .None
     /// The pointer is to be hidden and kept in the window, for looking around.
     pub want_hold: bool = false
@@ -68,7 +73,11 @@ pub fn Stage.new(move r: app.render.Renderer, assets: str, move store: app.store
     let c = if store.last is .Some(last) { last.clone() } else { presets[0].clone() }
     let lib = app.library.Library.new(assets)
     let hero: Vec<app.hero.Hero> = []
-    hero.push(app.hero.Hero.new(mut lib, mut r.gpu, c, move Option.None<app.hero.Hero>)?)
+    // A kept character that cannot be worn any more must not keep the program from starting.
+    try { hero.push(app.hero.Hero.new(mut lib, mut r.gpu, c, move Option.None<app.hero.Hero>)?) } catch { app.pack.Trouble { .. } => {
+        c = presets[0].clone()
+        hero.push(app.hero.Hero.new(mut lib, mut r.gpu, c, move Option.None<app.hero.Hero>)?)
+    } }
     let floors: Vec<Vec<app.mesh.Piece>> = []
     for p in 0u64..app.render.PLACES.len() {
         let one: Vec<app.mesh.Piece> = []
@@ -133,8 +142,12 @@ priv fn Stage.follow(mut s: Stage, dt: f32) needs { app.gpu.Card, std.Unsafe, st
     // Clothes are hung anew once the dial is let go, not while it rests under the pointer.
     let settle = s.hero[0].settle(dt) && s.ui.held == 0u64
     if c == s.hero[0].c && !settle {
+        s.tell("in the character creator", c)
+        s.keep_worn(dt)
         return
     }
+    s.worn = 0.0
+    s.tell(if needs_fitting(c, s.hero[0].c) || settle { "in the character creator, hanging the clothes anew" } else { "in the character creator, changing the character" }, c)
     if needs_fitting(c, s.hero[0].c) || settle {
         if !s.fetch(c) {
             return
@@ -149,6 +162,33 @@ priv fn Stage.follow(mut s: Stage, dt: f32) needs { app.gpu.Card, std.Unsafe, st
         s.hero[0].sculpt(s.lib, mut s.r.gpu, c)
     }
     s.creator.touched = 0.0
+}
+/// Notes what is going on, whenever that changes.
+priv fn Stage.tell(mut s: Stage, what: str, c: app.character.Character) needs { std.sys.Fs } {
+    if !s.notes.is_empty() && s.doing != what {
+        s.doing = what.clone()
+        app.trouble.note(s.notes, "doing.txt", "$what, with light ${s.store.set.light}, character ${c.to_json()}")
+    }
+}
+/// Keeps the edited character once it has been worn for two seconds, so that it is there again after a crash. Not at
+/// once: one that cannot be shown must not come back every time.
+priv fn Stage.keep_worn(mut s: Stage, dt: f32) needs { std.sys.Fs } {
+    if s.ui.held != 0u64 || s.hero[0].stale >= 0.0 && s.hero[0].stale <= 0.35 {
+        s.worn = 0.0
+        return
+    }
+    s.worn += dt
+    if s.worn < 2.0 {
+        return
+    }
+    if s.store.last is .Some(last) {
+        if last == s.hero[0].c {
+            return
+        }
+    }
+    s.store.last = .Some(s.hero[0].c.clone())
+    try { s.store.write()? } catch { app.pack.Trouble { why } => s.error = why }
+    s.worn = 0.0
 }
 priv fn Stage.play(mut s: Stage) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { app.pack.Trouble } {
     s.store.last = .Some(s.creator.c.clone())
@@ -314,6 +354,7 @@ pub fn Stage.frame(mut s: Stage, state: app.input.State, pad: app.input.Pad, pas
     if s.mode == .Creator {
         view = s.studio(dt, aspect, [state.moved[0] / unit, state.moved[1] / unit], light)?
     } else {
+        s.tell(if s.mode == .Playing { "playing the course" } else { "in the course, paused" }, s.creator.c.clone())
         view = s.run(pad, dt, aspect, light)
     }
     s.ui.end()
@@ -601,6 +642,7 @@ pub fn check(assets: str, g: app.shots.Given) needs { app.gpu.Card, std.Unsafe, 
     }
     let gpu = app.gpu.open([], false)?
     gpu.start(0u64, (g.get("--rays") ?? "") == "off")?
+    app.desk.imagine(mut gpu)
     let r = app.render.Renderer.new(move gpu, assets, app.vk.FORMAT_R8G8B8A8_UNORM)?
     let s = Stage.new(move r, assets, app.store.Store.open(), 1u32, false)?
     let state = app.input.State { resized: true, scale: g.number("--scale", 1.0) }

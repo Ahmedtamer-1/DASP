@@ -17,6 +17,8 @@ pub struct Gpu {
     pub dev: u64 = 0u64
     pub queue: u64 = 0u64
     pub name: str = ""
+    /// The name of the card with the versions of its driver and of Vulkan, for reports of failures.
+    pub about: str = ""
     pub surface: u64 = 0u64
     pub rays: bool = false
     pub period: f32 = 1.0
@@ -115,6 +117,12 @@ priv fn extensions_of(mut g: Gpu, p: u64) -> Vec<str> needs { Card, std.Unsafe }
     out
 }
 
+/// `v` is the Vulkan version, the driver's, and the maker. NVIDIA packs its driver's number in its own way.
+priv fn about(name: str, v: [u32; 3], rays: bool) -> str {
+    let d = v[1]
+    let driver = if v[2] == 4318u32 { "${d >> 22u32}.${(d >> 14u32) & 255u32}" } else { "${d >> 22u32}.${(d >> 12u32) & 1023u32}.${d & 4095u32}" }
+    "$name, driver $driver, Vulkan ${v[0] >> 22u32}.${(v[0] >> 12u32) & 1023u32}.${v[0] & 4095u32}, ray tracing ${if rays { "on" } else { "off" }}"
+}
 /// Takes the best card that can show the window: a separate one first, then one that traces rays. `surface` is 0 when
 /// only pictures are made. `no_rays` leaves ray tracing off even if the card has it.
 pub fn Gpu.start(mut g: Gpu, surface: u64, no_rays: bool) -> () needs { Card, std.Unsafe } fails { Trouble } {
@@ -165,6 +173,7 @@ pub fn Gpu.start(mut g: Gpu, surface: u64, no_rays: bool) -> () needs { Card, st
             g.phys = p
             g.rays = rays
             g.name = app.raw.read_text(props + 20u64, 256u64)
+            g.about = about(g.name, app.raw.read<[u32; 3]>(props), rays)
             family = found
         }
     }
@@ -996,4 +1005,9 @@ test "where the best memory is full or missing, the next is used" {
         assert fitting(one, 1u32, home) == [0u32]
     }
     assert fitting(nvidia, 4u32, .Upload) == [2u32]
+}
+test "the card is named with its driver" {
+    // 552.44 as NVIDIA packs it, and Vulkan 1.3.277.
+    let v: [u32; 3] = [4206869u32, (552u32 << 22u32) | (44u32 << 14u32), 4318u32]
+    assert about("RTX 2060 SUPER", v, true) == "RTX 2060 SUPER, driver 552.44, Vulkan 1.3.277, ray tracing on"
 }

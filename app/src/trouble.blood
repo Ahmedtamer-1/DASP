@@ -1,0 +1,159 @@
+/// Failures are never silent. The program with its window runs as a second process that the first one watches over, so
+/// that even a crash in the graphics driver, which nothing inside the process survives, ends in a message box (on
+/// Windows) and in `problem.txt` in the folder of saved characters (everywhere).
+///
+/// The watched process leaves notes there as it goes: `card.txt` (which graphics card), `doing.txt` (what it was
+/// doing), `why.txt` (what it knows about its own end), and `log.txt` (what it printed).
+namespace app.trouble
+
+/// The word that tells the program it is the one being watched.
+pub const WATCHED: str = "--watched"
+
+@target(os: "windows")
+pub extern service Box {
+    fn message_box(window: u64, @ptr text: [u16], @ptr caption: [u16], kind: u32) -> i32 = "MessageBoxW"
+}
+
+/// Leaves a note in `folder`. A note that cannot be written is not worth stopping for.
+pub fn note(folder: str, name: str, text: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/$name", std.bytes.of_str(text))?
+    } catch { std.sys.IoError { .. } => {} }
+}
+priv fn read(folder: str, name: str) -> str needs { std.sys.Fs } {
+    std.text.from_utf8_lossy(std.sys.Fs.read("$folder/$name") ?? [])
+}
+
+/// Why the program cannot start from where it is, if the files it reads are not there.
+pub fn missing(assets: str, program: str) -> Option<str> needs { std.sys.Fs } {
+    if std.sys.Fs.exists("$assets/pack") ?? false {
+        return .None
+    }
+    .Some(if program.contains(".zip") {
+        "DASP was opened from inside the zip file, so its other files are not there.\n\nRight-click the zip file, choose \"Extract All\", and open DASP in the new folder."
+    } else {
+        "The folder \"assets\" is missing beside DASP.\n\nExtract the whole zip file again, and keep DASP and its \"assets\" folder together."
+    })
+}
+
+/// What an end with this code means, in plain words.
+priv fn plain(code: u32) -> str {
+    match code {
+        101u32 => "DASP stopped because of a mistake inside the program."
+        151u32 => "The computer ran out of memory."
+        152u32 => "The graphics card ran out of memory."
+        154u32 => "The graphics driver stopped responding (the graphics card was reset)."
+        _ if code >= 149u32 && code < 200u32 => "The graphics driver refused something DASP asked of it."
+        _ => "DASP crashed."
+    }
+}
+/// The end of a text: at most `most` lines.
+priv fn last_lines(text: str, most: u64) -> str {
+    let all: Vec<str> = []
+    for l in text.lines() {
+        all.push(l.clone())
+    }
+    let from = if all.len() > most { all.len() - most } else { 0u64 }
+    let kept: Vec<str> = []
+    for i in from..all.len() {
+        kept.push(all[i].clone())
+    }
+    std.text.join(kept, "\n")
+}
+priv fn or_unknown(s: str) -> str { if s.trim().is_empty() { "not known" } else { s.trim().clone() } }
+
+/// Writes `problem.txt`, says the same where errors go, and with `show` puts up a box on Windows. `ended` says how the
+/// process ended, `why` what happened in plain words.
+pub fn report(folder: str, why: str, ended: str, show: bool) needs { std.sys.Fs, std.sys.Stdio, app.trouble.Box } {
+    let text = "DASP stopped.\n\nWhat happened: $why\nHow it ended: $ended\nWhat it was doing: ${or_unknown(read(folder, "doing.txt"))}\nGraphics card: ${or_unknown(read(folder, "card.txt"))}\nSystem: ${if std.os.target() == .Windows { "Windows" } else { "Linux" }}\n\nThe last it printed:\n${last_lines(read(folder, "log.txt"), 40u64)}\n"
+    std.sys.Stdio.eprintln(text)
+    note(folder, "problem.txt", if std.os.target() == .Windows { text.replace("\n", "\r\n") } else { text })
+    if !show || std.os.target() != .Windows {
+        return
+    }
+    let file = "$folder/problem.txt".replace("/", "\\")
+    let said = "$why\n\nThe details are in\n$file\n\nIf this happens again, update your graphics driver, and send that file along."
+    // An error sign, and in front of other windows.
+    let _ = app.trouble.Box.message_box(0u64, std.sys.utf8_to_utf16_nul(said), std.sys.utf8_to_utf16_nul("DASP"), 65552u32)
+}
+
+/// Runs the program at `program` again, watched, and tells of its end if that was not a good one. None when it could
+/// not be started, so the caller may do the work itself.
+pub fn watch(folder: str, program: str) -> Option<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, app.trouble.Box } {
+    for name in ["why.txt", "doing.txt", "card.txt", "log.txt"] {
+        note(folder, name, "")
+    }
+    let cmd = std.sys.command(program.clone())
+    std.sys.arg(mut cmd, WATCHED)
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.File { path: "$folder/log.txt" }
+    let code = 0u32
+    let ended = ""
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        match out.status {
+            .Code { code: c } => {
+                code = c.to_u32()
+                ended = "with code $c"
+            }
+            .Signal { number } => {
+                // Asked to stop, by Ctrl+C or by the system closing down.
+                if number == 2u8 || number == 15u8 {
+                    return .Some(0u8)
+                }
+                code = 256u32 + number.to_u32()
+                ended = "by signal $number"
+            }
+            .Unknown => {
+                code = 256u32
+                ended = "in an unknown way"
+            }
+        }
+    } catch { std.sys.IoError { .. } => return .None }
+    if code == 0u32 {
+        return .Some(0u8)
+    }
+    let own = read(folder, "why.txt")
+    report(folder, if own.is_empty() { plain(code) } else { own }, ended, true)
+    .Some(1u8)
+}
+
+/// For checks of all this: `DASP_TEST_FAILURE` names a way to fail, once the window is up.
+pub fn rehearse(how: str) needs { app.raw.C, std.Unsafe } fails { app.pack.Trouble } {
+    match how {
+        "error" => fail app.pack.Trouble { why: "This is a rehearsed error." }
+        "trap" => {
+            let v: Vec<u8> = []
+            let i = how.len()
+            assert v[i] == 0u8
+        }
+        "fault" => std.ffi.MutPtr.from_raw<u64>(16u64).write(1u64)
+        "lost" => app.raw.C.quit(154i32)
+        _ => {}
+    }
+}
+
+test "a folder without the files is told from a zip file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("game/assets/pack")?
+        assert missing("game/assets", "game/DASP").is_none()
+        let .Some(a) = missing("gone/assets", "C:\\Temp\\Temp1_DASP-windows.zip\\DASP.exe") else {
+            assert false
+            return
+        }
+        assert a.contains("zip file, so")
+        let .Some(b) = missing("gone/assets", "C:\\Games\\DASP.exe") else {
+            assert false
+            return
+        }
+        assert b.contains("is missing")
+    }
+}
+test "every way to end has plain words" {
+    assert plain(152u32).contains("memory")
+    assert plain(154u32).contains("driver")
+    assert plain(101u32).contains("mistake")
+    assert plain(267u32) == "DASP crashed."
+    assert last_lines("a\nb\nc\n", 2u64) == "b\nc"
+}

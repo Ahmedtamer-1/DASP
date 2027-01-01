@@ -44,21 +44,34 @@ fn assets() -> str needs { std.sys.Fs, std.sys.Env, Linux, Windows } {
     }
     "play/web"
 }
-/// Tells why it ended. A window program has nowhere to print to, so the reason is also kept in a file.
-fn sorry(why: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    std.sys.Stdio.eprintln(why)
+/// Tells why it ended. A watched process leaves that to the one watching over it, see `app.trouble`.
+fn sorry(why: str, watched: bool, window: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, app.trouble.Box } {
     let dir = app.store.folder()
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-        let text: [u8] = why
-        std.sys.Fs.write("$dir/problem.txt", text.to_vec())?
-    } catch { std.sys.IoError { .. } => {} }
+    if watched {
+        std.sys.Stdio.eprintln(why)
+        app.trouble.note(dir, "why.txt", why)
+    } else {
+        app.trouble.report(dir, why, "with an error", window)
+    }
     1u8
 }
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Unsafe, app.gpu.Card, app.window.Desk, Linux, Windows } {
+    provide { std.sys.Host, std.Unsafe, app.gpu.Card, app.window.Desk, app.trouble.Box, Linux, Windows } {
         provide { std.tasks.PoolTasks } {
             let given = app.shots.Given { list: std.os.args() }
+            let watched = given.list.contains(app.trouble.WATCHED)
+            // The ways of running that open no window of the program.
+            let window = !["--window-check", "--script", "--thumbs", "--shot", "--film"].to_vec().any { w => given.list.contains(w) }
+            if window && !watched && program_file() is .Some(me) {
+                let dir = app.store.folder()
+                if app.trouble.missing(assets(), me) is .Some(why) {
+                    app.trouble.note(dir, "log.txt", "")
+                    return sorry(why, false, true)
+                }
+                if app.trouble.watch(dir, me) is .Some(code) {
+                    return code
+                }
+            }
             try {
                 if given.list.contains("--window-check") {
                     app.demo.run()?
@@ -73,8 +86,8 @@ pub fn main() -> u8 {
                 }
                 0u8
             } catch {
-                app.gpu.Trouble { why } => sorry(why)
-                app.pack.Trouble { why } => sorry(why)
+                app.gpu.Trouble { why } => sorry(why, watched, window)
+                app.pack.Trouble { why } => sorry(why, watched, window)
             }
         }
     }

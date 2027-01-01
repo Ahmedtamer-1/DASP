@@ -4,17 +4,31 @@ namespace app.desk
 /// The longest a hidden window sleeps between looking for events.
 priv const NAP: i64 = 30i64
 
+/// With `DASP_SMALL_HEAP_MB`, for checks: behave as on a card with only so much memory that both sides reach.
+pub fn imagine(mut g: app.gpu.Gpu) needs { std.sys.Env } {
+    let v = std.sys.Env.var("DASP_SMALL_HEAP_MB") ?? ""
+    if !v.is_empty() {
+        let mb = try { std.num.parse_u64(v)? } catch { _ => return }
+        g.imagine_small_heap(mb)
+    }
+}
 pub fn run(assets: str) needs { app.gpu.Card, app.window.Desk, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { app.pack.Trouble, app.gpu.Trouble } {
     let w = app.window.Window.open("DASP", 1440u32, 860u32)?
     let gpu = app.gpu.open(app.window.Window.extensions(), false)?
     let surface = w.surface(mut gpu)?
     gpu.start(surface, (std.sys.Env.var("DASP_RAYS") ?? "") == "off")?
+    let notes = app.store.folder()
+    app.trouble.note(notes, "card.txt", gpu.about)
+    imagine(mut gpu)
     let r = app.render.Renderer.new(move gpu, assets, app.vk.FORMAT_B8G8R8A8_UNORM)?
     let seed = (std.sys.Clock.now() & 4294967295u64).to_u32() | 1u32
     let s = app.stage.Stage.new(move r, assets, app.store.Store.open(), seed, true)?
+    s.notes = notes
     let sound = app.sound.Sound.open()
     let pads = app.pad.Pads.open()
+    let how = std.sys.Env.var("DASP_TEST_FAILURE") ?? ""
     app.reader.with(assets) { mut reader =>
+        app.trouble.rehearse(how)?
         frames(mut w, mut s, mut sound, mut pads, mut reader)?
     }
     s.idle()

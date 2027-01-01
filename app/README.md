@@ -72,6 +72,12 @@ The shaders are in `shaders`; `build.py` compiles them into `data/shaders`. `too
 
 Skin, clothes and hair are drawn as in the Rust app, whose shaders these are. Where bodies, clothes, hair, and movement come from is in [`tools/characters`](../tools/characters/README.md).
 
+## When it fails
+
+The program with its window runs as a second process that the first one watches, so that a crash is told even when it happens in the graphics driver. On Windows a box says what happened; on every system `problem.txt`, beside the saved characters (`%APPDATA%\DASP` on Windows), says what happened, on which card and driver, what was being done, and the last lines that were printed. The character that was being edited is kept once it has been shown for two seconds, and is there again at the next start.
+
+For checks, `DASP_TEST_FAILURE=error|trap|fault|lost` makes the window end in that way, and `DASP_SMALL_HEAP_MB=N` behaves like a card with only `N` megabytes that both sides reach.
+
 ## Checks
 
 ```sh
