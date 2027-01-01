@@ -126,7 +126,7 @@ Look fabric_look(Mesh m, vec3 home, vec3 facts, vec4 marks, vec2 uv, vec2 wear, 
       float row = q.y * 420. + .8 * noise(q * 60.), id = floor(row), thread = step(abs(fract(row) - .5), .20) * step(.42 + .5 * smoothstep(.45, 1., wear.y), hash(vec2(id, floor(q.x * 22.))));
       base = mix(base, vec3(.70, .71, .70), max(fray * .6, gone)); if (gone > .5 && thread < .5) discard;
     }
-    if (back) base *= .62;
+    if (back) base = m.stuff == 0 ? mix(base, vec3(.50, .53, .58), .65) : base * .75;   // Denim shows its white threads on the inside.
   }
   N = bump(N, world, h - min(dent, .8) * .0012);
   return Look(base * (1. - min(dent, .8) * .8), N, rough, f0 * shine, sheen, 0., FABRIC);
