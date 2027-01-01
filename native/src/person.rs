@@ -198,6 +198,7 @@ impl Library {
                     body.hidden[i] &= !short;
                 }
             }
+            stiffen_skull(&mut body);
             clean_nape(&mut body);
             color_teeth(&mut body, if sex == "f" { 0.0 } else { 0.0015 });
             let (rims, lids) = grow_lashes(&mut body, sex == "f");
@@ -367,10 +368,10 @@ const fn style(ragged: f32, spread: f32, tip: f32, frizz: f32, loose: f32, rate:
 pub const FACE_STYLE: Style = style(0.3, 0.0004, 0.6, 0.0001, 1.0, 20.0, 0.0, 0.5);
 fn style_of(name: &str) -> Style {
     match name {
-        "bob" => style(0.16, 0.0036, 0.75, 0.0009, 0.28, 13.0, 0.55, 0.25),
-        "curly" => style(0.35, 0.0042, 0.55, 0.0034, 0.22, 19.0, 0.30, 0.75),
-        "long" => style(0.30, 0.0040, 0.70, 0.0016, 0.30, 8.5, 1.0, 0.30),
-        "ponytail" => style(0.26, 0.0030, 0.80, 0.0012, 0.46, 7.5, 1.25, 0.25),
+        "bob" => style(0.16, 0.0040, 0.56, 0.0009, 0.28, 13.0, 0.55, 0.25),
+        "curly" => style(0.35, 0.0046, 0.42, 0.0034, 0.22, 19.0, 0.30, 0.75),
+        "long" => style(0.30, 0.0044, 0.50, 0.0016, 0.30, 8.5, 1.0, 0.30),
+        "ponytail" => style(0.26, 0.0032, 0.58, 0.0012, 0.46, 7.5, 1.25, 0.25),
         _ => style(0.10, 0.0028, 0.90, 0.0008, 1.0, 20.0, 0.0, 0.25),
     }
 }
@@ -1040,6 +1041,36 @@ fn untangle(name: &str, at: &mut [f32], sewn: &[Vec3], tris: &[u32], bones: &[[u
     }
     even(at, 3, tris, &much, if name == "midi" { 80 } else { 4 });
 }
+/// A skull does not bend. Hair, brows, and lashes follow the head alone, so the skin they grow on has to as well.
+fn stiffen_skull(b: &mut Body) {
+    let up = b.eyes[0][1];
+    for (at, k) in b.at.chunks_exact(4).zip(&mut b.bones) {
+        // The jaw is part of it in front, and behind it ends above the neck.
+        let back = ((at[2] + 0.03) / 0.07).clamp(0.0, 1.0);
+        let (lo, hi) = (-0.125 + 0.065 * back, -0.070 + 0.065 * back);
+        let t = ((at[1] - up - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let stiff = t * t * (3.0 - 2.0 * t);
+        if stiff == 0.0 || !(0..4).any(|i| k[i] == 5) {
+            continue;
+        }
+        let head: f32 = (0..4).filter(|i| k[*i] == 5).map(|i| k[i + 4] as f32).sum();
+        let keep = (255.0 - head.max(255.0 * stiff)) / (255.0 - head).max(1.0);
+        let mut rest = 0;
+        for i in 0..4 {
+            if k[i] != 5 {
+                k[i + 4] = (k[i + 4] as f32 * keep) as u8;
+                rest += k[i + 4] as u32;
+            }
+        }
+        let first = (0..4).find(|i| k[*i] == 5).unwrap();
+        for i in 0..4 {
+            if k[i] == 5 {
+                k[i + 4] = 0;
+            }
+        }
+        k[first + 4] = 255 - rest as u8;
+    }
+}
 /// The back of the neck was painted with the hair of whoever it was taken from. It gets the color of the skin below it,
 /// and is marked as scalp instead.
 fn clean_nape(b: &mut Body) {
@@ -1155,7 +1186,7 @@ fn grow_lashes(b: &mut Body, woman: bool) -> ([[Vec<Vec3>; 2]; 2], Vec<Option<(u
                 let root = rim[f as usize].lerp(rim[f as usize + 1], f.fract());
                 let side = (root.x - (from + to) * 0.5) / ((to - from) * 0.5); // From -1 to 1 across the eye.
                 let outer = side * e[0].signum();
-                let long = (if up > 0.0 { 0.0070 } else { 0.0036 }) * if woman { 1.15 } else { 0.9 } * (0.75 + 0.3 * outer) * (1.0 - 0.45 * side.abs().powi(6)) * (0.75 + 0.4 * any());
+                let long = (if up > 0.0 { 0.0070 } else { 0.0036 }) * if woman { 1.15 } else { 0.72 } * (0.75 + 0.3 * outer) * (1.0 - 0.45 * side.abs().powi(6)) * (0.75 + 0.4 * any());
                 let fan = side * 0.55 + (any() - 0.5) * 0.25;
                 for k in 0..h.points {
                     let t = k as f32 / (h.points - 1) as f32;
@@ -1217,7 +1248,7 @@ fn worn_of(g: &Garment, s: &Shape) -> Vec<(u32, f32, Vec3, Vec3)> {
             let shoulder = 0.85 * smooth(-0.075, -0.015, y);
             let much = pit.max(sleeve).max(shoulder);
             // Muscles swell a little when they bend.
-            let out = g.normals[i as usize] * 0.007 * smooth(0.0, 0.4, on_arm(b)).max(smooth(-0.10, -0.03, y));
+            let out = g.normals[i as usize] * 0.007 * smooth(0.0, 0.4, on_arm(b)).max(smooth(-0.10, -0.03, y) * smooth(0.075, 0.115, v.x.abs()));
             (much > 0.01).then(|| (i, much, bend(s, v, b) + out, g.normals[i as usize]))
         })
         .collect()

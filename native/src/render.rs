@@ -1130,7 +1130,7 @@ impl HairInfo {
             let (f, full, thin) = (&FACE_STYLE, c.get(Dial::Brows), (size / 300.0).min(1.0));
             let w = [f.loose, f.ragged, 0.12, f.rough];
             let (brows, lashes) = (h.brow_guides, h.brows.count - h.brow_guides);
-            out.draws.push(Draw { i: [h.brows.points, 0, brows, 3], v: [0.00006 * (0.8 + 0.2 * full) / thin.powf(0.7), 0.0011 * full, f.tip, f.frizz], w, strands: (brows as f32 * 3.0 * full * thin) as u32, head: false });
+            out.draws.push(Draw { i: [h.brows.points, 0, brows, 3], v: [0.00006 * (0.8 + 0.2 * full) / thin.powf(0.7), 0.0014 * full, f.tip, f.frizz], w, strands: (brows as f32 * 5.0 * full * thin.sqrt()) as u32, head: false });
             out.draws.push(Draw { i: [h.brows.points, brows, lashes, 1], v: [0.00005 / thin.powf(0.7), 0.0003, f.tip, f.frizz], w, strands: (lashes as f32 * 1.6 * thin) as u32, head: false });
         }
         let (_, face, body) = h.fine_hair();
