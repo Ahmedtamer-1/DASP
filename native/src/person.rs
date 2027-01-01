@@ -17,6 +17,9 @@ use std::{
     sync::{Arc, Condvar, Mutex},
 };
 
+pub mod face;
+use face::{Feel, Mind, Moods};
+
 /// A point as it was made, the same as `Rest` in common.glsl.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -66,6 +69,7 @@ pub struct Body {
     skin_tris: Vec<u32>,
     skin_bones: Vec<[u8; 8]>,
     pub eyes: [[f32; 4]; 2],
+    moods: Option<Moods>,
     sole: f32,
     joints: Vec<f32>,
     soles: Vec<f32>,
@@ -173,6 +177,7 @@ impl Library {
                         (c["time"].as_f64().unwrap() as f32, c["speed"].as_f64().unwrap() as f32, r.ints(&c["rot"]).iter().map(|x| *x as f32 / 32767.0).collect(), r.floats(&c["hips"]), r.ints(&c["down"]).iter().map(|x| *x as f32).collect())
                     })
                     .collect(),
+                moods: None,
                 brows: f.head["brows"].as_u64().unwrap() as usize,
                 face: hair_of(&f),
                 garments: h["garments"]
@@ -193,10 +198,16 @@ impl Library {
                     body.hidden[i] &= !short;
                 }
             }
-            grow_lashes(&mut body, sex == "f");
+            stiffen_skull(&mut body);
+            clean_nape(&mut body);
+            color_teeth(&mut body, if sex == "f" { 0.0 } else { 0.0015 });
+            let (rims, lids) = grow_lashes(&mut body, sex == "f");
             if sex == "f" {
                 plain_layer(&mut body);
             }
+            let moods = Moods::new(&body, &rims, &lids);
+            body.tris = body.tris.chunks_exact(3).zip(&moods.apart).filter(|t| !t.1).flat_map(|t| t.0).copied().collect();
+            body.moods = Some(moods);
             Ok(body)
         })
     }
@@ -357,10 +368,10 @@ const fn style(ragged: f32, spread: f32, tip: f32, frizz: f32, loose: f32, rate:
 pub const FACE_STYLE: Style = style(0.3, 0.0004, 0.6, 0.0001, 1.0, 20.0, 0.0, 0.5);
 fn style_of(name: &str) -> Style {
     match name {
-        "bob" => style(0.16, 0.0036, 0.75, 0.0009, 0.28, 13.0, 0.55, 0.25),
-        "curly" => style(0.35, 0.0042, 0.55, 0.0034, 0.22, 19.0, 0.30, 0.75),
-        "long" => style(0.30, 0.0040, 0.70, 0.0016, 0.30, 8.5, 1.0, 0.30),
-        "ponytail" => style(0.26, 0.0030, 0.80, 0.0012, 0.46, 7.5, 1.25, 0.25),
+        "bob" => style(0.16, 0.0040, 0.56, 0.0009, 0.28, 13.0, 0.55, 0.25),
+        "curly" => style(0.35, 0.0046, 0.42, 0.0034, 0.22, 19.0, 0.30, 0.75),
+        "long" => style(0.30, 0.0044, 0.50, 0.0016, 0.30, 8.5, 1.0, 0.30),
+        "ponytail" => style(0.26, 0.0032, 0.58, 0.0012, 0.46, 7.5, 1.25, 0.25),
         _ => style(0.10, 0.0028, 0.90, 0.0008, 1.0, 20.0, 0.0, 0.25),
     }
 }
@@ -428,6 +439,8 @@ struct Part {
     sim: Option<(u32, usize)>, // Number in the simulation, and where its points start in a frame of it.
     /// What sculpting has moved since the cloth was hung, in the resting body.
     drift: Vec<Vec3>,
+    /// Points that go along with the skin: how much, and where they are on the resting body. See `worn_of`.
+    worn: Vec<(u32, f32, Vec3, Vec3)>,
 }
 pub struct Hero {
     pub c: Character,
@@ -453,9 +466,12 @@ pub struct Hero {
     pub brow_guides: u32,
     down: Option<Down>,
     pub skull: [[f32; 3]; 2],
-    pub gaze: [f32; 2],
-    glance: f32,
-    luck: u32,
+    pub mind: Mind,
+    /// What the character goes through, and the direction in which it looks, both told from outside.
+    pub feel: Feel,
+    pub watch: Option<Vec3>,
+    /// See `Frame` in common.glsl.
+    pub moods: [Buffer; 3],
     version: f32,
     torn: bool,
     pub sole: f32,
@@ -531,7 +547,7 @@ impl Hero {
             }
             piece.keep = a.into_iter().chain(b).collect();
             pieces.push(piece);
-            parts.push(Part { g: g.clone(), sim, drift: vec![] });
+            parts.push(Part { g: g.clone(), sim, drift: vec![], worn: if sim.is_some() { worn_of(g, &shape) } else { vec![] } });
         }
         let hair_name = c.pick(Pick::Hair);
         let hair_from = lib.hair(hair_name, sex)?;
@@ -549,9 +565,10 @@ impl Hero {
             sway_was: Sway::default(),
             style: style_of(hair_name),
             down: None,
-            gaze: [0.0; 2],
-            glance: 0.0,
-            luck: 7,
+            mind: from.as_ref().map(|f| f.mind.clone()).unwrap_or_default(),
+            feel: Feel::default(),
+            watch: None,
+            moods: moods_of(gpu, &body, &body_rest, &shape),
             version: -1.0,
             torn: false,
             stale: -1.0,
@@ -671,6 +688,7 @@ impl Hero {
             for (i, p) in self.parts.iter_mut().enumerate() {
                 self.pieces[i + 1].resculpt(&self.gpu, &rest_of(&p.g, &self.shape));
                 if p.sim.is_some() {
+                    p.worn = worn_of(&p.g, &self.shape);
                     let step: Vec<Vec3> = p.g.bones.par_iter().enumerate().map(|(k, b)| { let v = Vec3::from_slice(&p.g.verts[k * 6..]); bend(&self.shape, v, b) - bend(&old, v, b) }).collect();
                     if p.drift.is_empty() {
                         p.drift = step;
@@ -684,6 +702,7 @@ impl Hero {
             }
             self.brows.guides = self.gpu.fixed(&guides_of(&self.body.face, &self.shape));
             self.skull = skull_of(&self.body, &self.shape);
+            self.moods = moods_of(&self.gpu, &self.body, &self.body_rest, &self.shape);
             self.stale = 0.0;
         }
         self.paint(c);
@@ -790,17 +809,8 @@ impl Hero {
         self.model_was = self.pose.model;
         self.bones_was = std::mem::replace(&mut self.pose, pose).bones;
         self.sway.step(&self.style, &self.pose);
-        // Eyes jump between spots, and now and then to a new one.
-        self.glance -= self.pose.steps as f32 / 60.0;
-        if self.glance < 0.0 {
-            let mut r = || {
-                self.luck = self.luck.wrapping_mul(747796405).wrapping_add(2891336453);
-                (self.luck >> 16) as f32 / 65535.0
-            };
-            self.glance = 0.5 + r() * 2.2;
-            let wide = if r() < 0.3 { 0.0016 } else { 0.0004 };
-            self.gaze = [(r() - 0.5) * 2.0 * wide, (r() - 0.5) * wide];
-        }
+        let ahead = self.watch.map_or(Vec3::NEG_Z, |d| face::from_head(&self.pose.model, &self.pose.bones, d));
+        self.mind.step(self.pose.steps as f32 / 60.0, self.c.pick(Pick::Mood), &self.feel, ahead);
         let p = self.pose.clone();
         self.clothe(&p, wind);
     }
@@ -809,6 +819,7 @@ impl Hero {
         self.bones_was.clone_from(&self.pose.bones);
         self.model_was = self.pose.model;
         self.sway_was = self.sway.clone();
+        self.mind.was = self.mind.now;
     }
     fn clothe(&mut self, pose: &Pose, wind: [f32; 3]) {
         if !self.parts.iter().any(|p| p.sim.is_some()) {
@@ -828,6 +839,23 @@ impl Hero {
                         let at = Vec3::from_slice(&out[own[0] as usize * 8..]).lerp(to, 0.5);
                         own.iter().for_each(|i| out[*i as usize * 8..][..3].copy_from_slice(&at.to_array()));
                     }
+                }
+                // Cloth that is caught between arm and chest has nowhere to go. There, and where it lies on the shoulders, it
+                // goes along with the skin instead.
+                for (i, much, at, n) in &p.worn {
+                    let k = *i as usize;
+                    let (b, s) = (&p.g.bones[k], shares(&p.g.bones[k]));
+                    let (mut to, mut nrm) = (Vec3::ZERO, Vec3::ZERO);
+                    for j in 0..4 {
+                        let m = &pose.bones[b[j] as usize * 12..][..12];
+                        let row = |v: Vec3, w: f32| vec3(m[0] * v.x + m[1] * v.y + m[2] * v.z + m[3] * w, m[4] * v.x + m[5] * v.y + m[6] * v.z + m[7] * w, m[8] * v.x + m[9] * v.y + m[10] * v.z + m[11] * w);
+                        to += row(*at, 1.0) * s[j];
+                        nrm += row(*n, 0.0) * s[j];
+                    }
+                    let o = &mut out[k * 8..][..8];
+                    let (at, n) = (Vec3::from_slice(o).lerp(to, *much), Vec3::from_slice(&o[3..]).lerp(nrm.normalize_or_zero(), *much).normalize_or_zero());
+                    o[..3].copy_from_slice(&at.to_array());
+                    o[3..6].copy_from_slice(&n.to_array());
                 }
                 if !p.drift.is_empty() {
                     let m: Vec<Mat3> = pose.bones.chunks_exact(12).map(|b| Mat3::from_cols_array(&[b[0], b[4], b[8], b[1], b[5], b[9], b[2], b[6], b[10]])).collect();
@@ -911,6 +939,13 @@ fn base_behind(c: &Character, over: bool) -> f32 {
 fn new_rig(body: &Body, shape: &Shape, height: f32, sole: f32) -> Rig {
     let clips: Vec<Clip> = body.clips.iter().map(|c| Clip { time: c.0, speed: c.1, rot: c.2.clone(), hips: c.3.clone(), down: c.4.clone() }).collect();
     Rig::new(&shape.joints(), &body.soles, &clips, height, sole)
+}
+/// The skeleton alone, with where its joints and soles are.
+#[cfg(test)]
+pub fn bare_rig(lib: &Library, c: &Character) -> Result<(Rig, Vec<f32>, Vec<f32>), String> {
+    let body = lib.body(c.pick(Pick::Body))?;
+    let shape = Shape::new(c, &body.joints, body.eyes.map(|e| vec3(e[0], e[1], e[2])));
+    Ok((new_rig(&body, &shape, 1.0, 0.0), shape.joints(), body.soles.clone()))
 }
 fn rest_of_body(b: &Body, s: &Shape) -> Vec<Rest> {
     (0..b.color.len())
@@ -1006,9 +1041,85 @@ fn untangle(name: &str, at: &mut [f32], sewn: &[Vec3], tris: &[u32], bones: &[[u
     }
     even(at, 3, tris, &much, if name == "midi" { 80 } else { 4 });
 }
+/// A skull does not bend. Hair, brows, and lashes follow the head alone, so the skin they grow on has to as well.
+fn stiffen_skull(b: &mut Body) {
+    let up = b.eyes[0][1];
+    for (at, k) in b.at.chunks_exact(4).zip(&mut b.bones) {
+        // The jaw is part of it in front, and behind it ends above the neck.
+        let back = ((at[2] + 0.03) / 0.07).clamp(0.0, 1.0);
+        let (lo, hi) = (-0.125 + 0.065 * back, -0.070 + 0.065 * back);
+        let t = ((at[1] - up - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let stiff = t * t * (3.0 - 2.0 * t);
+        if stiff == 0.0 || !(0..4).any(|i| k[i] == 5) {
+            continue;
+        }
+        let head: f32 = (0..4).filter(|i| k[*i] == 5).map(|i| k[i + 4] as f32).sum();
+        let keep = (255.0 - head.max(255.0 * stiff)) / (255.0 - head).max(1.0);
+        let mut rest = 0;
+        for i in 0..4 {
+            if k[i] != 5 {
+                k[i + 4] = (k[i + 4] as f32 * keep) as u8;
+                rest += k[i + 4] as u32;
+            }
+        }
+        let first = (0..4).find(|i| k[*i] == 5).unwrap();
+        for i in 0..4 {
+            if k[i] == 5 {
+                k[i + 4] = 0;
+            }
+        }
+        k[first + 4] = 255 - rest as u8;
+    }
+}
+/// The back of the neck was painted with the hair of whoever it was taken from. It gets the color of the skin below it,
+/// and is marked as scalp instead.
+fn clean_nape(b: &mut Body) {
+    let up = b.eyes[0][1];
+    let part = |b: &Body, i: usize, lo: f32, hi: f32| { let p = &b.at[i * 4..]; b.color[i] >> 24 == 0 && p[2] > 0.035 && p[1] > up + lo && p[1] < up + hi };
+    let bright = |c: [u8; 4]| c[0] as f32 * 0.3 + c[1] as f32 * 0.6 + c[2] as f32 * 0.1;
+    let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+    for i in (0..b.color.len()).filter(|i| part(b, *i, -0.085, -0.055)) {
+        let c = b.color[i].to_le_bytes();
+        (0..3).for_each(|k| sum[k] += c[k] as f32);
+        n += 1.0;
+    }
+    let skin = sum.map(|x| x / n.max(1.0));
+    let usual = bright([skin[0] as u8, skin[1] as u8, skin[2] as u8, 0]);
+    for i in 0..b.color.len() {
+        if part(b, i, -0.075, 0.03) {
+            let c = b.color[i].to_le_bytes();
+            let dark = ((0.92 - bright(c) / usual) / 0.25).clamp(0.0, 1.0);
+            let mix = |k: usize| (c[k] as f32 + (skin[k] - c[k] as f32) * dark) as u8;
+            b.color[i] = u32::from_le_bytes([mix(0), mix(1), mix(2), 0]);
+            let mut m = b.marks[i].to_le_bytes();
+            m[2] = m[2].max((dark * 255.0) as u8);
+            b.marks[i] = u32::from_le_bytes(m);
+        }
+    }
+}
+/// The body comes with teeth and gums in one piece and one color. Teeth stand in an arch.
+fn color_teeth(b: &mut Body, off: f32) {
+    const ARCH: [[f32; 2]; 7] = [[0.0, -0.0685], [0.006, -0.0675], [0.011, -0.0650], [0.0155, -0.0585], [0.019, -0.050], [0.022, -0.040], [0.0235, -0.028]];
+    for i in 0..b.color.len() {
+        if b.color[i] >> 24 != 3 {
+            continue;
+        }
+        let (p, y) = (glam::vec2(b.at[i * 4].abs(), b.at[i * 4 + 2] + off), b.at[i * 4 + 1] - b.eyes[0][1] + off * 1.3);
+        let far = ARCH.windows(2).map(|w| (glam::Vec2::from(w[0]), glam::Vec2::from(w[1]))).map(|(a, c)| p.distance(a.lerp(c, ((p - a).dot(c - a) / (c - a).length_squared()).clamp(0.0, 1.0)))).fold(1.0, f32::min);
+        let gum = -0.0575 + 0.10 * (p.y + 0.0685); // Gums are higher towards the back.
+        // The tongue faces outwards from inside the arch.
+        let out = glam::vec2(p.x * 0.8, p.y + 0.045).normalize_or_zero();
+        let n = b.normal[i];
+        let inside = (1..7).any(|k| { let (a, c) = (glam::Vec2::from(ARCH[k - 1]), glam::Vec2::from(ARCH[k])); let t = (p - a).dot(c - a) / (c - a).length_squared(); (0.0..=1.0).contains(&t) && (c - a).perp_dot(p - a) > 0.0010 * (c - a).length() });
+        let tongue = inside && glam::vec2(n.x * b.at[i * 4].signum(), n.z).dot(out) > 0.1;
+        b.color[i] = if !tongue && far < 0.0042 && y < gum && y > -0.0715 { face::TOOTH } else { face::GUM };
+    }
+}
 /// Lashes along the edges of the lids, in place of the few in the model, which stood off the skin. The edge is where
 /// the eye stops being what is seen first from the front.
-fn grow_lashes(b: &mut Body, woman: bool) {
+fn grow_lashes(b: &mut Body, woman: bool) -> ([[Vec<Vec3>; 2]; 2], Vec<Option<(usize, bool)>>) {
+    let mut rims: [[Vec<Vec3>; 2]; 2] = Default::default();
+    let mut lids = vec![None; b.brows];
     let h = &mut b.face;
     let mut dice = 7u32;
     let mut any = || {
@@ -1018,7 +1129,7 @@ fn grow_lashes(b: &mut Body, woman: bool) {
         dice as f32 / u32::MAX as f32
     };
     let mut new: Vec<f32> = vec![];
-    for e in b.eyes {
+    for (k, e) in b.eyes.into_iter().enumerate() {
         let near: Vec<([Vec3; 3], bool)> = b
             .tris
             .chunks_exact(3)
@@ -1066,14 +1177,16 @@ fn grow_lashes(b: &mut Body, woman: bool) {
                 let was = rim.clone();
                 (1..rim.len() - 1).for_each(|i| rim[i] = (was[i - 1] + was[i] * 2.0 + was[i + 1]) / 4.0);
             }
+            rims[k][(up < 0.0) as usize] = rim.clone();
             let n = if up > 0.0 { 110 } else { 60 };
+            lids.extend((0..n).map(|_| Some((k, up > 0.0))));
             let (from, to) = (rim[0].x, rim[rim.len() - 1].x);
             for i in 0..n {
                 let f = ((i as f32 + any()) / n as f32).clamp(0.0, 0.999) * (rim.len() - 1) as f32;
                 let root = rim[f as usize].lerp(rim[f as usize + 1], f.fract());
                 let side = (root.x - (from + to) * 0.5) / ((to - from) * 0.5); // From -1 to 1 across the eye.
                 let outer = side * e[0].signum();
-                let long = (if up > 0.0 { 0.0070 } else { 0.0036 }) * if woman { 1.15 } else { 0.9 } * (0.75 + 0.3 * outer) * (1.0 - 0.45 * side.abs().powi(6)) * (0.75 + 0.4 * any());
+                let long = (if up > 0.0 { 0.0070 } else { 0.0036 }) * if woman { 1.15 } else { 0.72 } * (0.75 + 0.3 * outer) * (1.0 - 0.45 * side.abs().powi(6)) * (0.75 + 0.4 * any());
                 let fan = side * 0.55 + (any() - 0.5) * 0.25;
                 for k in 0..h.points {
                     let t = k as f32 / (h.points - 1) as f32;
@@ -1087,6 +1200,7 @@ fn grow_lashes(b: &mut Body, woman: bool) {
     h.at.extend(new);
     h.guides = h.at.len() / 3 / h.points;
     h.bury.resize(h.at.len() / 3, 0.0);
+    (rims, lids)
 }
 /// Her base layer is the fitted tank, see `Character::worn`, and plain shorts, which are drawn on the body, see
 /// `layer_edge` in common.glsl. What they cover is as smooth as fitted cloth would be.
@@ -1117,6 +1231,27 @@ fn plain_layer(b: &mut Body) {
             b.normal[i] = fresh[k];
         }
     }
+}
+/// Where a top goes along with the skin: in the armpits, down short sleeves, and on the shoulders.
+fn worn_of(g: &Garment, s: &Shape) -> Vec<(u32, f32, Vec3, Vec3)> {
+    if g.slot != Slot::Top {
+        return vec![];
+    }
+    let arm = s.rest_joint(7);
+    let smooth = |a: f32, b: f32, x: f32| { let t = ((x - a) / (b - a)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
+    (0..g.bones.len() as u32)
+        .filter_map(|i| {
+            let (v, b) = (Vec3::from_slice(&g.verts[i as usize * 6..]), &g.bones[i as usize]);
+            let (x, y) = (v.x.abs() - arm.x.abs(), v.y - arm.y);
+            let pit = smooth(0.135, 0.050, vec3(x + 0.015, y + 0.105, (v.z - arm.z) * 0.6).length());
+            let sleeve = 0.97 * smooth(0.15, 0.55, on_arm(b)) * smooth(-0.27, -0.16, y);
+            let shoulder = 0.85 * smooth(-0.075, -0.015, y);
+            let much = pit.max(sleeve).max(shoulder);
+            // Muscles swell a little when they bend.
+            let out = g.normals[i as usize] * 0.007 * smooth(0.0, 0.4, on_arm(b)).max(smooth(-0.10, -0.03, y) * smooth(0.075, 0.115, v.x.abs()));
+            (much > 0.01).then(|| (i, much, bend(s, v, b) + out, g.normals[i as usize]))
+        })
+        .collect()
 }
 /// What the simulation needs to know of a garment: where it is sewn, what is held, and how it hangs at rest.
 fn hang(g: &Garment, s: &Shape) -> Vec<f32> {
@@ -1191,6 +1326,13 @@ fn guides_of(h: &Hair, s: &Shape) -> Vec<[f32; 4]> {
             [q.x, q.y, q.z, *b]
         })
         .collect()
+}
+fn moods_of(gpu: &G, b: &Body, rest: &[Rest], s: &Shape) -> [Buffer; 3] {
+    let m = b.moods.as_ref().unwrap();
+    let (body, hairs) = m.fit(b, rest, s);
+    let mut which = vec![u32::MAX; rest.len()];
+    m.points.iter().enumerate().for_each(|(k, i)| which[*i as usize] = k as u32);
+    [gpu.fixed(&which), gpu.fixed(&body), gpu.fixed(&hairs)]
 }
 fn skull_of(b: &Body, s: &Shape) -> [[f32; 3]; 2] {
     let c = vec3(0.0, b.eyes[0][1] + 0.018, 0.012);

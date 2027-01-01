@@ -1,0 +1,380 @@
+/// The window on Linux, through Xlib. The pointer's own movement comes from XInput 2, if that library is there.
+namespace app.window
+
+pub extern service X {
+    fn setlocale(category: i32, name: u64) -> u64 = "setlocale"
+    fn XOpenDisplay(name: u64) -> u64 = "XOpenDisplay"
+    fn XCloseDisplay(d: u64) -> i32 = "XCloseDisplay"
+    fn XDefaultRootWindow(d: u64) -> u64 = "XDefaultRootWindow"
+    fn XCreateSimpleWindow(d: u64, parent: u64, x: i32, y: i32, w: u32, h: u32, edge: u32, border: u64, back: u64) -> u64 = "XCreateSimpleWindow"
+    fn XSetWindowBackgroundPixmap(d: u64, w: u64, pixmap: u64) -> i32 = "XSetWindowBackgroundPixmap"
+    fn XGetWindowAttributes(d: u64, w: u64, attributes: u64) -> i32 = "XGetWindowAttributes"
+    fn XDestroyWindow(d: u64, w: u64) -> i32 = "XDestroyWindow"
+    fn XMapWindow(d: u64, w: u64) -> i32 = "XMapWindow"
+    fn XStoreName(d: u64, w: u64, name: u64) -> i32 = "XStoreName"
+    fn XInternAtom(d: u64, name: u64, only: i32) -> u64 = "XInternAtom"
+    fn XChangeProperty(d: u64, w: u64, property: u64, kind: u64, format: i32, mode: i32, data: u64, n: i32) -> i32 = "XChangeProperty"
+    fn XSetWMProtocols(d: u64, w: u64, atoms: u64, n: i32) -> i32 = "XSetWMProtocols"
+    fn XSetWMNormalHints(d: u64, w: u64, hints: u64) = "XSetWMNormalHints"
+    fn XResourceManagerString(d: u64) -> u64 = "XResourceManagerString"
+    fn XSelectInput(d: u64, w: u64, mask: i64) -> i32 = "XSelectInput"
+    fn XPending(d: u64) -> i32 = "XPending"
+    fn XNextEvent(d: u64, event: u64) -> i32 = "XNextEvent"
+    fn XFilterEvent(event: u64, w: u64) -> i32 = "XFilterEvent"
+    fn XSendEvent(d: u64, w: u64, propagate: i32, mask: i64, event: u64) -> i32 = "XSendEvent"
+    fn XFlush(d: u64) -> i32 = "XFlush"
+    fn XGrabPointer(d: u64, w: u64, owner: i32, mask: u32, pointer: i32, keyboard: i32, within: u64, cursor: u64, time: u64) -> i32 = "XGrabPointer"
+    fn XUngrabPointer(d: u64, time: u64) -> i32 = "XUngrabPointer"
+    fn XWarpPointer(d: u64, from: u64, to: u64, fx: i32, fy: i32, fw: u32, fh: u32, x: i32, y: i32) -> i32 = "XWarpPointer"
+    fn XNextRequest(d: u64) -> u64 = "XNextRequest"
+    fn XCreateBitmapFromData(d: u64, w: u64, data: u64, width: u32, height: u32) -> u64 = "XCreateBitmapFromData"
+    fn XCreatePixmapCursor(d: u64, source: u64, mask: u64, front: u64, back: u64, x: u32, y: u32) -> u64 = "XCreatePixmapCursor"
+    fn XkbSetDetectableAutoRepeat(d: u64, on: i32, supported: u64) -> i32 = "XkbSetDetectableAutoRepeat"
+    fn XRefreshKeyboardMapping(event: u64) -> i32 = "XRefreshKeyboardMapping"
+    fn XSetLocaleModifiers(list: u64) -> u64 = "XSetLocaleModifiers"
+    fn XOpenIM(d: u64, database: u64, name: u64, class: u64) -> u64 = "XOpenIM"
+    fn XCloseIM(im: u64) -> i32 = "XCloseIM"
+    fn XDestroyIC(ic: u64) = "XDestroyIC"
+    fn XSetICFocus(ic: u64) = "XSetICFocus"
+    fn XUnsetICFocus(ic: u64) = "XUnsetICFocus"
+    fn Xutf8LookupString(ic: u64, event: u64, text: u64, n: i32, keysym: u64, status: u64) -> i32 = "Xutf8LookupString"
+    fn XLookupString(event: u64, text: u64, n: i32, keysym: u64, status: u64) -> i32 = "XLookupString"
+    fn XQueryExtension(d: u64, name: u64, opcode: u64, event: u64, error: u64) -> i32 = "XQueryExtension"
+    fn XGetEventData(d: u64, cookie: u64) -> i32 = "XGetEventData"
+    fn XFreeEventData(d: u64, cookie: u64) = "XFreeEventData"
+}
+
+/// Functions found while the program runs.
+pub extern service Calls {
+    /// XCreateIC takes a list of names and values that ends with 0.
+    @indirect fn create_ic(f: u64, im: u64, a: u64, style: u64, b: u64, client: u64, c: u64, focus: u64, end: u64) -> u64
+    @indirect fn query_version(f: u64, d: u64, major: u64, minor: u64) -> i32
+    @indirect fn select_events(f: u64, d: u64, w: u64, masks: u64, n: i32) -> i32
+}
+
+/// What only the X window keeps.
+struct Xlib {
+    root: u64 = 0u64
+    /// Room for one event, and for what a lookup says about it.
+    event: u64 = 0u64
+    /// The number XInput's events come under, or 0 without XInput 2.
+    raw: i32 = 0i32
+    im: u64 = 0u64
+    ic: u64 = 0u64
+    closer: u64 = 0u64
+    state: u64 = 0u64
+    fullscreen: u64 = 0u64
+    blank: u64 = 0u64
+    grabbed: bool = false
+    /// Without XInput: the request that moved the pointer to the middle, until its events arrive.
+    warp: u64 = 0u64
+}
+
+priv const EVENT: u64 = 192u64
+
+fn x_open(title: str, width: u32, height: u32) -> Window needs { Desk, app.raw.C, std.Unsafe } fails { app.pack.Trouble } {
+    let w = Window { pad: app.raw.Pad.new() }
+    // The input method writes UTF-8 only in the user's language settings. 0 is LC_CTYPE.
+    let _ = X.setlocale(0i32, w.pad.text(""))
+    w.display = X.XOpenDisplay(0u64)
+    if w.display == 0u64 {
+        fail app.pack.Trouble { why: "No window could be opened: is there a display?" }
+    }
+    let d = w.display
+    w.x.root = X.XDefaultRootWindow(d)
+    w.x.event = app.raw.C.alloc(EVENT + 128u64)
+    w.scale = x_scale(d)
+    w.size = [(width.to_f32() * w.scale).to_u32(), (height.to_f32() * w.scale).to_u32()]
+    w.at = X.XCreateSimpleWindow(d, w.x.root, 0i32, 0i32, w.size[0], w.size[1], 0u32, 0u64, 0u64)
+    // Nothing is painted behind Vulkan's pictures, so resizing does not flash.
+    let _ = X.XSetWindowBackgroundPixmap(d, w.at, 0u64)
+    x_name(mut w, title)
+    x_least(mut w)
+    w.x.closer = X.XInternAtom(d, w.pad.text("WM_DELETE_WINDOW"), 0i32)
+    let _ = X.XSetWMProtocols(d, w.at, w.pad.put(w.x.closer), 1i32)
+    w.x.state = X.XInternAtom(d, w.pad.text("_NET_WM_STATE"), 0i32)
+    w.x.fullscreen = X.XInternAtom(d, w.pad.text("_NET_WM_STATE_FULLSCREEN"), 0i32)
+    // Keys, buttons, the pointer, the window's size, and focus.
+    let _ = X.XSelectInput(d, w.at, 2236495i64)
+    let _ = X.XkbSetDetectableAutoRepeat(d, 1i32, 0u64)
+    x_writing(mut w)
+    x_motion(mut w)
+    let zero = w.pad.room(16u64)
+    let dot = X.XCreateBitmapFromData(d, w.at, zero, 8u32, 8u32)
+    w.x.blank = X.XCreatePixmapCursor(d, dot, dot, zero, zero, 0u32, 0u32)
+    let _ = X.XMapWindow(d, w.at)
+    let _ = X.XFlush(d)
+    w
+}
+
+/// The desktop's dots per inch over 96, as its settings for X programs say.
+priv fn x_scale(d: u64) -> f32 needs { Desk, std.Unsafe } {
+    let at = X.XResourceManagerString(d)
+    if at == 0u64 {
+        return 1.0
+    }
+    for line in app.raw.read_text(at, 65536u64).split("\n") {
+        if line.starts_with("Xft.dpi:") {
+            let dpi = std.num.parse_f64(line[8u64..line.len()].trim()) ?? 96.0
+            return std.f32.clamp(dpi.to_f32() / 96.0, 0.5, 4.0)
+        }
+    }
+    1.0
+}
+
+priv fn x_name(mut w: Window, title: str) needs { Desk, std.Unsafe } {
+    let d = w.display
+    let text = w.pad.text(title)
+    let _ = X.XStoreName(d, w.at, text)
+    let name = X.XInternAtom(d, w.pad.text("_NET_WM_NAME"), 0i32)
+    let utf8 = X.XInternAtom(d, w.pad.text("UTF8_STRING"), 0i32)
+    let _ = X.XChangeProperty(d, w.at, name, utf8, 8i32, 0i32, text, title.len().to_i32())
+}
+
+/// The window cannot be made smaller than 760 by 480 points.
+priv fn x_least(mut w: Window) needs { Desk, std.Unsafe } {
+    // XSizeHints: flags say that only the smallest size is given.
+    let hints = w.pad.room(80u64)
+    app.raw.write(hints, [16u64])
+    app.raw.write(hints + 24u64, [(760.0 * w.scale).to_i32(), (480.0 * w.scale).to_i32()])
+    X.XSetWMNormalHints(w.display, w.at, hints)
+}
+
+/// An input method, for the letters of every layout and for composed ones.
+priv fn x_writing(mut w: Window) needs { Desk, std.Unsafe } {
+    let _ = X.XSetLocaleModifiers(w.pad.text(""))
+    w.x.im = X.XOpenIM(w.display, 0u64, 0u64, 0u64)
+    let create = Dl.dlsym(0u64, w.pad.text("XCreateIC"))
+    if w.x.im != 0u64 && create != 0u64 {
+        // XIMPreeditNothing and XIMStatusNothing.
+        w.x.ic = Calls.create_ic(create, w.x.im, w.pad.text("inputStyle"), 1032u64, w.pad.text("clientWindow"), w.at, w.pad.text("focusWindow"), w.at, 0u64)
+    }
+}
+
+/// Asks XInput 2 for the pointer's own movement, if it is there.
+priv fn x_motion(mut w: Window) needs { Desk, std.Unsafe } {
+    let library = Dl.dlopen(w.pad.text("libXi.so.6"), 2i32)
+    if library == 0u64 {
+        return
+    }
+    let version = Dl.dlsym(library, w.pad.text("XIQueryVersion"))
+    let select = Dl.dlsym(library, w.pad.text("XISelectEvents"))
+    let n = w.pad.room(12u64)
+    if version == 0u64 || select == 0u64 || X.XQueryExtension(w.display, w.pad.text("XInputExtension"), n, n + 4u64, n + 8u64) == 0i32 {
+        return
+    }
+    let major = w.pad.put(2i32)
+    // Version 2.0: a newer one hands raw movement over twice while the pointer is held.
+    let minor = w.pad.put(0i32)
+    if Calls.query_version(version, w.display, major, minor) != 0i32 {
+        return
+    }
+    // XIEventMask: all master devices, and the bit of XI_RawMotion (17).
+    let bits = w.pad.put(131072u32)
+    let mask = w.pad.room(16u64)
+    app.raw.write(mask, [1i32, 3i32])
+    app.raw.write(mask + 8u64, [bits])
+    let _ = Calls.select_events(select, w.display, w.x.root, mask, 1i32)
+    w.x.raw = app.raw.read<i32>(n)
+}
+
+fn x_poll(mut w: Window, mut s: app.input.State) needs { Desk, app.raw.C, std.Unsafe } {
+    let d = w.display
+    let e = w.x.event
+    while X.XPending(d) > 0i32 {
+        let _ = X.XNextEvent(d, e)
+        // The input method keeps the events it composes from.
+        let taken = X.XFilterEvent(e, 0u64) != 0i32
+        let kind = app.raw.read<i32>(e)
+        match kind {
+            2i32 => x_key(mut w, mut s, taken)
+            3i32 => {
+                let code = app.raw.read<u32>(e + 84u64)
+                if code >= 8u32 {
+                    w.release(mut s, code - 8u32)
+                }
+            }
+            4i32 | 5i32 => x_button(mut w, mut s, kind == 4i32)
+            6i32 => x_pointer(mut w, mut s)
+            9i32 | 10i32 => x_focus(mut w, mut s, kind == 9i32)
+            // Hidden and shown again.
+            18i32 => { w.size = [0u32, 0u32] }
+            19i32 => x_shown(mut w)
+            22i32 => { w.size = [app.raw.read<u32>(e + 56u64), app.raw.read<u32>(e + 60u64)] }
+            33i32 => {
+                if app.raw.read<u64>(e + 56u64) == w.x.closer {
+                    s.closing = true
+                }
+            }
+            34i32 => { let _ = X.XRefreshKeyboardMapping(e) }
+            35i32 => x_raw(mut w, mut s)
+            _ => {}
+        }
+    }
+    // A grab fails while the window is not yet shown, so it is tried until it holds.
+    if w.hold && s.focused && !w.x.grabbed {
+        x_grab(mut w)
+    }
+    if w.x.grabbed && w.x.raw == 0i32 {
+        x_recentre(mut w)
+    }
+}
+
+/// A window that is shown again at the same size sends no size, so it is asked for.
+priv fn x_shown(mut w: Window) needs { Desk, std.Unsafe } {
+    // XWindowAttributes: the size is at 8, and whether it is shown at 92.
+    let at = w.pad.room(136u64)
+    if X.XGetWindowAttributes(w.display, w.at, at) != 0i32 && app.raw.read<i32>(at + 92u64) == 2i32 {
+        w.size = [app.raw.read<u32>(at + 8u64), app.raw.read<u32>(at + 12u64)]
+    }
+}
+
+priv fn x_key(mut w: Window, mut s: app.input.State, taken: bool) needs { Desk, std.Unsafe } {
+    let e = w.x.event
+    let code = app.raw.read<u32>(e + 84u64)
+    // Composed text comes as a key with no place.
+    if code >= 8u32 {
+        w.press(mut s, code - 8u32)
+    }
+    if taken {
+        return
+    }
+    let text = e + EVENT
+    let sym = text + 96u64
+    let status = text + 104u64
+    let n = if w.x.ic != 0u64 {
+        X.Xutf8LookupString(w.x.ic, e, text, 64i32, sym, status)
+    } else {
+        X.XLookupString(e, text, 64i32, sym, 0u64)
+    }
+    // Too long for the room: nothing was written.
+    if n > 0i32 && n <= 64i32 {
+        s.typed(app.raw.read_list<u8>(text, n.to_u64()))
+    }
+}
+
+priv fn x_button(mut w: Window, mut s: app.input.State, down: bool) needs { std.Unsafe } {
+    let button = app.raw.read<u32>(w.x.event + 84u64)
+    match button {
+        1u32 => s.button(down)
+        // A notch of the wheel is a button that goes down and up.
+        4u32 | 5u32 => {
+            if down {
+                s.input.wheel += if button == 4u32 { 1.0 } else { -1.0 }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn x_pointer(mut w: Window, mut s: app.input.State) needs { std.Unsafe } {
+    let e = w.x.event
+    let at = [app.raw.read<i32>(e + 64u64).to_f32(), app.raw.read<i32>(e + 68u64).to_f32()]
+    if w.x.warp != 0u64 && app.raw.read<u64>(e + 8u64) >= w.x.warp {
+        w.last = x_middle(w)
+        w.x.warp = 0u64
+    }
+    // While it is held, XInput tells how far it went.
+    if !w.x.grabbed || w.x.raw == 0i32 {
+        s.moved = [s.moved[0] + at[0] - w.last[0], s.moved[1] + at[1] - w.last[1]]
+    }
+    w.last = at
+    s.input.mouse = at
+}
+
+/// XInput's raw movement: one number for every axis that changed, in the order of the axes.
+priv fn x_raw(mut w: Window, mut s: app.input.State) needs { Desk, std.Unsafe } {
+    let e = w.x.event
+    if w.x.raw == 0i32 || app.raw.read<i32>(e + 32u64) != w.x.raw || X.XGetEventData(w.display, e) == 0i32 {
+        return
+    }
+    let data = app.raw.read<u64>(e + 48u64)
+    if w.x.grabbed && app.raw.read<i32>(e + 36u64) == 17i32 && app.raw.read<i32>(data + 64u64) > 0i32 {
+        let mask = app.raw.read<u8>(app.raw.read<u64>(data + 72u64))
+        let values = app.raw.read<u64>(data + 88u64)
+        let next = 0u64
+        for axis in 0u64..2u64 {
+            if (mask & (1u8 << axis.to_u8())) != 0u8 {
+                s.moved[axis] += app.raw.read<f64>(values + next * 8u64).to_f32()
+                next += 1u64
+            }
+        }
+    }
+    X.XFreeEventData(w.display, e)
+}
+
+priv fn x_focus(mut w: Window, mut s: app.input.State, here: bool) needs { Desk, std.Unsafe } {
+    // Grabs move the focus for a moment (modes 1 and 2), which does not count.
+    let mode = app.raw.read<i32>(w.x.event + 40u64)
+    if mode == 1i32 || mode == 2i32 {
+        return
+    }
+    s.focused = here
+    if here {
+        if w.x.ic != 0u64 {
+            X.XSetICFocus(w.x.ic)
+        }
+        return
+    }
+    if w.x.ic != 0u64 {
+        X.XUnsetICFocus(w.x.ic)
+    }
+    w.let_go(mut s)
+    // The pointer is free while another window is used, and taken again on return.
+    if w.x.grabbed {
+        let _ = X.XUngrabPointer(w.display, 0u64)
+        w.x.grabbed = false
+    }
+}
+
+priv fn x_middle(w: Window) -> [f32; 2] {
+    [(w.size[0] / 2u32).to_f32(), (w.size[1] / 2u32).to_f32()]
+}
+
+priv fn x_recentre(mut w: Window) needs { Desk } {
+    let to = x_middle(w)
+    if w.x.warp == 0u64 && (w.last[0] != to[0] || w.last[1] != to[1]) {
+        w.x.warp = X.XNextRequest(w.display)
+        let _ = X.XWarpPointer(w.display, 0u64, w.at, 0i32, 0i32, 0u32, 0u32, to[0].to_i32(), to[1].to_i32())
+    }
+}
+
+priv fn x_grab(mut w: Window) needs { Desk } {
+    // Buttons and movement, held inside the window, with a pointer that cannot be seen.
+    w.x.grabbed = X.XGrabPointer(w.display, w.at, 1i32, 76u32, 1i32, 1i32, w.at, w.x.blank, 0u64) == 0i32
+}
+
+fn x_hold(mut w: Window) needs { Desk } {
+    if w.hold {
+        x_grab(mut w)
+    } else {
+        let _ = X.XUngrabPointer(w.display, 0u64)
+        w.x.grabbed = false
+        w.x.warp = 0u64
+    }
+    let _ = X.XFlush(w.display)
+}
+
+/// Asks the window manager, with a _NET_WM_STATE message to the root window.
+fn x_full(mut w: Window) needs { Desk, std.Unsafe } {
+    let e = w.pad.room(EVENT)
+    app.raw.write(e, [33i32])
+    app.raw.write(e + 16u64, [1i32])
+    app.raw.write(e + 24u64, [w.display, w.at, w.x.state])
+    app.raw.write(e + 48u64, [32i32])
+    app.raw.write(e + 56u64, [if w.full { 1u64 } else { 0u64 }, w.x.fullscreen, 0u64, 1u64])
+    let _ = X.XSendEvent(w.display, w.x.root, 0i32, 1572864i64, e)
+    let _ = X.XFlush(w.display)
+}
+
+fn x_close(move w: Window) needs { Desk, app.raw.C } {
+    if w.x.ic != 0u64 {
+        X.XDestroyIC(w.x.ic)
+    }
+    if w.x.im != 0u64 {
+        let _ = X.XCloseIM(w.x.im)
+    }
+    let _ = X.XDestroyWindow(w.display, w.at)
+    let _ = X.XCloseDisplay(w.display)
+    app.raw.C.release(w.x.event)
+}

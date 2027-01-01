@@ -1,0 +1,56 @@
+/// Playing the sounds of `app.voice`, the same on every system: a little is kept waiting for the device, and every
+/// frame tops it up.
+namespace app.sound
+
+pub const RATE: u32 = 48000u32
+/// Frames kept waiting: 50 ms.
+priv const AHEAD: u64 = 2400u64
+
+pub struct Sound {
+    pub on: bool = true
+    voices: Vec<app.voice.Voice> = []
+    /// The open device, or 0 when there is none: then it stays quiet.
+    at: u64 = 0u64
+    /// Where mixed samples are put for the device.
+    samples: u64 = 0u64
+    alsa: AlsaCalls = AlsaCalls {}
+    /// Windows: one header for every piece that can wait.
+    heads: u64 = 0u64
+}
+
+pub fn Sound.open() -> Sound needs { app.window.Desk, app.raw.C, std.Unsafe } {
+    if std.os.target() is .Windows { wave_open() } else { alsa_open("default") }
+}
+
+pub fn Sound.play(mut s: Sound, v: app.voice.Voice) {
+    // Too soft to be heard is also too soft to work with.
+    if s.on && s.at != 0u64 && v.loud > 0.0005 {
+        s.voices.push(v)
+    }
+}
+
+/// Hands the device what it needs next, without waiting.
+pub fn Sound.pump(mut s: Sound) needs { app.window.Desk, app.raw.C, std.Unsafe } {
+    if s.at == 0u64 {
+        return
+    }
+    if std.os.target() is .Windows { wave_pump(mut s) } else { alsa_pump(mut s) }
+}
+
+pub fn Sound.close(move s: Sound) needs { app.window.Desk, app.raw.C, std.Unsafe } {
+    if s.at == 0u64 {
+        return
+    }
+    if std.os.target() is .Windows { wave_close(move s) } else { alsa_close(move s) }
+}
+
+/// Puts the next `frames` of sound at `to`, in two channels of 16 bits.
+fn Sound.mix(mut s: Sound, to: u64, frames: u64) needs { std.Unsafe } {
+    let out: Vec<i16> = Vec.with_capacity(frames * 2u64)
+    for x in app.voice.blend(mut s.voices, frames, RATE.to_f32()) {
+        let y = (x * 32767.0).to_i16()
+        out.push(y)
+        out.push(y)
+    }
+    app.raw.write(to, out)
+}

@@ -43,6 +43,9 @@ impl Shape {
     fn arms_out(&self) -> f32 {
         0.020 * self.get(Dial::Shoulders) + 0.010 * self.get(Dial::Weight).max(0.0) + 0.006 * self.get(Dial::Muscle) + 0.005 * self.get(Dial::Chest).max(0.0) + 0.006 * self.get(Dial::Hips).max(0.0)
     }
+    pub fn rest_joint(&self, i: usize) -> Vec3 {
+        self.joints[i]
+    }
     pub fn joints(&self) -> Vec<f32> {
         let mut out = self.joints.clone();
         for (i, j) in out.iter_mut().enumerate() {

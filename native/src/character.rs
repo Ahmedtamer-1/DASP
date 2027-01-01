@@ -6,7 +6,7 @@ macro_rules! keys { ($name:ident: $($k:ident = $v:expr),* $(,)?) => {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)] #[repr(usize)] pub enum $name { $($k),* }
     impl $name { pub const ALL: &'static [$name] = &[$($name::$k),*]; pub fn key(self) -> &'static str { match self { $($name::$k => $v),* } } }
 } }
-keys!(Pick: Body = "body", Hair = "hair", Top = "top", Print = "print", Tuck = "tuck", Bottom = "bottom", Rips = "rips", Legs = "legs", Shoes = "shoes", Moles = "moles", Scar = "scar", Lips = "lips", TopStuff = "topStuff", BottomStuff = "bottomStuff");
+keys!(Pick: Body = "body", Hair = "hair", Top = "top", Print = "print", Tuck = "tuck", Bottom = "bottom", Rips = "rips", Legs = "legs", Shoes = "shoes", Moles = "moles", Scar = "scar", Lips = "lips", TopStuff = "topStuff", BottomStuff = "bottomStuff", Mood = "mood");
 keys!(Dye: Skin = "skinTone", Hair = "hairColor", Eye = "eyeColor", Top = "topColor", Accent = "accent", Bottom = "bottomColor", Shoes = "shoesColor", Base = "baseColor", Shade = "shadeColor", Lip = "lipColor");
 keys!(Dial: Height = "height", Weight = "weight", Muscle = "muscle", Shoulders = "shoulders", Chest = "chest", Waist = "waist", Hips = "hips", Arms = "arms", Legs = "legLine", Neck = "neck", Head = "headSize",
     Long = "faceLength", Jaw = "jaw", Chin = "chin", Cheeks = "cheeks", EyeSize = "eyeSize", EyeGap = "eyeGap", EyeTilt = "eyeTilt", BrowHeight = "browHeight", NoseWide = "noseWidth", NoseLong = "noseLength", NoseTip = "noseTip", LipFull = "lipFullness", Mouth = "mouthWidth", Ears = "ears",
@@ -28,6 +28,7 @@ pub fn options(p: Pick) -> Options {
         Pick::Moles => &[("none", "None"), ("one", "Beauty mark"), ("some", "Several")],
         Pick::Scar => &[("none", "None"), ("brow", "Brow"), ("cheek", "Cheek"), ("lip", "Lip")],
         Pick::Lips => &[("bare", "Bare"), ("rose", "Rose"), ("nude", "Nude"), ("red", "Red"), ("plum", "Plum"), ("own", "Own color")],
+        Pick::Mood => &[("calm", "Calm"), ("happy", "Happy"), ("focused", "Focused"), ("sad", "Sad"), ("angry", "Angry"), ("surprised", "Surprised"), ("tired", "Tired")],
         Pick::TopStuff | Pick::BottomStuff => STUFF,
     }
 }
@@ -241,7 +242,7 @@ impl Character {
     }
 }
 pub fn presets() -> Vec<Character> {
-    let all: Value = serde_json::from_str(include_str!("presets.json")).unwrap();
+    let all: Value = serde_json::from_str(include_str!("../../app/data/presets.json")).unwrap();
     all.as_array().unwrap().iter().map(Character::from_json).collect()
 }
 /// A picture of the sky is brighter than its paint: colors as light, a little darker than they are written.

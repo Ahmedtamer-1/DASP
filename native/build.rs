@@ -4,10 +4,10 @@ use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
     let here = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    println!("cargo:rerun-if-changed=shaders");
+    println!("cargo:rerun-if-changed=../app/shaders");
     println!("cargo:rerun-if-changed=lib");
     let mut jobs = Vec::new();
-    for f in fs::read_dir(here.join("shaders")).unwrap() {
+    for f in fs::read_dir(here.join("../app/shaders")).unwrap() {
         let path = f.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap().to_string();
         if name.ends_with(".glsl") {
@@ -28,7 +28,7 @@ fn main() {
             if rays {
                 c.arg("-DRAYS=1");
             }
-            c.arg(format!("-I{}", here.join("shaders").display())).arg(&path).arg("-o").arg(&spv);
+            c.arg(format!("-I{}", here.join("../app/shaders").display())).arg(&path).arg("-o").arg(&spv);
             jobs.push((name.clone(), c.stdout(std::process::Stdio::piped()).spawn().expect("glslangValidator is needed to build the shaders (package glslang-tools, or the Vulkan SDK)")));
         }
     }

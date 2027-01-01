@@ -436,6 +436,7 @@ impl Creator {
                 self.reset(p, Dial::Height, Dial::Neck);
             }
             Tab::Face => {
+                self.words(p, "Expression", Pick::Mood);
                 p.title("Head");
                 self.dials(p, &[Dial::Head, Dial::Long, Dial::Jaw, Dial::Chin, Dial::Cheeks, Dial::Ears]);
                 p.title("Eyes");

@@ -34,6 +34,9 @@ const HEAD: usize = 288;
 pub struct Pose {
     pub steps: usize,
     pub blend: f32,
+    /// Which part of each foot stands: 0 none, 1 heel, 2 ball.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub held: [u32; 2],
     pub model: [f32; 16],
     pub bones: Vec<f32>,
     pub records: Vec<f32>,
@@ -41,7 +44,7 @@ pub struct Pose {
 fn pose(f: &[f32], n: usize) -> Option<Pose> {
     (n >= HEAD).then(|| {
         let steps = f[0] as usize;
-        Pose { steps, blend: f[1], model: f[8..24].try_into().unwrap(), bones: f[24..HEAD].to_vec(), records: f[HEAD..HEAD + steps * RECORD].to_vec() }
+        Pose { steps, blend: f[1], held: [f[2] as u32, f[3] as u32], model: f[8..24].try_into().unwrap(), bones: f[24..HEAD].to_vec(), records: f[HEAD..HEAD + steps * RECORD].to_vec() }
     })
 }
 

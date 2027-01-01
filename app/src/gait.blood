@@ -1,0 +1,261 @@
+/// Measures how the real recordings move both bodies, in the course and with ordinary buttons.
+namespace app.gait
+
+priv const DT: f32 = 0.016666668
+priv const TURN: f32 = 57.29578
+
+/// What is measured of one step.
+priv struct Frame {
+    /// Joints in the world.
+    at: Vec<math.Vec3>
+    /// Degrees to the left, and up on the right, from where the body faces.
+    yaw: Vec<f32>
+    roll: Vec<f32>
+    pitch: Vec<f32>
+    elbow: f32
+    /// The middle of the body's footprint, and the camera.
+    feet: math.Vec3
+    eye: math.Vec3
+    screen: [f32; 2]
+    held: [u64; 2]
+    /// Heel and ball, left then right.
+    soles: [math.Vec3; 4]
+}
+priv struct Walk {
+    game: app.sim.Game
+    joints: Vec<math.Vec3>
+    soles: Vec<math.Vec3>
+    size: u64
+}
+priv fn Walk.new(sex: str) -> Walk needs { std.sys.Fs } fails { app.pack.Trouble } {
+    let c = app.character.Character.new()
+    c.choose(app.pick.BODY, sex)
+    let body = app.body.Body.read("play/web", sex)?
+    let shape = app.shape.Shape.new(c, body.joints, [body.eyes[0].at, body.eyes[1].at])
+    let rig = app.hero.bare_rig(body, c)
+    let .Some(game) = app.sim.Game.new() else { fail app.pack.Trouble { why: "the course could not be built" } }
+    assert game.it.embody(rig.walker, 1.0, 0.0)
+    Walk { game, joints: app.body.points_of(shape.joints(), 3u64), soles: app.body.points_of(body.soles.clone(), 3u64), size: 200000u64 }
+}
+priv fn Walk.step(mut w: Walk, buttons: u32, go: [f32; 2], look: [f32; 2]) -> Frame {
+    w.game.frame(w.size, DT, 16.0 / 9.0, buttons, go, look)
+    let f = w.game.out.slice(0u64, 32u64)
+    let .Some(p) = w.game.pose() else {
+        assert false
+        return w.step(buttons, go, look)
+    }
+    let at: Vec<math.Vec3> = []
+    let yaw: Vec<f32> = []
+    let roll: Vec<f32> = []
+    let pitch: Vec<f32> = []
+    for i in 0u64..22u64 {
+        at.push(p.model.transform_point3(app.sim.through(p.bones, i, w.joints[i], 1.0)))
+        let front = app.sim.through(p.bones, i, math.Vec3.new(0.0, 0.0, -1.0), 0.0)
+        let side = app.sim.through(p.bones, i, math.Vec3.X, 0.0)
+        yaw.push(std.f32.atan2(-front.x, -front.z) * TURN)
+        roll.push(std.f32.asin(side.y) * TURN)
+        pitch.push(std.f32.asin(front.y) * TURN)
+    }
+    let feet = math.Vec3.new(f[19], f[20], f[21])
+    let up = feet.add(math.Vec3.Y.scale(1.2))
+    let cols = [math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO]
+    for i in 0u64..4u64 {
+        cols[i] = math.Vec4.new(f[i * 4u64], f[i * 4u64 + 1u64], f[i * 4u64 + 2u64], f[i * 4u64 + 3u64])
+    }
+    let s = math.Mat4.from_cols(cols[0], cols[1], cols[2], cols[3]).mul_vec4(math.Vec4.new(up.x, up.y, up.z, 1.0))
+    let soles = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    for i in 0u64..4u64 {
+        let bone = if i < 2u64 { 16u64 } else { 20u64 }
+        soles[i] = p.model.transform_point3(app.sim.through(p.bones, bone, w.soles[i / 2u64 * 3u64 + i % 2u64], 1.0))
+    }
+    let (a, b) = (at[8u64].sub(at[7u64]), at[9u64].sub(at[8u64]))
+    let bend = std.f32.acos(std.f32.clamp(a.dot(b) / (a.length() * b.length()), -1.0, 1.0))
+    Frame {
+        elbow: bend * TURN, feet, eye: math.Vec3.new(f[16], f[17], f[18]), screen: [s.x / s.w, s.y / s.w]
+        held: [p.held[0].to_u64(), p.held[1].to_u64()], soles, at, yaw, roll, pitch
+    }
+}
+priv fn Walk.run(mut w: Walk, n: u64, buttons: u32, go: [f32; 2]) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    for _ in 0u64..n {
+        out.push(w.step(buttons, go, [0.0, 0.0]))
+    }
+    out
+}
+/// Farthest a planted sole moves in a step, in millimetres.
+priv fn slide(f: Vec<Frame>) -> f32 {
+    let worst: f32 = 0.0
+    for i in 0u64..(f.len() - 2u64) {
+        for s in 0u64..2u64 {
+            let held = f[i].held[s]
+            if held != 0u64 && f[i + 1u64].held[s] == held && f[i + 2u64].held[s] == held {
+                let k = s * 2u64 + held - 1u64
+                // What is drawn trails the steps by one.
+                worst = std.f32.max(worst, f[i + 2u64].soles[k].sub(f[i + 1u64].soles[k]).length() * 1000.0)
+            }
+        }
+    }
+    worst
+}
+/// Half of what lies between the lowest and the highest.
+priv fn swing(v: Vec<f32>) -> f32 {
+    let (low, high) = ends(v)
+    (high - low) * 0.5
+}
+priv fn ends(v: Vec<f32>) -> (f32, f32) {
+    let (low, high) = (std.f32.MAX, -std.f32.MAX)
+    for x in v {
+        low = std.f32.min(low, x)
+        high = std.f32.max(high, x)
+    }
+    (low, high)
+}
+priv fn mean(v: Vec<f32>) -> f32 {
+    let sum: f32 = 0.0
+    for x in v {
+        sum += x
+    }
+    sum / v.len().to_f32()
+}
+/// How well `a` matches `b` that is `k` steps later, whichever way around they go.
+priv fn fit(a: Vec<f32>, b: Vec<f32>, k: i64) -> f32 {
+    let (ma, mb) = (mean(a), mean(b))
+    let sum: f32 = 0.0
+    for i in 20u64..(a.len() - 20u64) {
+        sum += (a[i] - ma) * (b[(i.to_i64() + k).to_u64()] - mb)
+    }
+    std.f32.abs(sum)
+}
+/// How many steps `b` trails `a`, as the shift at which they match best, whichever way around they go.
+priv fn trails(a: Vec<f32>, b: Vec<f32>) -> f32 {
+    let k = -12i64
+    for x in -11i64..=12 {
+        if fit(a, b, x) >= fit(a, b, k) {
+            k = x
+        }
+    }
+    let (l, m, r) = (fit(a, b, k - 1i64), fit(a, b, k), fit(a, b, k + 1i64))
+    k.to_f32() + 0.5 * (l - r) / (l - 2.0 * m + r)
+}
+priv fn beside(x: f32, low: f32, high: f32, sex: str, name: str, what: str) needs { std.sys.Stdio } {
+    if !(x >= low && x <= high) {
+        std.sys.Stdio.eprintln("$sex $name: $what is $x, not $low to $high")
+        assert false
+    }
+}
+
+test "walking and jogging look the way they should" {
+    provide { std.sys.Host } {
+        for sex in ["f", "m"] {
+            for (name, b) in [("walk", app.course.WALK), ("jog", 0u32)] {
+                let w = Walk.new(sex)?
+                let _ = w.run(120u64, b, [0.0, 1.0])
+                let f = w.run(180u64, b, [0.0, 1.0])
+                let speed = f[179u64].feet.sub(f[0u64].feet).length() / (179.0 * DT)
+                let hips = f.map { x => x.yaw[0u64] }
+                let chest = f.map { x => x.yaw[2u64] - x.yaw[0u64] }
+                let arm = f.map { x => x.at[9u64].z - x.feet.z }
+                // Where each foot first bears weight, and the body then.
+                let lands: Vec<(u64, u64)> = []
+                let passes: Vec<u64> = []
+                for i in 1u64..f.len() {
+                    for s in 0u64..2u64 {
+                        if f[i - 1u64].held[s] == 0u64 && f[i].held[s] != 0u64 {
+                            lands.push((s, i))
+                        }
+                    }
+                    let before = f[i - 1u64].at[16u64].z - f[i - 1u64].at[20u64].z
+                    if before * (f[i].at[16u64].z - f[i].at[20u64].z) < 0.0 {
+                        passes.push(i)
+                    }
+                }
+                let wide: f32 = 0.0
+                let lead: f32 = 0.0
+                for (s, i) in lands {
+                    wide += std.f32.abs(f[if i + 4u64 < 179u64 { i + 4u64 } else { 179u64 }].at[16u64 + s * 4u64].x - f[i].feet.x)
+                    lead += f[i].yaw[0u64] * (if s == 0u64 { -1.0 } else { 1.0 })
+                }
+                wide = wide / lands.len().to_f32() * 2.0
+                lead = lead / lands.len().to_f32()
+                let high = f.map { x => x.at[0u64].y - x.feet.y }
+                let at_land = mean(lands.map { l => high[l.1] })
+                let at_pass = mean(passes.map { i => high[i] })
+                let sink = mean(passes.map { i => std.f32.abs(f[i].roll[0u64]) })
+                let spine = swing(chest) / swing(hips)
+                let turn = swing(f.map { x => x.yaw[3u64] })
+                let lean = mean(f.map { x => x.pitch[3u64] })
+                let head = swing(f.map { x => x.yaw[5u64] })
+                let gaze = std.f32.abs(mean(f.map { x => x.pitch[5u64] })) + swing(f.map { x => x.pitch[5u64] })
+                let chest_lag = trails(hips, chest)
+                let arm_lag = trails(hips, arm)
+                let (elbow, most) = ends(f.map { x => x.elbow })
+                let drift = std.f32.max(swing(f.map { x => x.screen[0] }), swing(f.map { x => x.screen[1] }))
+                let slid = slide(f)
+                let across = f[0u64].screen[0]
+                let behind = f[9u64].eye.z - f[9u64].feet.z
+                std.sys.Stdio.eprintln("$sex $name: $speed m/s, ${lands.len()} landings, slide $slid mm, track $wide, lead $lead, sink $sink, rise ${at_pass - at_land}, spine $spine, chest $turn lean $lean, head $head gaze $gaze, chest lag $chest_lag, arm lag $arm_lag, elbow $elbow..$most, drift $drift at $across, camera $behind")
+                beside(slid, 0.0, 0.5, sex, name, "how far a planted foot slides, in mm,")
+                beside(wide, 0.04, 0.12, sex, name, "the track of the feet")
+                beside(lead, 6.0, 10.0, sex, name, "the turn of the hips towards the leading leg")
+                beside(sink, 2.5, 6.0, sex, name, "the drop of the free hip")
+                beside(at_pass - at_land, 0.005, 0.07, sex, name, "the rise from contact to passing")
+                beside(spine, 0.5, 0.7, sex, name, "how much the spine turns against the hips")
+                beside(turn, 0.0, 4.0, sex, name, "the swing of the chest")
+                beside(lean, -10.0, 0.0, sex, name, "the lean of the chest")
+                beside(head, 0.0, 1.5, sex, name, "the swing of the head")
+                beside(gaze, 0.0, 2.0, sex, name, "how far the gaze leaves the horizon")
+                beside(chest_lag, 1.5, 3.5, sex, name, "how many steps the chest trails the hips")
+                beside(arm_lag, 3.5, 7.0, sex, name, "how many steps the arms trail the hips")
+                beside(elbow, 20.0, 110.0, sex, name, "the bend of the elbow")
+                beside(drift, 0.0, 0.002, sex, name, "how far the character drifts on the screen")
+                beside(across, 0.08, 0.25, sex, name, "where the character stands on the screen")
+                beside(behind, 2.0, 3.6, sex, name, "how far the camera is behind")
+            }
+        }
+    }
+}
+/// The largest value either way, over the steps from `from` on.
+priv fn most(f: Vec<Frame>, from: u64, bone: u64) -> f32 {
+    let worst: f32 = 0.0
+    for i in from..f.len() {
+        worst = std.f32.max(worst, std.f32.abs(f[i].yaw[bone]))
+    }
+    worst
+}
+test "legs go any way while the chest faces ahead" {
+    provide { std.sys.Host } {
+        for sex in ["f", "m"] {
+            let w = Walk.new(sex)?
+            let _ = w.run(60u64, 0u32, [0.0, 0.0])
+            let ways: [(str, u32, [f32; 2]); 8] = [
+                ("ahead", 0u32, [0.0, 1.0]), ("left", 0u32, [-1.0, 0.0]), ("right", 0u32, [1.0, 0.0]), ("back", 0u32, [0.0, -1.0])
+                ("back left", app.course.WALK, [-1.0, -1.0]), ("ahead right", app.course.WALK, [1.0, 1.0]), ("sprint", app.course.SPRINT, [0.0, 1.0]), ("stop", 0u32, [0.0, 0.0])
+            ]
+            for i in 0u64..8u64 {
+                let (name, b, go) = (ways[i].0.clone(), ways[i].1, ways[i].2)
+                let f = w.run(70u64, b, go)
+                let speed = f[69u64].feet.sub(f[40u64].feet).length() / (29.0 * DT)
+                let hips: f32 = 0.0
+                for k in 40u64..f.len() {
+                    hips += f[k].yaw[0u64]
+                }
+                hips = hips / 30.0
+                let slid = slide(f)
+                let (chest, head) = (most(f, 40u64, 3u64), most(f, 40u64, 5u64))
+                std.sys.Stdio.eprintln("$sex $name: $speed m/s, slide $slid mm, chest yaw $chest, head yaw $head all ${most(f, 0u64, 5u64)}, hips $hips")
+                beside(slid, 0.0, 0.4999999, sex, name, "how far a planted foot slides, in mm,")
+                beside(chest, 0.0, 8.999999, sex, name, "the turn of the chest")
+                beside(head, 0.0, 6.999999, sex, name, "the turn of the head")
+                if name == "left" {
+                    assert hips > 25.0
+                } else if name == "right" {
+                    assert hips < -25.0
+                } else if name == "stop" {
+                    assert speed < 0.05
+                } else {
+                    assert speed > 1.0
+                }
+            }
+        }
+    }
+}

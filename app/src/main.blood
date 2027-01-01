@@ -1,0 +1,81 @@
+/// DASP: a character creator and a parkour course. See app/README.md.
+namespace app
+
+// How the system tells a program where its own file is.
+@target(os: "linux")
+priv extern service Linux {
+    fn read_link(path: std.ffi.CStr, mut to: [u8]) -> i64 = "readlink"
+}
+@target(os: "windows")
+priv extern service Windows {
+    fn module_file_name(module: u64, mut to: [u16]) -> u32 = "GetModuleFileNameW"
+}
+/// Where the file of the running program is.
+fn program_file() -> Option<str> needs { Linux, Windows } {
+    if std.os.target() is .Windows {
+        let b: Vec<u16> = Vec.filled(4096u64, 0u16)
+        let n = Windows.module_file_name(0u64, mut b).to_u64()
+        if n == 0u64 || n >= b.len() {
+            return .None
+        }
+        b.truncate(n)
+        return .Some(std.sys.utf16_to_utf8(b) ?? return .None)
+    }
+    let b: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let n = Linux.read_link(c"/proc/self/exe", mut b)
+    if n <= 0i64 || n.to_u64() >= b.len() {
+        return .None
+    }
+    b.truncate(n.to_u64())
+    .Some(b.to_str() ?? return .None)
+}
+/// The folder with everything that is read: what `DASP_ASSETS` names, `assets` beside the program, or the repository's.
+fn assets() -> str needs { std.sys.Fs, std.sys.Env, Linux, Windows } {
+    if std.sys.Env.var("DASP_ASSETS") is .Some(a) {
+        return a
+    }
+    if program_file() is .Some(p) {
+        if std.path.parent_view_in(std.path.host_flavor(), p) is .Some(dir) {
+            let beside = std.path.join_in(std.path.host_flavor(), dir.to_owned(), "assets")
+            if std.sys.Fs.exists("$beside/pack") ?? false {
+                return beside
+            }
+        }
+    }
+    "play/web"
+}
+/// Tells why it ended. A window program has nowhere to print to, so the reason is also kept in a file.
+fn sorry(why: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    let dir = app.store.folder()
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let text: [u8] = why
+        std.sys.Fs.write("$dir/problem.txt", text.to_vec())?
+    } catch { std.sys.IoError { .. } => {} }
+    1u8
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, app.gpu.Card, app.window.Desk, Linux, Windows } {
+        provide { std.tasks.PoolTasks } {
+            let given = app.shots.Given { list: std.os.args() }
+            try {
+                if given.list.contains("--window-check") {
+                    app.demo.run()?
+                } else if given.list.contains("--script") {
+                    app.stage.check(assets(), given)?
+                } else if given.get("--thumbs") is .Some(out) {
+                    app.thumbs.draw(assets(), out)?
+                } else if given.list.contains("--shot") || given.list.contains("--film") {
+                    app.shots.run(assets(), given)?
+                } else {
+                    app.desk.run(assets())?
+                }
+                0u8
+            } catch {
+                app.gpu.Trouble { why } => sorry(why)
+                app.pack.Trouble { why } => sorry(why)
+            }
+        }
+    }
+}

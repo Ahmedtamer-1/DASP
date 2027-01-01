@@ -19,7 +19,7 @@ void main() {
     float edge = layer_edge(home, info.x, m.flags); if (edge < 0. && home.y < .62) kind = 4.;
     if (kind > 1.5 && kind < 2.5 && distance(home, e.xyz) < e.w * 2.6) l = eye_look(home, N);
     else if (kind < 1.5 || kind < 2.5 && home.y < .7) l = skin_look(base, marks, home, normalize(homeN + 1e-6), N, turn, world);
-    else if (kind < 3.5) l = Look(base * .8, N, .32, .04, 0., 0., FABRIC);
+    else if (kind < 3.5) { float deep = smoothstep(-.048, -.070, home.z - .6 * max(abs(home.x) - .008, 0.)); l = Look(base * .85 * mix(.15, 1., deep), N, mix(.7, .34, deep), .03 * deep * deep, 0., 0., FABRIC); }   // Deep in the mouth it is dark.
     else { float h = 0., rough = .8, f0 = .04, sheen = .25; base = m.tint; weave(1, home, base, h, rough, f0, sheen); float hem = stitch(edge + .008, home.x + home.y + home.z) + band(edge + .011, .0006); base *= 1. - .25 * min(hem, 1.); h += .0009 * smoothstep(0., -.0016, edge) - .0004 * min(hem, 1.); l = Look(base, bump(N, world, h), rough, f0, sheen, 0., FABRIC); }   // The underwear everyone keeps on.
   } else if (m.sheer > 0.) { // Tights. What shows through is decided by chance, pixel by pixel, and evens out over frames.
     if (home.y > m.tuck || back) discard; float ndv = clamp(dot(N, V), .06, 1.), panel = smoothstep(-.0012, .0012, max(home.y + .10, home.y < -.78 ? -.088 - home.z : -1.)), alpha = 1. - pow(1. - mix(m.sheer, .95, panel), 1. / mix(1., ndv, .9));

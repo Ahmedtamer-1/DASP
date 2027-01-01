@@ -179,11 +179,12 @@ priv fn put_pose(mut p: Pen, mut out: [f32], body: dasp.anim.Animator, steps: u3
     }
 }
 
-/// `joints` holds 3 floats per bone and `soles` 3 per point under the feet. Returns a handle, or 0.
+/// `joints` holds 3 floats per bone and `soles` 3 per point under the feet.
+pub fn Walker.new(joints: [f32], soles: [f32]) -> Walker { Walker { rig: dasp.anim.Rig { joints: read_points(joints), soles: read_points(soles) } } }
+/// See `Walker.new`. Returns a handle, or 0.
 @export("rig_new")
 pub fn rig_new(joints: [f32], soles: [f32]) -> u64 {
-    let rig = dasp.anim.Rig { joints: read_points(joints), soles: read_points(soles) }
-    match std.hot.try_box_new(Walker { rig }) {
+    match std.hot.try_box_new(Walker.new(joints, soles)) {
         .Ok(handle) => handle
         .Err(_) => 0u64
     }
@@ -206,8 +207,7 @@ priv fn read_points(from: [f32]) -> Vec<math.Vec3> {
 
 /// Adds a recording: 0 standing, 1 walking, 2 running. `rot` holds 4 floats per bone and frame,
 /// `hips` 3 per frame, and `down` 4 per frame.
-@export("rig_clip")
-pub fn rig_clip(rig: u64, kind: u32, time: f32, speed: f32, rot: [f32], hips: [f32], down: [f32]) -> bool {
+pub fn Walker.learn(mut w: Walker, kind: u32, time: f32, speed: f32, rot: [f32], hips: [f32], down: [f32]) {
     let turns: Vec<math.Quat> = Vec.with_capacity(rot.len / 4u64)
     for i in 0u64..(rot.len / 4u64) {
         turns.push(math.Quat.from_xyzw(rot[i * 4u64], rot[i * 4u64 + 1u64], rot[i * 4u64 + 2u64], rot[i * 4u64 + 3u64]).normalize_or_identity())
@@ -217,54 +217,89 @@ pub fn rig_clip(rig: u64, kind: u32, time: f32, speed: f32, rot: [f32], hips: [f
         grounded.push(down[i] > 0.5)
     }
     let clip = dasp.anim.Clip { time, speed, rot: turns, hips: read_points(hips), down: grounded }
-    std.hot.try_with_box_mut<Walker, bool>(rig) { w =>
-        match kind {
-            0u32 => { w.rig.idle = clip.clone() }
-            1u32 => { w.rig.walk = clip.clone() }
-            _ => { w.rig.run = clip.clone() }
-        }
-        true
-    } ?? false
+    match kind {
+        0u32 => { w.rig.idle = clip }
+        1u32 => { w.rig.walk = clip }
+        _ => { w.rig.run = clip }
+    }
 }
 
 /// Brings the skeleton to life at a size and a sole thickness. False when a recording is missing.
-@export("rig_stand")
-pub fn rig_stand(rig: u64, scale: f32, sole: f32) -> bool {
-    std.hot.try_with_box_mut<Walker, bool>(rig) { w =>
-        w.body = one(dasp.anim.Animator.new(w.rig.clone(), scale, sole))
-        w.speed = 0.0
-        w.left_over = 0.0
-        !w.body.is_empty()
-    } ?? false
+pub fn Walker.stand(mut w: Walker, scale: f32, sole: f32) -> bool {
+    w.body = one(dasp.anim.Animator.new(w.rig.clone(), scale, sole))
+    w.speed = 0.0
+    w.left_over = 0.0
+    !w.body.is_empty()
 }
 
 /// Changes size and soles while it moves.
-@export("rig_size")
-pub fn rig_size(rig: u64, scale: f32, sole: f32) {
-    let _ = std.hot.try_with_box_mut<Walker, bool>(rig) { w =>
-        for i in 0u64..w.body.len() {
-            w.body[i].scale = std.f32.clamp(scale, 0.5, 2.0)
-            w.body[i].sole = sole
-        }
-        true
+pub fn Walker.resize(mut w: Walker, scale: f32, sole: f32) {
+    for i in 0u64..w.body.len() {
+        w.body[i].scale = std.f32.clamp(scale, 0.5, 2.0)
+        w.body[i].sole = sole
     }
 }
 
 /// Walks on the spot for a display frame, looking along `look`. The layout is that of `put_pose`.
-@export("rig_walk")
-pub fn rig_walk(rig: u64, dt: f32, speed: f32, look_x: f32, look_y: f32, look_z: f32, mut out: [f32]) -> u32 {
-    let .Some(w) = std.hot.try_box_take<Walker>(rig) else {
-        return 0u32
-    }
-    w.update(speed, math.Vec3.new(look_x, look_y, look_z), dt)
+pub fn Walker.pose(mut w: Walker, dt: f32, speed: f32, look: math.Vec3, mut out: [f32]) -> u64 {
+    w.update(speed, look, dt)
     let p = Pen { at: 0u64 }
     if !w.body.is_empty() {
         // Where the feet are drawn: between the last two steps.
         let behind = w.speed * STEP * (1.0 - w.left_over / STEP)
         put_pose(mut p, mut out, w.body[0], w.steps, w.left_over / STEP, w.records, math.Vec3.new(0.0, 0.0, w.at + behind))
     }
+    p.at
+}
+
+/// Gives the player the skeleton of `w`. The game then moves it, see `Game.pose`.
+pub fn Game.embody(mut g: Game, w: Walker, scale: f32, sole: f32) -> bool {
+    g.body = one(dasp.anim.Animator.new(w.rig.clone(), scale, sole))
+    !g.body.is_empty()
+}
+
+/// The player's skeleton after a frame, laid out as by `put_pose`. Nothing without `embody`.
+pub fn Game.pose(g: Game, mut out: [f32]) -> u64 {
+    let p = Pen { at: 0u64 }
+    if !g.body.is_empty() {
+        put_pose(mut p, mut out, g.body[0], g.steps, g.blend(), g.records, math.Vec3.ZERO)
+    }
+    p.at
+}
+
+/// See `Walker.learn`.
+@export("rig_clip")
+pub fn rig_clip(rig: u64, kind: u32, time: f32, speed: f32, rot: [f32], hips: [f32], down: [f32]) -> bool {
+    let .Some(w) = std.hot.try_box_take<Walker>(rig) else {
+        return false
+    }
+    w.learn(kind, time, speed, rot, hips, down)
     let _ = std.hot.try_box_put<Walker>(rig, w)
-    p.at.to_u32()
+    true
+}
+
+/// See `Walker.stand`.
+@export("rig_stand")
+pub fn rig_stand(rig: u64, scale: f32, sole: f32) -> bool { std.hot.try_with_box_mut<Walker, bool>(rig) { w => w.stand(scale, sole) } ?? false }
+
+/// See `Walker.resize`.
+@export("rig_size")
+pub fn rig_size(rig: u64, scale: f32, sole: f32) {
+    let _ = std.hot.try_with_box_mut<Walker, bool>(rig) { w =>
+        w.resize(scale, sole)
+        true
+    }
+}
+
+/// See `Walker.pose`.
+@export("rig_walk")
+pub fn rig_walk(rig: u64, dt: f32, speed: f32, look_x: f32, look_y: f32, look_z: f32, mut out: [f32]) -> u32 {
+    let .Some(w) = std.hot.try_box_take<Walker>(rig) else {
+        return 0u32
+    }
+    let n = w.pose(dt, speed, math.Vec3.new(look_x, look_y, look_z), mut out)
+    let _ = std.hot.try_box_put<Walker>(rig, w)
+    n.to_u32()
 }
 
 @export("rig_free")
@@ -272,26 +307,24 @@ pub fn rig_free(rig: u64) {
     let _ = std.hot.try_box_drop<Walker>(rig)
 }
 
-/// Gives the player of a game the skeleton of `rig`. The game then moves it, see `play_pose`.
+/// See `Game.embody`.
 @export("play_body")
 pub fn play_body(game: u64, rig: u64, scale: f32, sole: f32) -> bool {
-    let made = std.hot.try_with_box<Walker, Option<dasp.anim.Animator>>(rig) { w => dasp.anim.Animator.new(w.rig.clone(), scale, sole) } ?? .None
-    std.hot.try_with_box_mut<Game, bool>(game) { g =>
-        g.body = one(made)
-        !g.body.is_empty()
-    } ?? false
+    let .Some(w) = std.hot.try_box_take<Walker>(rig) else {
+        return false
+    }
+    let alive = std.hot.try_with_box_mut<Game, bool>(game) { g => g.embody(w, scale, sole) } ?? false
+    let _ = std.hot.try_box_put<Walker>(rig, w)
+    alive
 }
 
-/// The player's skeleton after `play_frame`, laid out as by `put_pose`. Nothing without `play_body`.
+/// See `Game.pose`.
 @export("play_pose")
 pub fn play_pose(game: u64, mut out: [f32]) -> u32 {
     let .Some(g) = std.hot.try_box_take<Game>(game) else {
         return 0u32
     }
-    let p = Pen { at: 0u64 }
-    if !g.body.is_empty() {
-        put_pose(mut p, mut out, g.body[0], g.steps, g.blend(), g.records, math.Vec3.ZERO)
-    }
+    let n = g.pose(mut out)
     let _ = std.hot.try_box_put<Game>(game, g)
-    p.at.to_u32()
+    n.to_u32()
 }

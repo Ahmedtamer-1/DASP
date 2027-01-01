@@ -29,9 +29,9 @@ priv fn put_on(mut l: Look, mesh: dasp.Mesh, held: Vec<bool>, drape: Vec<math.Ve
     }
 }
 
-/// `body` has 4 floats per vertex: position and arm weight. `binds` has 8, see `read_binds`. Returns a handle, or 0.
-@export("look_new")
-pub fn look_new(body: [f32], tris: [u32], binds: [f32], room: f32) -> u64 {
+/// A look from flat lists, as the page and the native app have them. `body` has 4 floats per vertex: position
+/// and arm weight. `binds` has 8, see `read_binds`.
+pub fn look_of(body: [f32], tris: [u32], binds: [f32], room: f32) -> Option<Look> {
     let m = dasp.Mesh { vertices: [], indices: [] }
     let arms: Vec<f32> = []
     for i in 0u64..(body.len / 4u64) {
@@ -42,19 +42,12 @@ pub fn look_new(body: [f32], tris: [u32], binds: [f32], room: f32) -> u64 {
     for i in 0u64..tris.len {
         m.indices.push(tris[i])
     }
-    let .Some(l) = new_look(m, arms, read_binds(binds), room) else {
-        return 0u64
-    }
-    match std.hot.try_box_new(l) {
-        .Ok(handle) => handle
-        .Err(_) => 0u64
-    }
+    new_look(m, arms, read_binds(binds), room)
 }
 
 /// Puts on a garment of 7 floats per vertex: position as sewn, whether it is held, and its recorded
 /// drape. `bare` ignores the drape, to record a new one.
-@export("look_wear")
-pub fn look_wear(look: u64, verts: [f32], tris: [u32], binds: [f32], fabric: u32, is_top: bool, tucked: bool, bare: bool) -> bool {
+pub fn Look.dress(mut l: Look, verts: [f32], tris: [u32], binds: [f32], fabric: u32, is_top: bool, tucked: bool, bare: bool) -> bool {
     let m = dasp.Mesh { vertices: [], indices: [] }
     let held: Vec<bool> = []
     let drape: Vec<math.Vec3> = []
@@ -69,56 +62,36 @@ pub fn look_wear(look: u64, verts: [f32], tris: [u32], binds: [f32], fabric: u32
     for i in 0u64..tris.len {
         m.indices.push(tris[i])
     }
-    std.hot.try_with_box_mut<Look, bool>(look) { l =>
-        put_on(mut l, m, held, drape, fabric_of(fabric), is_top, tucked, read_binds(binds))
-    } ?? false
+    put_on(mut l, m, held, drape, fabric_of(fabric), is_top, tucked, read_binds(binds))
 }
 
-/// Moves a garment, as it hangs, from one look to the end of another on the same body.
-@export("look_carry")
-pub fn look_carry(to: u64, from: u64, piece: u32) -> bool {
-    let .Some(old) = std.hot.try_box_take<Look>(from) else {
-        return false
-    }
+/// Takes a garment off as it hangs. None when there is no such piece.
+pub fn Look.take(mut l: Look, piece: u64) -> Vec<Piece> {
     let taken: Vec<Piece> = []
-    let found = false
-    if piece.to_u64() < old.pieces.len() {
-        found = try {
-            taken.push(old.pieces.remove(piece.to_u64())?)
+    if piece < l.pieces.len() {
+        let _ = try {
+            taken.push(l.pieces.remove(piece)?)
             true
         } catch {
             std.NotFound { .. } => false
         }
     }
-    let _ = std.hot.try_box_put<Look>(from, old)
-    let .Some(l) = std.hot.try_box_take<Look>(to) else {
-        return false
-    }
-    l.pieces.append_move(move taken)
-    let _ = std.hot.try_box_put<Look>(to, l)
-    found
+    taken
 }
 
-/// Floats needed by `look_frame`.
-@export("look_size")
-pub fn look_size(look: u64) -> u32 {
-    std.hot.try_with_box<Look, u32>(look) { l =>
-        let n = LOOK_HEADER
-        for k in 0u64..l.pieces.len() {
-            n += l.pieces[k].cloth.vertex_count() * LOOK_VERTEX
-        }
-        n.to_u32()
-    } ?? 0u32
+/// Floats needed by `draw`.
+pub fn Look.floats(l: Look) -> u64 {
+    let n = LOOK_HEADER
+    for k in 0u64..l.pieces.len() {
+        n += l.pieces[k].cloth.vertex_count() * LOOK_VERTEX
+    }
+    n
 }
 
 /// Runs one display frame on the steps in `records`. Header: two unused, then snapped threads and damage version of all garments together. Then 8 floats per vertex of each garment in
 /// the order they were put on: position, normal, strain, and damage.
-@export("look_frame")
-pub fn look_frame(look: u64, records: [f32], blend: f32, wind_x: f32, wind_y: f32, wind_z: f32, mut out: [f32]) -> u32 {
-    let .Some(l) = std.hot.try_box_take<Look>(look) else {
-        return 0u32
-    }
-    l.update(read_records(records), blend, math.Vec3.new(wind_x, wind_y, wind_z))
+pub fn Look.draw(mut l: Look, records: [f32], blend: f32, wind: math.Vec3, mut out: [f32]) -> u64 {
+    l.update(read_records(records), blend, wind)
     let p = Pen { at: 0u64 }
     let torn = 0u64
     let version = 0u32
@@ -141,22 +114,79 @@ pub fn look_frame(look: u64, records: [f32], blend: f32, wind_x: f32, wind_y: f3
             put(mut p, mut out, if hurt { wear[i.to_u64()] } else { 0.0 })
         }
     }
-    let _ = std.hot.try_box_put<Look>(look, l)
-    p.at.to_u32()
+    p.at
 }
 
-/// Triangles of one garment that are whole, or with `open` those over a tear. Returns how many indices.
+/// Triangles of one garment that are whole, or with `open` those over a tear.
+pub fn Look.triangles(l: Look, piece: u64, open: bool) -> Vec<u32> {
+    if piece >= l.pieces.len() {
+        []
+    } else if open {
+        l.pieces[piece].cloth.open_indices()
+    } else {
+        l.pieces[piece].cloth.live_indices()
+    }
+}
+
+/// See `look_of`. Returns a handle, or 0.
+@export("look_new")
+pub fn look_new(body: [f32], tris: [u32], binds: [f32], room: f32) -> u64 {
+    let .Some(l) = look_of(body, tris, binds, room) else {
+        return 0u64
+    }
+    match std.hot.try_box_new(l) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+/// See `Look.dress`.
+@export("look_wear")
+pub fn look_wear(look: u64, verts: [f32], tris: [u32], binds: [f32], fabric: u32, is_top: bool, tucked: bool, bare: bool) -> bool {
+    let .Some(l) = std.hot.try_box_take<Look>(look) else {
+        return false
+    }
+    let fits = l.dress(verts, tris, binds, fabric, is_top, tucked, bare)
+    let _ = std.hot.try_box_put<Look>(look, l)
+    fits
+}
+
+/// Moves a garment, as it hangs, from one look to the end of another on the same body.
+@export("look_carry")
+pub fn look_carry(to: u64, from: u64, piece: u32) -> bool {
+    let .Some(old) = std.hot.try_box_take<Look>(from) else {
+        return false
+    }
+    let taken = old.take(piece.to_u64())
+    let found = !taken.is_empty()
+    let _ = std.hot.try_box_put<Look>(from, old)
+    let .Some(l) = std.hot.try_box_take<Look>(to) else {
+        return false
+    }
+    l.pieces.append_move(move taken)
+    let _ = std.hot.try_box_put<Look>(to, l)
+    found
+}
+
+/// Floats needed by `look_frame`.
+@export("look_size")
+pub fn look_size(look: u64) -> u32 { std.hot.try_with_box<Look, u32>(look) { l => l.floats().to_u32() } ?? 0u32 }
+
+/// See `Look.draw`.
+@export("look_frame")
+pub fn look_frame(look: u64, records: [f32], blend: f32, wind_x: f32, wind_y: f32, wind_z: f32, mut out: [f32]) -> u32 {
+    let .Some(l) = std.hot.try_box_take<Look>(look) else {
+        return 0u32
+    }
+    let n = l.draw(records, blend, math.Vec3.new(wind_x, wind_y, wind_z), mut out)
+    let _ = std.hot.try_box_put<Look>(look, l)
+    n.to_u32()
+}
+
+/// See `Look.triangles`. Returns how many indices.
 @export("look_indices")
 pub fn look_indices(look: u64, piece: u32, open: bool, mut out: [u32]) -> u32 {
-    let n = std.hot.try_with_box<Look, Vec<u32>>(look) { l =>
-        if piece.to_u64() >= l.pieces.len() {
-            []
-        } else if open {
-            l.pieces[piece.to_u64()].cloth.open_indices()
-        } else {
-            l.pieces[piece.to_u64()].cloth.live_indices()
-        }
-    } ?? []
+    let n = std.hot.try_with_box<Look, Vec<u32>>(look) { l => l.triangles(piece.to_u64(), open) } ?? []
     if n.len() > out.len {
         return 0u32
     }

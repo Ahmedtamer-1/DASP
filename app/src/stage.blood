@@ -1,0 +1,655 @@
+/// What happens in the window: the creator, and the course. It knows nothing of the window system: whoever has one
+/// hands over what happened each frame, and then does what the fields ask for.
+namespace app.stage
+
+@derive(Copy, Eq)
+pub enum Mode { Creator, Playing, Paused }
+
+/// What is drawn, and from where.
+@derive(Copy)
+priv struct Seen { view: app.render.View, unit: f32 }
+
+pub struct Stage {
+    priv r: app.render.Renderer
+    priv lib: app.library.Library
+    /// The one character.
+    priv hero: Vec<app.hero.Hero>
+    priv creator: app.creator.Creator
+    priv store: app.store.Store
+    priv ui: app.ui.Ui
+    priv thumbs: Option<app.creator.Thumbs>
+    /// The floor of the studio in each place.
+    priv floors: Vec<Vec<app.mesh.Piece>>
+    /// The course, once it was played.
+    priv course: Vec<app.course.Course> = []
+    /// Whether there is a window to draw into. Without one, frames are drawn into pictures.
+    priv windowed: bool
+    pub mode: Mode = Mode.Creator
+    /// Settings are open.
+    priv panel: bool = false
+    priv size: [u32; 2] = [0u32, 0u32]
+    priv dirty: bool = false
+    /// How far the view was turned since the course took it.
+    priv turn: [f32; 2] = [0.0, 0.0]
+    /// Held, as far as the course and the shortcuts go: a change of mode lets go of everything.
+    priv keys: [bool; 24] = [false; 24]
+    /// X changes between a jog and a walk.
+    priv walk: bool = false
+    /// Seconds since the start, and when and where the pointer was last pressed.
+    priv clock: f32 = 0.0
+    priv clicked_at: f32 = -99.0
+    priv clicked: [f32; 2] = [-99.0, -99.0]
+    priv time: f32 = 0.0
+    priv fps: f32 = 60.0
+    /// Seconds since the scale changed.
+    priv calm: f32 = 0.0
+    priv still: f32 = 0.0
+    priv photo: bool = false
+    priv was_sync: bool
+    /// Someone reads files ahead, so a frame does not wait for them.
+    priv reads_ahead: bool = false
+    priv error: str = ""
+    priv seen: Option<Seen> = .None
+    /// The pointer is to be hidden and kept in the window, for looking around.
+    pub want_hold: bool = false
+    /// The window is to fill the screen.
+    pub full: bool = false
+    pub quit: bool = false
+    /// What is to be heard since the last frame.
+    pub sounds: Vec<app.voice.Voice> = []
+}
+
+/// `r` draws, into a window when `windowed`. `seed` starts what "Surprise me" picks.
+pub fn Stage.new(move r: app.render.Renderer, assets: str, move store: app.store.Store, seed: u32, windowed: bool) -> Stage needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { app.pack.Trouble } {
+    let ui = app.ui.Ui.new(assets)?
+    let presets = app.shots.presets(assets)?
+    let c = if store.last is .Some(last) { last.clone() } else { presets[0].clone() }
+    let lib = app.library.Library.new(assets)
+    let hero: Vec<app.hero.Hero> = []
+    hero.push(app.hero.Hero.new(mut lib, mut r.gpu, c, move Option.None<app.hero.Hero>)?)
+    let floors: Vec<Vec<app.mesh.Piece>> = []
+    for p in 0u64..app.render.PLACES.len() {
+        let one: Vec<app.mesh.Piece> = []
+        one.push(app.shots.ground(mut r.gpu, p))
+        floors.push(move one)
+    }
+    let thumbs = app.creator.load_thumbs(mut r.gpu, assets)
+    let was_sync = store.set.sync
+    let full = store.set.full
+    Stage { r: move r, lib, hero, creator: app.creator.Creator.new(move c, move presets, seed), store: move store, ui, thumbs, floors, windowed, was_sync, full }
+}
+
+/// Waits for the card to finish, before everything is put away.
+pub fn Stage.idle(s: Stage) needs { app.gpu.Card, std.Unsafe } { s.r.gpu.idle() }
+
+/// What was read since the last frame, and what has to be read for the character that is wanted. To be called once a
+/// frame by whoever reads ahead.
+pub fn Stage.read(mut s: Stage, mut r: app.reader.Reader) {
+    r.take(mut s.lib)
+    r.ask(s.lib, s.creator.c)
+    s.reads_ahead = r.trouble is .None
+}
+/// Whether everything `c` wears is at hand. Without anyone who reads ahead, or once that failed, it is read here.
+priv fn Stage.fetch(mut s: Stage, c: app.character.Character) -> bool needs { app.gpu.Card, std.Unsafe, std.sys.Fs } {
+    if s.lib.ready(c) {
+        return true
+    }
+    if s.reads_ahead {
+        return false
+    }
+    try {
+        app.hero.gather(mut s.lib, mut s.r.gpu, c)?
+        true
+    } catch { app.pack.Trouble { why } => {
+        s.error = why
+        s.creator.undo()
+        false
+    } }
+}
+/// What cannot be changed while the clothes hang: these need a new fitting.
+priv fn needs_fitting(a: app.character.Character, b: app.character.Character) -> bool {
+    let picks: [u64; 10] = [app.pick.BODY, app.pick.HAIR, app.pick.TOP, app.pick.TUCK, app.pick.BOTTOM, app.pick.RIPS, app.pick.LEGS, app.pick.SHOES, app.pick.TOP_STUFF, app.pick.BOTTOM_STUFF]
+    for p in picks {
+        if a.pick(p) != b.pick(p) {
+            return true
+        }
+    }
+    false
+}
+/// Puts on `c` in the place of the character that is shown.
+priv fn Stage.dress(mut s: Stage, c: app.character.Character) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { app.pack.Trouble } {
+    let old = Option.None<app.hero.Hero>
+    if !s.hero.is_empty() {
+        let last = try { s.hero.pop()? } catch { std.NotFound { .. } => return }
+        old = .Some(move last)
+    }
+    s.hero.push(app.hero.Hero.new(mut s.lib, mut s.r.gpu, c, move old)?)
+}
+/// Lets the shown character follow the edited one.
+priv fn Stage.follow(mut s: Stage, dt: f32) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { app.pack.Trouble } {
+    let c = s.creator.c.clone()
+    let settle = s.hero[0].settle(dt)
+    if c == s.hero[0].c && !settle {
+        return
+    }
+    if needs_fitting(c, s.hero[0].c) || settle {
+        if !s.fetch(c) {
+            return
+        }
+        let before = s.hero[0].c.clone()
+        try { s.dress(c)? } catch { app.pack.Trouble { why } => {
+            s.error = why
+            s.creator.undo()
+            s.dress(before)?
+        } }
+    } else {
+        s.hero[0].sculpt(s.lib, mut s.r.gpu, c)
+    }
+    s.creator.touched = 0.0
+}
+priv fn Stage.play(mut s: Stage) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { app.pack.Trouble } {
+    s.store.last = .Some(s.creator.c.clone())
+    try { s.store.write()? } catch { app.pack.Trouble { why } => std.sys.Stdio.eprintln(why) }
+    if s.course.is_empty() {
+        s.course.push(app.course.Course.new(mut s.r.gpu)?)
+        s.course[0].restart(mut s.hero[0])
+    } else {
+        s.course[0].embody(s.hero[0])
+    }
+    s.enter(.Playing)
+}
+priv fn Stage.enter(mut s: Stage, m: Mode) {
+    s.mode = m
+    s.keys = [false; 24]
+    s.turn = [0.0, 0.0]
+    s.want_hold = m == .Playing
+}
+priv fn axis(on: bool) -> f32 { if on { 1.0 } else { 0.0 } }
+priv fn dead(v: f32) -> f32 { if std.f32.abs(v) > 0.15 { v } else { 0.0 } }
+@derive(Copy)
+priv struct Controls { buttons: u32 = 0u32, go: [f32; 2] = [0.0, 0.0], look: [f32; 2] = [0.0, 0.0] }
+/// What the keys and the controller ask of the runner.
+priv fn Stage.controls(mut s: Stage, pad: app.input.Pad, dt: f32) -> Controls {
+    let k = s.keys
+    let go: [f32; 2] = [axis(k[app.input.D] || k[app.input.RIGHT]) - axis(k[app.input.A] || k[app.input.LEFT]), axis(k[app.input.W] || k[app.input.UP]) - axis(k[app.input.S] || k[app.input.DOWN])]
+    let b = 0u32
+    if k[app.input.SPACE] {
+        b |= app.course.JUMP
+    }
+    if k[app.input.SHIFT] {
+        b |= app.course.SPRINT
+    }
+    if k[app.input.CONTROL] || k[app.input.C] {
+        b |= app.course.CROUCH
+    }
+    if s.walk {
+        b |= app.course.WALK
+    }
+    let look = s.turn
+    s.turn = [0.0, 0.0]
+    if pad.there {
+        go = [go[0] + dead(pad.left[0]), go[1] + dead(pad.left[1])]
+        look = [look[0] + dead(pad.right[0]) * 1100.0 * dt, look[1] + dead(pad.right[1]) * 750.0 * dt]
+        if pad.jump {
+            b |= app.course.JUMP
+        }
+        if pad.sprint {
+            b |= app.course.SPRINT
+        }
+        if pad.crouch {
+            b |= app.course.CROUCH
+        }
+    }
+    Controls { buttons: b, go: [std.f32.clamp(go[0], -1.0, 1.0), std.f32.clamp(go[1], -1.0, 1.0)], look }
+}
+/// A key was pressed, and nothing is being typed.
+priv fn Stage.key(mut s: Stage, k: u64) {
+    if k == app.input.F11 {
+        s.store.set.full = !s.store.set.full
+    } else if k == app.input.F2 {
+        s.photo = true
+    } else if s.mode == .Playing {
+        if k == app.input.ESCAPE || k == app.input.P {
+            s.enter(.Paused)
+        } else if k == app.input.R && !s.course.is_empty() {
+            s.course[0].restart(mut s.hero[0])
+        } else if k == app.input.X {
+            s.walk = !s.walk
+            if !s.course.is_empty() {
+                s.course[0].say(if s.walk { "Walking" } else { "Jogging" }, 0.9)
+            }
+        } else if k == app.input.L {
+            s.store.set.flare = !s.store.set.flare
+            if !s.course.is_empty() {
+                s.course[0].say(if s.store.set.flare { "Lens flare on" } else { "Lens flare off" }, 1.2)
+            }
+        }
+    } else if s.mode == .Paused {
+        if (k == app.input.ESCAPE || k == app.input.P) && !s.panel {
+            s.enter(.Playing)
+        }
+    } else if k == app.input.H {
+        s.creator.hidden = !s.creator.hidden
+    } else if (k == app.input.Z || k == app.input.Y) && s.keys[app.input.CONTROL] {
+        if k == app.input.Y || s.keys[app.input.SHIFT] {
+            s.creator.redo()
+        } else {
+            s.creator.undo()
+        }
+    }
+}
+
+/// One frame: takes what happened since the last one, draws, and says what the window must do. `passed` is how many
+/// seconds went by.
+pub fn Stage.frame(mut s: Stage, state: app.input.State, pad: app.input.Pad, passed: f32) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { app.pack.Trouble } {
+    s.sounds.clear()
+    s.clock += passed
+    let dt = std.f32.min(passed, 0.1)
+    s.time += dt
+    s.fps += (1.0 / std.f32.max(dt, 1e-4) - s.fps) * 0.05
+    // What was pressed, in order. While something is typed, keys are letters.
+    if s.ui.typing == 0u64 {
+        for k in state.struck {
+            s.keys[k] = true
+            s.key(k)
+        }
+    }
+    for k in 0u64..app.input.COUNT {
+        s.keys[k] = s.keys[k] && state.keys[k]
+    }
+    if !state.focused && s.mode == .Playing {
+        s.enter(.Paused)
+    }
+    if s.mode == .Playing {
+        s.turn = [s.turn[0] + state.moved[0], s.turn[1] - state.moved[1]]
+    }
+    if state.resized {
+        s.size = state.size
+        s.dirty = true
+    }
+    if s.store.set.sync != s.was_sync {
+        s.dirty = true
+        s.was_sync = s.store.set.sync
+    }
+    s.full = s.store.set.full
+    if state.size[0] == 0u32 || state.size[1] == 0u32 {
+        return
+    }
+    let pw = state.size[0]
+    let ph = state.size[1]
+    if s.windowed {
+        if s.dirty {
+            s.r.resize(pw, ph, s.store.set.sync)?
+            s.dirty = false
+        }
+        let .Some(swap) = s.r.swap else { return }
+        pw = swap.w
+        ph = swap.h
+    }
+    let aspect = pw.to_f32() / ph.to_f32()
+    s.sharpness(dt)
+    // Everything of the interface fits in the window, however small that is.
+    let sf = state.scale
+    let fits = std.f32.clamp(std.f32.min(ph.to_f32() / sf / 700.0, pw.to_f32() / sf / 1262.0), 0.5, 1.0)
+    let grown: f32 = if sf < 1.01 { std.f32.min(ph.to_f32() / 1250.0, 2.0) } else { 0.0 }
+    let unit = sf * std.f32.max(fits, grown)
+    let input = state.input.clone()
+    if input.pressed {
+        let far = std.f32.abs(s.clicked[0] - input.mouse[0]) + std.f32.abs(s.clicked[1] - input.mouse[1])
+        input.double = s.clock - s.clicked_at < 0.35 && far < 8.0
+        s.clicked_at = s.clock
+        s.clicked = input.mouse
+    }
+    s.ui.begin(move input, pw, ph, unit, dt)
+
+    let light: app.render.Light = match if s.r.gpu.rays { s.store.set.light } else { 0u64 } {
+        0u64 => .Fast
+        1u64 => .Traced
+        _ => .Path
+    }
+    let view = app.render.View {}
+    if s.mode == .Creator {
+        view = s.studio(dt, aspect, [state.moved[0] / unit, state.moved[1] / unit], light)?
+    } else {
+        view = s.run(pad, dt, aspect, light)
+    }
+    s.ui.end()
+    s.r.atlas = s.ui.sheet(mut s.r.gpu)
+    s.draw(view, unit, pw, ph)
+    if !s.store.set.sound {
+        s.sounds.clear()
+    }
+    s.seen = .Some(Seen { view, unit })
+}
+/// The creator for a frame.
+priv fn Stage.studio(mut s: Stage, dt: f32, aspect: f32, moved: [f32; 2], light: app.render.Light) -> app.render.View needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { app.pack.Trouble } {
+    if s.panel {
+        // Behind the sheet everything can be seen, but not pressed.
+        s.ui.shield = true
+    }
+    let waiting = if s.lib.ready(s.creator.c) { "" } else { "Fetching" }
+    if !s.error.is_empty() {
+        s.creator.say(s.error)
+        s.error = ""
+    }
+    let status = if light == .Path && s.r.samples > 0u32 { "${s.r.samples} samples" } else { waiting.clone() }
+    let asks = s.creator.show(mut s.ui, mut s.store, s.thumbs, s.r.gpu.rays, status)
+    if s.panel {
+        s.sheet()
+        asks = app.creator.Asks {}
+    }
+    let covered = s.ui.covered || s.ui.held != 0u64
+    s.creator.aim(s.ui, dt, moved, covered)
+    s.follow(dt)?
+    let freeze = light == .Path && s.creator.touched > 1.2 && s.creator.pace == 0u64
+    let side = s.ui.ease(app.ui.id("sideways"), s.creator.sideways)
+    let tall = s.creator.c.get(app.dial.HEIGHT)
+    let height = s.creator.height
+    let dist = s.creator.dist
+    let yaw = s.creator.yaw
+    let pitch = s.creator.pitch
+    let cam = app.shots.camera(height * tall, dist, yaw, pitch, aspect, side)
+    if !freeze {
+        let speed = app.creator.PACES[s.creator.pace]
+        // Standing, the eyes stay on the camera.
+        let look = if speed > 0.0 {
+            math.Vec3.ZERO
+        } else {
+            math.Vec3.new(std.f32.sin(yaw) * std.f32.cos(pitch), std.f32.sin(pitch) + (height - 1.6) / dist, std.f32.cos(yaw) * std.f32.cos(pitch))
+        }
+        let p = s.hero[0].rig.walk(dt, speed, look)
+        s.hero[0].feel = app.face.Feel { speed }
+        s.hero[0].watch = if speed == 0.0 { Option.Some(cam.eye.sub(math.Vec3.new(0.0, 1.62 * tall, 0.0))) } else { Option.None<math.Vec3> }
+        s.hero[0].step(mut s.r.gpu, s.lib, move p, math.Vec3.ZERO)
+        s.still = 0.0
+    } else {
+        s.still += dt
+    }
+    let view = app.render.View { vp: cam.vp, eye: cam.eye, fov_scale: cam.half, light, place: .Some(s.store.set.place), focus: math.Vec3.new(0.0, 0.9, 0.0), time: s.time, still: freeze }
+    s.photo = s.photo || asks.photo
+    s.panel = s.panel || asks.settings
+    if asks.play && s.hero[0].c == s.creator.c {
+        s.play()?
+    }
+    view
+}
+/// The course for a frame, running or paused.
+priv fn Stage.run(mut s: Stage, pad: app.input.Pad, dt: f32, aspect: f32, light: app.render.Light) -> app.render.View needs { app.gpu.Card, std.Unsafe, std.sys.Fs } {
+    let running = s.mode == .Playing
+    let c = if running { s.controls(pad, dt) } else { Controls {} }
+    s.course[0].step(mut s.r.gpu, s.lib, mut s.hero[0], if running { dt } else { 0.0 }, aspect, c.buttons, c.go, c.look)
+    s.sounds.append_move(std.mem.take(mut s.course[0].sounds))
+    s.course[0].show(mut s.ui, running)
+    s.still = if running { 0.0 } else { s.still + dt }
+    // While the game rests there is time to trace the picture in full.
+    let lit: app.render.Light = if !running && light == .Path { .Path } else if s.store.set.game_rays { .Traced } else { .Fast }
+    let view = s.course[0].view(lit, s.time, !running && s.still > 0.05, if s.store.set.flare { 1.0 } else { 0.0 })
+    if !running {
+        s.pause()
+    }
+    view
+}
+/// The settings, over whatever is shown. Closing them saves them.
+priv fn Stage.sheet(mut s: Stage) needs { std.sys.Fs } {
+    if app.creator.settings(mut s.ui, mut s.store, s.r.gpu.rays, s.r.gpu.name, s.fps, s.r.scale) {
+        s.panel = false
+        try { s.store.write()? } catch { app.pack.Trouble { why } => s.error = why }
+    }
+}
+priv fn Stage.pause(mut s: Stage) needs { std.sys.Fs } {
+    s.ui.shield = s.panel
+    let r = app.ui.rect(28.0, (s.ui.h - 340.0) * 0.5, 280.0, 340.0)
+    s.ui.glass(r, 24.0)
+    let _ = s.ui.text(r.x + 28.0, r.y + 40.0, 22.0, .Bold, app.ui.ink(0.96), "Paused")
+    let words: [str; 5] = ["Resume", "Start over", "Character", "Settings", "Quit"]
+    let pick = Option.None<u64>
+    for k in 0u64..5u64 {
+        if s.ui.key(words[k], app.ui.rect(r.x + 24.0, r.y + 72.0 + k.to_f32() * 49.0, r.w - 48.0, 41.0), words[k], k == 0u64) {
+            pick = .Some(k)
+        }
+    }
+    s.ui.fill(app.ui.rect(0.0, s.ui.h - 44.0, s.ui.w, 44.0), 0.0, app.ui.shade(0.0, 0.28))
+    s.ui.centered(s.ui.w * 0.5, s.ui.h - 22.0, 12.5, .Medium, app.ui.ink(0.75), "W A S D move    Space jump or climb    Shift sprint    X walk or jog    Ctrl crouch or slide    R start over    L lens flare    F2 picture    Esc pause")
+    if s.panel {
+        s.sheet()
+    }
+    let .Some(k) = pick else { return }
+    match k {
+        0u64 => s.enter(.Playing)
+        1u64 => {
+            s.course[0].restart(mut s.hero[0])
+            s.enter(.Playing)
+        }
+        2u64 => {
+            s.hero[0].freshen()
+            s.enter(.Creator)
+        }
+        3u64 => s.panel = true
+        _ => s.quit = true
+    }
+}
+/// Draws the frame into the window, and the picture that was asked for.
+priv fn Stage.draw(mut s: Stage, view: app.render.View, unit: f32, w: u32, h: u32) needs { app.gpu.Card, std.Unsafe, std.sys.Fs } {
+    if std.mem.replace(mut s.photo, false) {
+        let px = s.picture(view, [], unit, w, h)
+        let path = s.store.picture()
+        let note = "Saved $path"
+        try { app.shots.save(path, w, h, move px)? } catch { app.pack.Trouble { why } => note = why }
+        if !s.course.is_empty() && s.mode != .Creator {
+            s.course[0].say("Picture saved", 1.2)
+        } else {
+            s.creator.say(note)
+        }
+    }
+    let studio = s.mode == .Creator || view.place.is_some()
+    let place = s.store.set.place
+    if s.windowed {
+        let good = if studio {
+            s.r.window(view, mut s.hero, mut s.floors[place], s.ui.quads, unit)
+        } else {
+            s.r.window(view, mut s.hero, mut s.course[0].things, s.ui.quads, unit)
+        }
+        s.dirty = s.dirty || !good
+    } else if studio {
+        let _ = s.r.picture(view, mut s.hero, mut s.floors[place], s.ui.quads, unit, w, h, false)
+    } else {
+        let _ = s.r.picture(view, mut s.hero, mut s.course[0].things, s.ui.quads, unit, w, h, false)
+    }
+}
+/// The frame as pixels.
+priv fn Stage.picture(mut s: Stage, view: app.render.View, quads: Vec<app.render.Quad>, unit: f32, w: u32, h: u32) -> Vec<u8> needs { app.gpu.Card, std.Unsafe } {
+    if s.mode == .Creator || view.place.is_some() {
+        s.r.picture(view, mut s.hero, mut s.floors[s.store.set.place], quads, unit, w, h, true)
+    } else {
+        s.r.picture(view, mut s.hero, mut s.course[0].things, quads, unit, w, h, true)
+    }
+}
+/// Draws fewer points when the card cannot keep up, and more when it can.
+priv fn Stage.sharpness(mut s: Stage, dt: f32) {
+    s.calm += dt
+    let want = s.r.scale
+    if s.store.set.scale > 0u64 {
+        want = s.store.set.scale.to_f32() / 10.0
+    } else if s.r.gpu_ms > 0.0 && s.calm > 1.0 {
+        let steps: [f32; 5] = [0.5, 0.6, 0.7, 0.85, 1.0]
+        let k = 4u64
+        for i in 0u64..5u64 {
+            if std.f32.abs(steps[i] - s.r.scale) < 0.01 {
+                k = i
+            }
+        }
+        let goal: f32 = 15.0
+        let path = s.r.samples > 0u32 // That adjusts itself in another way.
+        if !path && s.r.gpu_ms > goal && k > 0u64 {
+            want = steps[k - 1u64]
+        } else if !path && k < 4u64 && s.r.gpu_ms * (steps[k + 1u64] / steps[k]) * (steps[k + 1u64] / steps[k]) < goal * 0.75 {
+            want = steps[k + 1u64]
+        }
+    }
+    if want != s.r.scale {
+        s.r.scale = want
+        s.calm = 0.0
+        s.r.gpu_ms = 0.0
+    }
+}
+
+// --- For checks: a run without a window, that does what a script says ---
+
+/// One line of the script: at which frame, and what.
+priv struct Step { at: u64, what: str }
+priv fn steps_of(text: str) -> Vec<Step> fails { app.pack.Trouble } {
+    let out: Vec<Step> = []
+    for line in text.lines() {
+        if line.trim().is_empty() || line.starts_with("#") {
+            continue
+        }
+        let words = line.split(" ")
+        if words.len() < 2u64 {
+            fail app.pack.Trouble { why: "a line of the script needs a frame and what to do: $line" }
+        }
+        let at = try { std.num.parse_u64(words[0])? } catch { _ => fail app.pack.Trouble { why: "a line of the script needs a frame first: $line" } }
+        out.push(Step { at, what: line[words[0].len() + 1u64..line.len()].clone() })
+    }
+    out
+}
+priv fn key_named(name: str) -> u64 {
+    match name {
+        "w" => app.input.W
+        "a" => app.input.A
+        "s" => app.input.S
+        "d" => app.input.D
+        "space" => app.input.SPACE
+        "shift" => app.input.SHIFT
+        "ctrl" => app.input.CONTROL
+        "c" => app.input.C
+        "x" => app.input.X
+        "r" => app.input.R
+        "l" => app.input.L
+        "p" => app.input.P
+        "h" => app.input.H
+        "y" => app.input.Y
+        "z" => app.input.Z
+        "esc" => app.input.ESCAPE
+        "enter" => app.input.ENTER
+        "erase" => app.input.ERASE
+        "f11" => app.input.F11
+        _ => app.input.F2
+    }
+}
+priv fn number_at(words: Vec<str>, i: u64) -> f32 {
+    if i >= words.len() {
+        return 0.0
+    }
+    (std.num.parse_f64(words[i]) ?? 0.0).to_f32()
+}
+/// One thing a person could do: `move x y`, `click x y`, `down x y`, `up`, `wheel n`, `turn x y`, `key name`,
+/// `release name`, `type text`, `json {..}`. `shot` is handled by `check`.
+priv fn Stage.act(mut s: Stage, mut state: app.input.State, what: str) {
+    let p = what.split(" ")
+    match p[0] {
+        "move" | "click" | "down" => {
+            let at: [f32; 2] = [number_at(p, 1u64), number_at(p, 2u64)]
+            state.moved = [state.moved[0] + at[0] - state.input.mouse[0], state.moved[1] + at[1] - state.input.mouse[1]]
+            state.input.mouse = at
+            if p[0] != "move" {
+                state.input.down = p[0] == "down"
+                state.input.pressed = true
+                state.input.released = p[0] == "click"
+            }
+        }
+        "up" => {
+            state.input.down = false
+            state.input.released = true
+        }
+        "wheel" => state.input.wheel += number_at(p, 1u64)
+        "turn" => s.turn = [number_at(p, 1u64), number_at(p, 2u64)]
+        "key" if p.len() > 1u64 => {
+            let k = key_named(p[1])
+            state.keys[k] = true
+            state.struck.push(k)
+            if k == app.input.ERASE {
+                state.input.erase += 1u32
+            }
+            state.input.enter = state.input.enter || k == app.input.ENTER
+            state.input.escape = state.input.escape || k == app.input.ESCAPE
+        }
+        "release" if p.len() > 1u64 => state.keys[key_named(p[1])] = false
+        "type" if what.len() > 5u64 => state.input.text.push(what[5u64..what.len()])
+        "json" if what.len() > 5u64 => {
+            try { s.creator.c = app.character.Character.from_json(std.json.Value.parse(what[5u64..what.len()])?) } catch { std.json.Bad { .. } => s.error = "the script's json is broken" }
+        }
+        _ => s.error = "unknown in the script: $what"
+    }
+}
+const TICK: f32 = 0.016666668
+/// Runs the script in the file of `--script` at 60 frames a second, without a window:
+/// dasp --script steps.txt [--size 1440x860] [--scale 1] [--rays off]
+/// Each line is a frame and what happens at it, as in `30 click 100 200`; `90 shot out.png` writes a picture. The run
+/// ends after the last line. Saved characters and settings are where `DASP_HOME` says.
+pub fn check(assets: str, g: app.shots.Given) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { app.pack.Trouble, app.gpu.Trouble } {
+    let file = g.get("--script") ?? ""
+    let script = steps_of(std.text.from_utf8_lossy(app.pack.read_file(file)?))?
+    let size = (g.get("--size") ?? "1440x860").split("x")
+    if size.len() != 2u64 {
+        fail app.pack.Trouble { why: "--size needs two numbers, as in 1280x720" }
+    }
+    let gpu = app.gpu.open([], false)?
+    gpu.start(0u64, (g.get("--rays") ?? "") == "off")?
+    let r = app.render.Renderer.new(move gpu, assets, app.vk.FORMAT_R8G8B8A8_UNORM)?
+    let s = Stage.new(move r, assets, app.store.Store.open(), 1u32, false)?
+    let state = app.input.State { resized: true, scale: g.number("--scale", 1.0) }
+    state.size = [g_size(size[0])?, g_size(size[1])?]
+    let last = 0u64
+    for step in script {
+        last = std.num.max(last, step.at)
+    }
+    let frame = 0u64
+    while frame <= last && !s.quit {
+        let shots: Vec<str> = []
+        for step in script {
+            if step.at == frame {
+                if step.what.starts_with("shot ") {
+                    shots.push(step.what[5u64..step.what.len()].clone())
+                } else {
+                    s.act(mut state, step.what)
+                }
+            }
+        }
+        s.frame(state, app.input.Pad {}, TICK)?
+        for name in shots {
+            s.shoot(name, state.size)?
+        }
+        state.input = app.input.Input { mouse: state.input.mouse, down: state.input.down }
+        state.struck = []
+        state.moved = [0.0, 0.0]
+        state.resized = false
+        frame += 1u64
+    }
+    s.idle()
+}
+priv fn g_size(t: str) -> u32 fails { app.pack.Trouble } {
+    try { std.num.parse_u64(t)?.to_u32() } catch { _ => fail app.pack.Trouble { why: "--size needs two numbers, as in 1280x720" } }
+}
+/// The same frame as was last drawn, with the interface, into a file.
+priv fn Stage.shoot(mut s: Stage, name: str, size: [u32; 2]) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { app.pack.Trouble } {
+    let .Some(seen) = s.seen else { return }
+    let quads = s.ui.quads.clone()
+    let px = s.picture(seen.view, quads, seen.unit, size[0], size[1])
+    app.shots.save(name, size[0], size[1], move px)?
+    std.sys.Stdio.eprintln("$name on ${s.r.gpu.name}: ${s.r.gpu_ms} ms a frame on the card, scale ${s.r.scale}, ${s.r.samples} samples, ${quads.len()} quads")
+}
+
+test "a script is a frame and what to do at it" {
+    let all = steps_of("# a\n3 click 10 20\n\n90 shot a b.png\n")?
+    assert all.len() == 2u64
+    assert all[0].at == 3u64 && all[0].what == "click 10 20"
+    assert all[1].what == "shot a b.png"
+}
+test "only picks that change the cloth need a new fitting" {
+    let a = app.character.Character.new()
+    let b = a.clone()
+    b.choose(app.pick.MOOD, "happy")
+    assert !needs_fitting(a, b)
+    b.choose(app.pick.TOP, "tee")
+    assert needs_fitting(a, b)
+}

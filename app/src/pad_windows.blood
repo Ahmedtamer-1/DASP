@@ -1,0 +1,67 @@
+/// Controllers on Windows, through XInput, which is loaded when it is there.
+namespace app.pad
+
+pub extern service Xinput {
+    @indirect fn get_state(f: u64, player: u32, state: u64) -> u32
+}
+
+struct XPad {
+    get: u64 = 0u64
+    state: u64 = 0u64
+    /// Which of the four is read, or 4 for none.
+    player: u32 = 4u32
+}
+
+fn xinput_open(mut p: Pads) needs { app.window.Desk, app.raw.C, std.Unsafe } {
+    let pad = app.raw.Pad.new()
+    for name in ["xinput1_4.dll", "xinput9_1_0.dll"] {
+        let library = app.window.Kernel.LoadLibraryA(pad.text(name))
+        if library != 0u64 {
+            p.xinput.get = app.window.Kernel.GetProcAddress(library, pad.text("XInputGetState"))
+            break
+        }
+    }
+    p.xinput.state = app.raw.C.alloc(16u64)
+    // Look at once.
+    p.wait = 60u32
+}
+
+fn xinput_read(mut p: Pads) -> app.input.Pad needs { app.window.Desk, std.Unsafe } {
+    let x = p.xinput.state
+    if p.xinput.get == 0u64 {
+        return app.input.Pad {}
+    }
+    if p.xinput.player < 4u32 && Xinput.get_state(p.xinput.get, p.xinput.player, x) != 0u32 {
+        p.xinput.player = 4u32
+    }
+    if p.xinput.player == 4u32 {
+        // Asking about an empty place is slow, so not every frame.
+        p.wait += 1u32
+        if p.wait < 60u32 {
+            return app.input.Pad {}
+        }
+        p.wait = 0u32
+        for i in 0u32..4u32 {
+            if Xinput.get_state(p.xinput.get, i, x) == 0u32 {
+                p.xinput.player = i
+                break
+            }
+        }
+        if p.xinput.player == 4u32 {
+            return app.input.Pad {}
+        }
+    }
+    // XINPUT_STATE: a packet number, then buttons, triggers and sticks.
+    let buttons = app.raw.read<u16>(x + 4u64)
+    app.input.Pad {
+        there: true
+        left: [axis(x + 8u64), axis(x + 10u64)]
+        right: [axis(x + 12u64), axis(x + 14u64)]
+        // A, the left stick or the right trigger, B or the left trigger.
+        jump: (buttons & 4096u16) != 0u16
+        sprint: (buttons & 64u16) != 0u16 || app.raw.read<u8>(x + 7u64) > 191u8
+        crouch: (buttons & 8192u16) != 0u16 || app.raw.read<u8>(x + 6u64) > 191u8
+    }
+}
+
+priv fn axis(at: u64) -> f32 needs { std.Unsafe } { dead(std.f32.max(app.raw.read<i16>(at).to_f32() / 32767.0, -1.0)) }

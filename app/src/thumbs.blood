@@ -1,0 +1,232 @@
+/// The small pictures of clothes and hair in the creator:
+/// dasp --thumbs out.png
+namespace app.thumbs
+
+priv const ACROSS: u64 = 8u64
+priv const SMALL: u64 = 160u64
+
+/// One picture to draw: which choice, and on whom.
+priv struct Shot { pick: u64, value: str, sex: str }
+priv fn shots() -> Vec<Shot> {
+    let out: Vec<Shot> = []
+    for pick in [app.pick.HAIR, app.pick.TOP, app.pick.BOTTOM, app.pick.SHOES] {
+        for o in app.character.options(pick) {
+            if o.key != "none" && o.key != "bare" {
+                for sex in ["f", "m"] {
+                    out.push(Shot { pick, value: o.key.clone(), sex: sex.clone() })
+                }
+            }
+        }
+    }
+    out
+}
+/// Wearing nothing else, in plain grey.
+priv fn model(base: app.character.Character, s: Shot) -> app.character.Character {
+    let c = base.clone()
+    c.undress()
+    c.choose(app.pick.BODY, s.sex)
+    c.choose(app.pick.PRINT, "plain")
+    c.choose(app.pick.LIPS, "bare")
+    c.choose(s.pick, s.value)
+    for d in [app.dye.TOP, app.dye.BOTTOM, app.dye.SHOES, app.dye.ACCENT] {
+        c.set_dye(d, [138u8, 138u8, 138u8])
+    }
+    c.set_dye(app.dye.HAIR, [74u8, 70u8, 66u8])
+    c
+}
+/// What height the camera looks at, from how far, and from where: height, distance, yaw, pitch.
+priv fn framing(s: Shot) -> [f32; 4] {
+    if s.pick == app.pick.HAIR {
+        [1.60, 1.02, 0.45, 0.05]
+    } else if s.pick == app.pick.TOP {
+        [1.20, 2.0, 0.28, 0.04]
+    } else if s.pick == app.pick.SHOES {
+        [0.07, 1.25, 0.75, 0.28]
+    } else if s.value == "shorts" || s.value == "skirt" || s.value == "mini" {
+        [0.78, 1.9, 0.28, 0.04]
+    } else {
+        [0.56, 2.55, 0.28, 0.04]
+    }
+}
+/// The picture in front of a dark wall, and in front of a bright one.
+priv fn behind_walls(mut r: app.render.Renderer, mut hero: Vec<app.hero.Hero>, f: [f32; 4]) -> [Vec<u8>; 2] needs { app.gpu.Card, std.Unsafe } {
+    let cam = app.shots.camera(f[0], f[1], f[2], f[3], 1.0, 0.0)
+    let big = (SMALL * 2u64).to_u32()
+    let out: [Vec<u8>; 2] = [[], []]
+    let none: Vec<app.mesh.Piece> = []
+    for w in 0u64..2u64 {
+        r.backdrop = .Some(if w == 0u64 { 0.02 } else { 0.6 })
+        for k in 0u32..6u32 {
+            let v = app.render.View { vp: cam.vp, eye: cam.eye, fov_scale: cam.half, light: .Fast, place: .Some(1u64), focus: math.Vec3.new(0.0, 0.9, 0.0), time: k.to_f32() / 60.0, still: true, cut: k == 0u32, hair: 1.0 }
+            let px = r.picture(v, mut hero, mut none, [], 1.0, big, big, k == 5u32)
+            if k == 5u32 {
+                out[w] = px
+            }
+        }
+    }
+    out
+}
+priv fn grey(p: Vec<u8>, i: u64) -> f32 { (p[i].to_f32() * 0.3 + p[i + 1u64].to_f32() * 0.59 + p[i + 2u64].to_f32() * 0.11) / 255.0 }
+/// Writes picture number `n` into the sheet, made small: grey, and how little of the wall shows through.
+priv fn lay(mut sheet: Vec<u8>, n: u64, dark_shot: Vec<u8>, bright_shot: Vec<u8>) {
+    let big = SMALL * 2u64
+    let wide = ACROSS * SMALL
+    // A corner shows only the wall.
+    let (dark, bright) = (grey(dark_shot, 0u64), grey(bright_shot, 0u64))
+    for y in 0u64..SMALL {
+        for x in 0u64..SMALL {
+            let (l, a): (f32, f32) = (0.0, 0.0)
+            for (dx, dy) in [(0u64, 0u64), (1u64, 0u64), (0u64, 1u64), (1u64, 1u64)] {
+                let i = ((y * 2u64 + dy) * big + x * 2u64 + dx) * 4u64
+                let (p, q) = (grey(dark_shot, i), grey(bright_shot, i))
+                let k = std.f32.clamp(1.0 - (q - p) / (bright - dark), 0.0, 1.0)
+                l += std.f32.max(p - dark * (1.0 - k), 0.0) / 4.0
+                a += k / 4.0
+            }
+            let o = ((n / ACROSS * SMALL + y) * wide + n % ACROSS * SMALL + x) * 2u64
+            let a = if a < 0.04 { 0.0 } else { a }
+            sheet[o] = (std.f32.min(l, a) * 255.0).to_u8()
+            sheet[o + 1u64] = (a * 255.0).to_u8()
+        }
+    }
+}
+/// Draws every garment and every haircut on its own, in grey. Each is drawn in front of two walls, which tells how
+/// much of the wall is seen through it.
+pub fn draw(assets: str, out: str) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { app.pack.Trouble, app.gpu.Trouble } {
+    let gpu = app.gpu.open([], false)?
+    gpu.start(0u64, true)?
+    let r = app.render.Renderer.new(move gpu, assets, app.vk.FORMAT_R8G8B8A8_UNORM)?
+    let lib = app.library.Library.new(assets)
+    let all = app.shots.presets(assets)?
+    let base = all[0u64].clone()
+    let list = shots()
+    let rows = (list.len() + ACROSS - 1u64) / ACROSS
+    let (w, h) = (ACROSS * SMALL, rows * SMALL)
+    let sheet: Vec<u8> = Vec.filled(w * h * 2u64, 0u8)
+    for n in 0u64..list.len() {
+        let hero: Vec<app.hero.Hero> = []
+        hero.push(app.hero.Hero.new(mut lib, mut r.gpu, model(base, list[n]), move Option.None<app.hero.Hero>)?)
+        for _ in 0u64..25u64 {
+            let p = hero[0].rig.walk(0.016666668, 0.0, math.Vec3.ZERO)
+            hero[0].step(mut r.gpu, lib, move p, math.Vec3.ZERO)
+        }
+        if list[n].pick != app.pick.HAIR {
+            hero[0].pieces[0].hidden = true
+            if hero[0].hair is .Some(x) {
+                r.gpu.idle()
+                r.gpu.free(x.guides)
+            }
+            hero[0].hair = .None
+            hero[0].bare = true
+        }
+        let seen = behind_walls(mut r, mut hero, framing(list[n]))
+        lay(mut sheet, n, seen[0], seen[1])
+        r.gpu.idle()
+        hero[0].free(mut r.gpu)
+    }
+    let names = ""
+    for n in 0u64..list.len() {
+        names = "$names${if n > 0u64 { " " } else { "" }}${list[n].value}_${list[n].sex}"
+    }
+    app.shots.write(out, grey_png(w, h, sheet, names))?
+}
+priv fn put_u32(mut out: Vec<u8>, v: u32) {
+    for k in [24u32, 16u32, 8u32, 0u32] {
+        out.push(((v >> k) & 255u32).to_u8())
+    }
+}
+priv fn put(mut out: Vec<u8>, bytes: [u8]) {
+    for b in bytes {
+        out.push(b)
+    }
+}
+priv fn chunk(mut out: Vec<u8>, kind: str, data: [u8]) {
+    put_u32(mut out, data.len().to_u32())
+    let from = out.len()
+    let k: [u8] = kind
+    put(mut out, k)
+    put(mut out, data)
+    let sum = std.hash.crc32(out[from..out.len()])
+    put_u32(mut out, sum)
+}
+/// What a filter of a PNG guesses a byte to be, from those left, above, and above left of it.
+priv fn guess(filter: u8, left: i32, up: i32, corner: i32) -> i32 {
+    match filter {
+        1u8 => left
+        2u8 => up
+        3u8 => (left + up) / 2
+        4u8 => {
+            let (a, b, c) = ((up - corner).abs(), (left - corner).abs(), (left + up - 2 * corner).abs())
+            if a <= b && a <= c { left } else if b <= c { up } else { corner }
+        }
+        _ => 0
+    }
+}
+/// The rows, each with the filter that leaves the smallest differences, which pack best.
+priv fn filtered(w: u64, h: u64, pixels: Vec<u8>) -> Vec<u8> {
+    let row = w * 2u64
+    let out: Vec<u8> = Vec.with_capacity((row + 1u64) * h)
+    let line: Vec<u8> = Vec.filled(row, 0u8)
+    let best: Vec<u8> = Vec.filled(row, 0u8)
+    for y in 0u64..h {
+        let least = std.u64.MAX
+        let chosen = 0u8
+        for filter in 0u8..5u8 {
+            let cost = 0u64
+            for x in 0u64..row {
+                let i = y * row + x
+                let left = if x >= 2u64 { pixels[i - 2u64].to_i32() } else { 0 }
+                let up = if y > 0u64 { pixels[i - row].to_i32() } else { 0 }
+                let corner = if x >= 2u64 && y > 0u64 { pixels[i - row - 2u64].to_i32() } else { 0 }
+                let d = ((pixels[i].to_i32() - guess(filter, left, up, corner) + 256) % 256).to_u8()
+                line[x] = d
+                cost += if d < 128u8 { d.to_u64() } else { 256u64 - d.to_u64() }
+            }
+            if cost < least {
+                least = cost
+                chosen = filter
+                for x in 0u64..row {
+                    best[x] = line[x]
+                }
+            }
+        }
+        out.push(chosen)
+        for x in 0u64..row {
+            out.push(best[x])
+        }
+    }
+    out
+}
+/// A PNG of grey and alpha, with `names` written into it as text.
+priv fn grey_png(w: u64, h: u64, pixels: Vec<u8>, names: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put(mut out, [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let head: Vec<u8> = []
+    put_u32(mut head, w.to_u32())
+    put_u32(mut head, h.to_u32())
+    put(mut head, [8u8, 4u8, 0u8, 0u8, 0u8])
+    chunk(mut out, "IHDR", head)
+    let text: Vec<u8> = []
+    let k: [u8] = "names"
+    put(mut text, k)
+    text.push(0u8)
+    let v: [u8] = names
+    put(mut text, v)
+    chunk(mut out, "tEXt", text)
+    chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib_level(filtered(w, h, pixels), 9u8))
+    chunk(mut out, "IEND", [])
+    out
+}
+test "a grey picture with text reads back" {
+    let pixels: Vec<u8> = []
+    for i in 0u64..(5u64 * 4u64 * 2u64) {
+        pixels.push((i * 37u64 % 256u64).to_u8())
+    }
+    let data = grey_png(5u64, 4u64, pixels, "tee_f tee_m")
+    let im = image.decode(data, image.Caps { max_pixels: 100u64 })?
+    assert im.w == 5u32 && im.h == 4u32
+    for i in 0u64..20u64 {
+        assert im.pixels[i * 4u64] == pixels[i * 2u64] && im.pixels[i * 4u64 + 2u64] == pixels[i * 2u64]
+        assert im.pixels[i * 4u64 + 3u64] == pixels[i * 2u64 + 1u64]
+    }
+}

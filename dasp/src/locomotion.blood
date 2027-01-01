@@ -32,6 +32,12 @@ pub struct MoveConfig {
     pub run_speed: f32 = 3.9
     pub sprint_speed: f32 = 7.0
     pub crouch_speed: f32 = 1.5
+    /// Keeps the body facing where the view looks, so that it steps sideways and backward. Sprinting
+    /// still turns it the way it runs.
+    pub strafe: bool = false
+    /// Shares of the speed limit that are left sideways and backward while strafing.
+    pub side_pace: f32 = 0.82
+    pub back_pace: f32 = 0.68
     pub ground_accel: f32 = 13.0
     pub ground_decel: f32 = 12.0
     /// Share of the acceleration that is gone at full speed. The first strides push hardest.
@@ -139,6 +145,10 @@ pub struct Mover {
     /// How much of a hard landing is still being absorbed, `0..1`.
     pub recovering: f32 = 0.0
     pub ground_normal: math.Vec3 = math.Vec3.Y
+    /// Whether the body faces `aim` rather than the way it goes.
+    pub strafing: bool = false
+    /// Level direction of the view.
+    pub aim: math.Vec3 = math.Vec3.NEG_Z
     /// Motion of the platform underfoot.
     pub ground_velocity: math.Vec3 = math.Vec3.ZERO
 
@@ -500,6 +510,11 @@ priv fn drive_ground(mut m: Mover, input: dasp.InputState, wish: math.Vec3, crou
         } else {
             c_run
         }
+        if m.strafing && wish.length_sq() > 0.000_1 {
+            let ahead = wish.normalize_or_zero().dot(m.aim)
+            let side = m.config.side_pace
+            limit *= side + ((if ahead > 0.0 { 1.0 } else { m.config.back_pace }) - side) * std.f32.abs(ahead)
+        }
         let steady = 1.0 - 0.6 * m.recovering
         // Slopes and stairs are climbed slower than flat ground is crossed.
         let uphill = -flat(m.ground_normal).dot(wish) / std.f32.max(m.ground_normal.y, 0.1)
@@ -607,7 +622,7 @@ priv fn update_pose(mut m: Mover, before: math.Vec3, wish: math.Vec3, dt: f32) {
     let base = if m.grounded() { m.ground_velocity } else { math.Vec3.ZERO }
     let v = flat(m.velocity.sub(base))
     let speed = v.length()
-    let heading = if speed > 0.6 { v } else { wish }
+    let heading = if m.strafing { if speed > 0.25 || wish.length_sq() > 0.01 { m.aim } else { math.Vec3.ZERO } } else if speed > 0.6 { v } else { wish }
     if heading.length_sq() > 0.01 && !(m.state is .Mantle) {
         let target = std.f32.atan2(heading.x, -heading.z)
         m.pose.yaw += angle_delta(m.pose.yaw, target) * (1.0 - std.f32.exp(-10.0 * dt))
@@ -648,6 +663,12 @@ pub fn Mover.step(mut m: Mover, set: dasp.col.ShapeSet, own: dasp.EntityId, inpu
     let tick = std.f32.min(dt, MAX_DT)
     let before = m.velocity
     let wish = wish_direction(input, view_forward)
+    m.aim = flat(view_forward).try_normalize() ?? m.aim
+    m.strafing = match m.state {
+        .Ground => m.config.strafe && !(input.sprint && wish.length_sq() > 0.01)
+        .Air => m.strafing
+        .Slide | .Mantle => false
+    }
     let reach = m.config.height + m.velocity.length() * tick + m.config.mantle_reach
     let near = set.near(m.center(), reach, own)
 

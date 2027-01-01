@@ -1,0 +1,226 @@
+/// The window and what happens in it, the same on every system. `window_linux` and `window_windows` do the work.
+namespace app.window
+
+/// Everything of the desktop: the window, sound and controllers. `app.raw.C` is needed beside it.
+pub layer Desk = { app.window.Dl, app.window.X, app.window.Calls, app.window.Vulkan, app.window.Kernel, app.window.User, app.sound.Alsa, app.sound.Wave, app.pad.Evdev, app.pad.Xinput, app.demo.Paint }
+
+/// Loading a library while the program runs, on Linux.
+pub extern service Dl {
+    fn dlopen(name: u64, mode: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, name: u64) -> u64 = "dlsym"
+}
+
+pub extern service Vulkan {
+    fn vkGetInstanceProcAddr(instance: u64, name: u64) -> u64 = "vkGetInstanceProcAddr"
+    @indirect fn create_surface(f: u64, instance: u64, info: u64, allocator: u64, surface: u64) -> i32
+}
+
+pub struct Window {
+    pad: app.raw.Pad
+    /// The window: an X window or an HWND.
+    at: u64 = 0u64
+    /// The connection to the X server, or the program's module.
+    display: u64 = 0u64
+    /// Keys down, by the number Linux gives their place on the keyboard.
+    held: Vec<u32> = []
+    /// Where the pointer was last.
+    last: [f32; 2] = [0.0, 0.0]
+    hold: bool = false
+    full: bool = false
+    size: [u32; 2] = [0u32, 0u32]
+    scale: f32 = 1.0
+    /// Nothing has been told yet.
+    first: bool = true
+    x: Xlib = Xlib {}
+    win: Win32 = Win32 {}
+}
+
+pub fn Window.open(title: str, w: u32, h: u32) -> Window needs { Desk, app.raw.C, std.Unsafe } fails { app.pack.Trouble } {
+    if std.os.target() is .Windows { win_open(title, w, h)? } else { x_open(title, w, h)? }
+}
+
+/// What Vulkan's instance must be opened with.
+pub fn Window.extensions() -> Vec<str> {
+    let system = if std.os.target() is .Windows { "VK_KHR_win32_surface" } else { "VK_KHR_xlib_surface" }
+    ["VK_KHR_surface", system].to_vec()
+}
+
+/// The surface Vulkan draws the window through.
+pub fn Window.surface(mut w: Window, mut g: app.gpu.Gpu) -> u64 needs { Desk, app.raw.C, std.Unsafe } fails { app.pack.Trouble } {
+    w.pad.clear()
+    let name = if std.os.target() is .Windows { "vkCreateWin32SurfaceKHR" } else { "vkCreateXlibSurfaceKHR" }
+    let f = Vulkan.vkGetInstanceProcAddr(g.inst, w.pad.text(name))
+    // VkWin32SurfaceCreateInfoKHR and VkXlibSurfaceCreateInfoKHR: the type, and after the flags two handles.
+    let info = w.pad.room(40u64)
+    app.raw.write(info, [if std.os.target() is .Windows { 1000009000u32 } else { 1000004000u32 }])
+    app.raw.write(info + 24u64, [w.display, w.at])
+    let out = w.pad.room(8u64)
+    if f == 0u64 || Vulkan.create_surface(f, g.inst, info, 0u64, out) != 0i32 {
+        fail app.pack.Trouble { why: "Vulkan could not draw in the window." }
+    }
+    app.raw.read<u64>(out)
+}
+
+/// Reads everything that happened since the last time.
+pub fn Window.poll(mut w: Window, mut s: app.input.State) needs { Desk, app.raw.C, std.Unsafe } {
+    fresh(mut s)
+    w.pad.clear()
+    if std.os.target() is .Windows { win_poll(mut w, mut s) } else { x_poll(mut w, mut s) }
+    s.resized = w.first || s.size[0] != w.size[0] || s.size[1] != w.size[1]
+    s.size = w.size
+    s.scale = w.scale
+    w.first = false
+}
+
+/// Hides the pointer and keeps it in the window, for looking around, or lets it go.
+pub fn Window.hold(mut w: Window, on: bool) needs { Desk, app.raw.C, std.Unsafe } {
+    if w.hold == on {
+        return
+    }
+    w.hold = on
+    w.pad.clear()
+    if std.os.target() is .Windows { win_hold(mut w) } else { x_hold(mut w) }
+}
+
+/// The whole screen without borders, or a window again.
+pub fn Window.full(mut w: Window, on: bool) needs { Desk, app.raw.C, std.Unsafe } {
+    if w.full == on {
+        return
+    }
+    w.full = on
+    w.pad.clear()
+    if std.os.target() is .Windows { win_full(mut w) } else { x_full(mut w) }
+}
+
+/// The X window or HWND, for drawing by other means than Vulkan.
+pub fn Window.handle(w: Window) -> u64 { w.at }
+
+pub fn Window.close(move w: Window) needs { Desk, app.raw.C, std.Unsafe } {
+    if std.os.target() is .Windows { win_close(move w) } else { x_close(move w) }
+}
+
+/// Forgets what only lasted for a frame.
+priv fn fresh(mut s: app.input.State) {
+    s.input = app.input.Input { mouse: s.input.mouse, down: s.input.down }
+    s.struck = []
+    s.moved = [0.0, 0.0]
+}
+
+/// The key at a place that does something. Places are numbered as Linux does, which for most keys is also the scan
+/// code of Windows.
+fn key_at(code: u32) -> Option<u64> {
+    match code {
+        17u32 => .Some(app.input.W)
+        30u32 => .Some(app.input.A)
+        31u32 => .Some(app.input.S)
+        32u32 => .Some(app.input.D)
+        103u32 => .Some(app.input.UP)
+        105u32 => .Some(app.input.LEFT)
+        108u32 => .Some(app.input.DOWN)
+        106u32 => .Some(app.input.RIGHT)
+        57u32 => .Some(app.input.SPACE)
+        42u32 | 54u32 => .Some(app.input.SHIFT)
+        29u32 | 97u32 => .Some(app.input.CONTROL)
+        46u32 => .Some(app.input.C)
+        45u32 => .Some(app.input.X)
+        19u32 => .Some(app.input.R)
+        38u32 => .Some(app.input.L)
+        25u32 => .Some(app.input.P)
+        35u32 => .Some(app.input.H)
+        21u32 => .Some(app.input.Y)
+        44u32 => .Some(app.input.Z)
+        1u32 => .Some(app.input.ESCAPE)
+        28u32 | 96u32 => .Some(app.input.ENTER)
+        14u32 => .Some(app.input.ERASE)
+        60u32 => .Some(app.input.F2)
+        87u32 => .Some(app.input.F11)
+        _ => .None
+    }
+}
+
+/// A key went down, or repeats because it stays down.
+fn Window.press(mut w: Window, mut s: app.input.State, code: u32) {
+    let key = key_at(code)
+    if key is .Some(k) {
+        if k == app.input.ERASE {
+            s.input.erase += 1u32
+        }
+        s.input.enter = s.input.enter || k == app.input.ENTER
+        s.input.escape = s.input.escape || k == app.input.ESCAPE
+    }
+    if w.held.contains(code) {
+        return
+    }
+    w.held.push(code)
+    if key is .Some(k) {
+        s.struck.push(k)
+        s.keys[k] = true
+    }
+}
+
+/// Only the released key changes, so what the program cleared itself stays cleared.
+fn Window.release(mut w: Window, mut s: app.input.State, code: u32) {
+    let rest: Vec<u32> = []
+    // The same key may still be held at another place, as with the two shift keys.
+    let still = false
+    for c in w.held {
+        if c != code {
+            rest.push(c)
+            still = still || same_key(c, code)
+        }
+    }
+    w.held = rest
+    if key_at(code) is .Some(k) {
+        s.keys[k] = still
+    }
+}
+
+priv fn same_key(a: u32, b: u32) -> bool {
+    match (key_at(a), key_at(b)) {
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// The window is no longer the one typed into: nothing stays held.
+fn Window.let_go(mut w: Window, mut s: app.input.State) {
+    w.held = []
+    s.keys = [false; 24]
+    s.button(false)
+}
+
+/// The left button of the pointer.
+fn app.input.State.button(mut s: app.input.State, down: bool) {
+    if s.input.down == down {
+        return
+    }
+    s.input.down = down
+    s.input.pressed = s.input.pressed || down
+    s.input.released = s.input.released || !down
+}
+
+/// Adds typed UTF-8 to the text, without control characters.
+fn app.input.State.typed(mut s: app.input.State, text: [u8]) {
+    let kept = std.bytes.Bytes.new()
+    for i in 0u64..text.len() {
+        if text[i] >= 32u8 && text[i] != 127u8 {
+            kept.push_byte(text[i])
+        }
+    }
+    s.input.text.push(kept.to_str() ?? "")
+}
+
+test "keys are held by place, and struck once" {
+    let w = Window { pad: app.raw.Pad { base: 0u64 } }
+    let s = app.input.State {}
+    w.press(mut s, 42u32)
+    w.press(mut s, 54u32)
+    w.press(mut s, 14u32)
+    w.press(mut s, 14u32)
+    assert s.keys[app.input.SHIFT] && s.input.erase == 2u32
+    assert s.struck.len() == 3u64
+    w.release(mut s, 42u32)
+    assert s.keys[app.input.SHIFT]
+    w.let_go(mut s)
+    assert !s.keys[app.input.SHIFT] && w.held.is_empty()
+}

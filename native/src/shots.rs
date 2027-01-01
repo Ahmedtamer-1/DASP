@@ -3,6 +3,7 @@
 use crate::{
     character::{options, presets, Character, Dye, Pick},
     creator::Thumbs,
+    game::{Course, CROUCH, JUMP, SPRINT, WALK},
     person::{Hero, Library, Wardrobe},
     render::{still_mesh, Light, MeshData, Piece, Renderer, View, PLACES},
     vk::{Filter, Gpu, G},
@@ -14,7 +15,7 @@ const ACROSS: usize = 8;
 const SMALL: u32 = 160;
 /// The small pictures of clothes and hair in the creator. See `thumbs`.
 pub fn load_thumbs(g: &G) -> Option<Thumbs> {
-    let data = include_bytes!("../assets/thumbs.png");
+    let data = include_bytes!("../../app/data/thumbs.png");
     let mut r = png::Decoder::new(std::io::Cursor::new(&data[..])).read_info().ok()?;
     let names = r.info().uncompressed_latin1_text.iter().find(|t| t.keyword == "names")?.text.split(' ').map(String::from).collect();
     let mut px = vec![0; r.output_buffer_size()?];
@@ -144,13 +145,43 @@ pub fn framing(view: &str) -> (f32, f32) {
         _ => (0.86, 5.4),
     }
 }
+/// Plays the course with written-down keys at a steady 60 steps a second, and writes every second frame as plain RGBA:
+/// dasp --film out.raw --keys "0:w 90:wa 150:x" --frames 300 [--from 1.57 --dist 3]
+/// Keys are w a s d, x to walk, r to sprint, c to crouch, _ to jump, and < > to turn the view.
+#[allow(clippy::too_many_arguments)]
+fn play(g: &G, r: &mut Renderer, hero: &mut Hero, light: Light, out: &str, w: u32, h: u32, frames: u32, skip: u32, keys: &[(u32, String)], from: Option<f32>, dist: f32, height: f32) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| format!("{out}: {e}"))?);
+    let (aspect, sound) = (w as f32 / h as f32, crate::sound::Sound::new(false));
+    let mut course = Course::new(g);
+    course.embody(hero);
+    for i in 0..frames {
+        let on = keys.iter().rev().find(|k| k.0 <= i).map_or("", |k| k.1.as_str());
+        let n = |c: char| on.contains(c) as u32;
+        let axis = |a: char, b: char| n(a) as f32 - n(b) as f32;
+        course.step(hero, 1.0 / 60.0, aspect, n('_') * JUMP | n('r') * SPRINT | n('c') * CROUCH | n('x') * WALK, [axis('d', 'a'), axis('w', 's')], [axis('>', '<') * 9.0, 0.0], &sound);
+        if i < skip || i % 2 == 1 {
+            continue;
+        }
+        let mut v = course.view(light, i as f32 / 60.0, false, 0.0);
+        if let Some(yaw) = from {
+            let (vp, eye, fov) = camera(height, dist, yaw, 0.03, aspect, 0.0);
+            let at = v.focus - vec3(0.0, 0.9, 0.0);
+            (v.vp, v.eye, v.fov_scale) = (vp * Mat4::from_translation(-at), eye + at, fov);
+        }
+        v.cut |= i == skip;
+        f.write_all(&r.picture(&v, Some(hero), &mut course.things, &[], 1.0, w, h, true)).map_err(|e| e.to_string())?;
+    }
+    f.flush().map_err(|e| e.to_string())
+}
 pub fn run(args: &[String]) -> Result<(), String> {
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(String::as_str);
     let num = |k: &str, d: f32| get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
     if let Some(out) = get("--thumbs") {
         return thumbs(out);
     }
-    let out = get("--shot").ok_or("--shot needs the name of a picture")?;
+    let film = get("--film");
+    let out = film.or(get("--shot")).ok_or("--shot needs the name of a picture")?;
     let size = get("--size").unwrap_or("1280x900");
     let (w, h) = size.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).ok_or("--size 1280x900")?;
     let gpu = Gpu::new::<NoWindow>(None, get("--rays") == Some("off"))?;
@@ -177,12 +208,27 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some("path") => Light::Path,
         _ => Light::Fast,
     };
+    if film.is_some() {
+        let keys = get("--keys").unwrap_or("0:w");
+        let mut keys = keys.split(' ').filter_map(|k| k.split_once(':')).filter_map(|(a, b)| Some((a.parse::<u32>().ok()?, b.to_string()))).collect::<Vec<_>>();
+        keys.sort_by_key(|k| k.0);
+        let from = get("--from").and_then(|v| v.parse().ok());
+        return play(&gpu, &mut r, &mut hero, light, out, w, h, num("--frames", 120.0) as u32, num("--skip", 0.0) as u32, &keys, from, num("--dist", 3.4), num("--height", 0.95));
+    }
     let place = num("--place", 0.0) as usize % PLACES.len();
     let (height, dist) = framing(get("--view").unwrap_or("full"));
     let aspect = w as f32 / h as f32;
     let (vp, eye, fov) = camera(num("--height", height * c.get(crate::character::Dial::Height)), num("--dist", dist), num("--yaw", 0.35), num("--pitch", 0.04), aspect, 0.0);
     let speed = num("--speed", 0.0);
     let look = if speed > 0.0 { [0.0; 3] } else { [0.0; 3] };
+    hero.watch = (speed == 0.0).then(|| eye - vec3(0.0, 1.62 * c.get(crate::character::Dial::Height), 0.0));
+    hero.feel.speed = speed;
+    if let Some(list) = get("--face") {
+        // For checking: how strong each expression is, as in `1=.5,9=1`.
+        let mut w = [0.0; crate::person::face::WAYS];
+        list.split(',').filter_map(|p| p.split_once('=')).for_each(|(k, v)| w[k.parse::<usize>().unwrap_or(0) % w.len()] = v.parse().unwrap_or(0.0));
+        hero.mind.held = Some(w);
+    }
     for _ in 0..num("--steps", 90.0) as usize {
         let p = hero.rig.walk(1.0 / 60.0, speed, look);
         hero.step(p, [0.0; 3]);

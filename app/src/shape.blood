@@ -1,0 +1,239 @@
+/// Sculpting. One smooth change of space moves skin, clothes, hair, and joints, so everything keeps fitting.
+namespace app.shape
+
+pub const BONES: u64 = 22u64
+priv const HEAD: u64 = 5u64
+/// Bones along a limb, each with the joint at its far end. The first four are arms.
+priv const LIMBS: [[u64; 2]; 8] = [[7, 8], [8, 9], [11, 12], [12, 13], [14, 15], [15, 16], [18, 19], [19, 20]]
+
+/// Four bones, and how much each moves a point.
+@derive(Copy, Eq)
+pub struct Hold { bone: [u8; 4], part: [u8; 4] }
+pub fn Hold.share(h: Hold, i: u64) -> f32 { h.part[i].to_f32() / 255.0 }
+pub fn Hold.shares(h: Hold) -> [f32; 4] { [h.share(0u64), h.share(1u64), h.share(2u64), h.share(3u64)] }
+
+pub struct Shape {
+    priv d: Vec<f32>
+    priv rest: Vec<math.Vec3>
+    priv eyes: [math.Vec3; 2]
+    /// Nothing is sculpted.
+    pub plain: bool
+}
+
+pub fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+priv fn bell(x: f32, at: f32, wide: f32) -> f32 {
+    let t = (x - at) / wide
+    std.f32.exp(-(t * t))
+}
+pub fn spot(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32) -> f32 {
+    let a = (px - x) / w
+    let b = (py - y) / h
+    std.f32.exp(-(a * a + b * b))
+}
+pub fn sign(x: f32) -> f32 { std.f32.copysign(1.0, x) }
+
+pub fn Shape.new(c: app.character.Character, joints: Vec<math.Vec3>, eyes: [math.Vec3; 2]) -> Shape {
+    let d: Vec<f32> = []
+    let plain = true
+    for k in 0u64..app.dial.COUNT {
+        d.push(c.get(k))
+        if k >= app.dial.WEIGHT && k <= app.dial.EARS && std.f32.abs(c.get(k)) >= 0.0001 {
+            plain = false
+        }
+    }
+    Shape { d, rest: joints.clone(), eyes, plain }
+}
+pub fn Shape.same(s: Shape, o: Shape) -> bool {
+    for k in app.dial.WEIGHT..=app.dial.EARS {
+        if s.d[k] != o.d[k] {
+            return false
+        }
+    }
+    true
+}
+/// How far arms hang from where they were: wider shoulders and a wider body push them out.
+priv fn Shape.arms_out(s: Shape) -> f32 {
+    0.020 * s.d[app.dial.SHOULDERS] + 0.010 * std.f32.max(s.d[app.dial.WEIGHT], 0.0) + 0.006 * s.d[app.dial.MUSCLE] + 0.005 * std.f32.max(s.d[app.dial.CHEST], 0.0) + 0.006 * std.f32.max(s.d[app.dial.HIPS], 0.0)
+}
+pub fn Shape.rest_joint(s: Shape, i: u64) -> math.Vec3 { s.rest[i] }
+pub fn is_arm(b: u64) -> bool { b >= 7u64 && b <= 9u64 || b >= 11u64 && b <= 13u64 }
+pub fn Shape.joints(s: Shape) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0u64..s.rest.len() {
+        let j = s.rest[i]
+        out.push(if is_arm(i) { j.x + s.arms_out() * sign(j.x) } else { j.x })
+        out.push(j.y)
+        out.push(j.z)
+    }
+    out
+}
+
+/// Where a point goes that follows its bones.
+pub fn Shape.follow(s: Shape, p: math.Vec3, h: Hold) -> math.Vec3 {
+    if s.plain { p } else { s.bend(p, h.bone, h.shares()) }
+}
+/// Where a point goes that follows `bones` by `share`.
+pub fn Shape.bend(s: Shape, p: math.Vec3, bones: [u8; 4], share: [f32; 4]) -> math.Vec3 {
+    if s.plain {
+        return p
+    }
+    let part: [f32; 22] = [0.0; 22]
+    for k in 0u64..4u64 {
+        part[bones[k].to_u64() % BONES] += share[k]
+    }
+    let weight = s.d[app.dial.WEIGHT]
+    let muscle = s.d[app.dial.MUSCLE]
+    let o = p
+    // Limbs get thicker around their bones, in the middle more than at the joints.
+    for i in 0u64..8u64 {
+        let b = LIMBS[i][0]
+        if part[b] > 0.0 {
+            let arm = i < 4u64
+            let a = s.rest[b]
+            let along = s.rest[LIMBS[i][1]].sub(a)
+            let t = std.f32.clamp(p.sub(a).dot(along) / along.length_sq(), -0.1, 1.1)
+            let belly = bell(t, if arm { 0.45 } else { 0.38 }, 0.42)
+            let much = if arm { 0.20 * s.d[app.dial.ARMS] + 0.16 * weight + 0.17 * muscle * belly } else { 0.15 * s.d[app.dial.LEGS] + 0.15 * weight + 0.10 * muscle * belly }
+            let end = smooth(1.05, 0.72, t)
+            o = o.add(p.sub(a).sub(along.scale(t)).scale(much * part[b] * (0.35 + 0.65 * end)))
+        }
+    }
+    let arm = part[7] + part[8] + part[9] + part[11] + part[12] + part[13]
+    let clavicle = part[6] + part[10]
+    o.x += sign(p.x) * s.arms_out() * (arm + clavicle * smooth(0.04, 0.17, std.f32.abs(p.x)))
+    // The trunk, by height.
+    let trunk = part[0] + part[1] + part[2] + part[3] + clavicle + 0.75 * (part[14] + part[18]) * smooth(-0.16, 0.06, p.y)
+    if trunk > 0.0 {
+        let y = p.y
+        let mid: f32 = 0.050
+        let wide = 0.15 * s.d[app.dial.WAIST] * bell(y, 0.215, 0.085) + 0.12 * s.d[app.dial.HIPS] * bell(y, 0.045, 0.11) + 0.10 * s.d[app.dial.CHEST] * bell(y, 0.40, 0.11) + 0.07 * s.d[app.dial.SHOULDERS] * bell(y, 0.49, 0.08) + weight * (0.10 + 0.10 * bell(y, 0.17, 0.13)) * smooth(0.60, 0.50, y) + 0.06 * muscle * bell(y, 0.42, 0.12)
+        let thick = 0.10 * s.d[app.dial.WAIST] * bell(y, 0.215, 0.085) + 0.07 * s.d[app.dial.HIPS] * bell(y, 0.045, 0.11) + 0.11 * s.d[app.dial.CHEST] * bell(y, 0.40, 0.11) + weight * (0.10 + (if p.z < mid { 0.20 } else { 0.04 }) * bell(y, 0.17, 0.12)) * smooth(0.60, 0.50, y) + 0.07 * muscle * bell(y, 0.42, 0.11)
+        o.x += p.x * wide * trunk
+        o.z += (p.z - mid) * thick * trunk
+    }
+    if part[4] > 0.0 {
+        let much = (0.14 * s.d[app.dial.NECK] + 0.08 * weight + 0.08 * muscle) * part[4]
+        o.x += p.x * much
+        o.z += (p.z - 0.060) * much
+    }
+    if p.y > 0.55 {
+        let head = std.f32.max(part[HEAD], smooth(0.62, 0.66, p.y))
+        o = o.add(s.face(p).sub(p).scale(head))
+        let c = math.Vec3.new(0.0, 0.60, 0.050)
+        o = o.lerp(c.add(o.sub(c).scale(1.0 + 0.07 * s.d[app.dial.HEAD])), head)
+    }
+    o
+}
+priv fn Shape.face(s: Shape, p: math.Vec3) -> math.Vec3 {
+    let d = s.d.view_of()
+    let up = s.eyes[0].y
+    let side = sign(p.x)
+    let f = math.Vec3.new(std.f32.abs(p.x), p.y - up, p.z)
+    let o = f
+    let front = smooth(0.03, -0.03, f.z)
+    // Broad forms first.
+    o.y += d[app.dial.LONG] * 0.10 * std.f32.min(f.y + 0.01, 0.0) * smooth(0.06, -0.01, f.z)
+    o.x *= 1.0 + 0.13 * d[app.dial.JAW] * bell(f.y, -0.082, 0.032) * smooth(0.055, 0.0, f.z) + 0.05 * d[app.dial.WEIGHT] * bell(f.y, -0.060, 0.045)
+    o.y -= 0.0085 * d[app.dial.CHIN] * smooth(-0.072, -0.104, f.y) * front
+    o.z -= 0.0035 * d[app.dial.CHIN] * smooth(-0.072, -0.098, f.y) * front
+    let cheek = spot(f.x, f.y, 0.050, -0.026, 0.018, 0.018) * front
+    o.x += 0.0050 * d[app.dial.CHEEKS] * cheek
+    o.z -= 0.0026 * d[app.dial.CHEEKS] * cheek
+    let full = spot(f.x, f.y, 0.046, -0.058, 0.020, 0.022) * front
+    o.x += 0.0050 * d[app.dial.WEIGHT] * full
+    o.z -= 0.0030 * d[app.dial.WEIGHT] * full
+    // Eyes, with the ball, lids, and lashes.
+    let vx = f.x - std.f32.abs(s.eyes[1].x)
+    let vy = f.y
+    let r = std.f32.sqrt(vx * vx + vy * vy)
+    let core = smooth(0.031, 0.016, r) * front
+    let rim = smooth(0.042, 0.018, r) * front
+    let size = 0.13 * d[app.dial.EYE_SIZE] * core
+    let turn = 0.16 * d[app.dial.EYE_TILT] * core * smooth(0.009, 0.015, std.f32.abs(vx))
+    o.x += vx * size + 0.0042 * d[app.dial.EYE_GAP] * rim
+    o.y += vy * size + vx * turn
+    o.z += (f.z - s.eyes[0].z) * size
+    o.y += 0.0055 * d[app.dial.BROW_HEIGHT] * bell(f.y, 0.021, 0.011) * smooth(0.075, 0.055, f.x) * front
+    // Nose.
+    let n = smooth(0.026, 0.008, f.x) * front
+    let low = bell(f.y, -0.043, 0.017)
+    o.x += f.x * 0.34 * d[app.dial.NOSE_WIDE] * low * n
+    o.z -= 0.0095 * d[app.dial.NOSE_LONG] * bell(f.y, -0.037, 0.021) * smooth(0.018, 0.0, f.x) * smooth(-0.070, -0.094, f.z)
+    o.y += 0.0055 * d[app.dial.NOSE_TIP] * bell(f.y, -0.044, 0.010) * smooth(0.016, 0.0, f.x) * smooth(-0.078, -0.094, f.z)
+    // Mouth.
+    let m = smooth(0.044, 0.018, f.x) * front
+    let line = f.y + 0.0605
+    o.y += line * 0.45 * d[app.dial.LIP_FULL] * bell(line, 0.0, 0.0125) * m
+    o.z -= 0.0026 * d[app.dial.LIP_FULL] * bell(line, 0.0, 0.0095) * smooth(0.028, 0.006, f.x) * front
+    o.x += f.x * 0.17 * d[app.dial.MOUTH] * bell(line, 0.0, 0.016) * smooth(0.050, 0.026, f.x) * front
+    let ear = smooth(0.066, 0.076, f.x) * smooth(-0.02, 0.01, f.z) * bell(f.y, -0.012, 0.035)
+    o.x += 0.010 * d[app.dial.EARS] * ear
+    math.Vec3.new(o.x * side, o.y + up, o.z)
+}
+/// The same for a direction standing on the surface.
+pub fn Shape.bend_normal(s: Shape, p: math.Vec3, n: math.Vec3, h: Hold) -> math.Vec3 {
+    if s.plain {
+        return n
+    }
+    let t = (if std.f32.abs(n.x) < 0.8 { math.Vec3.X.cross(n) } else { math.Vec3.Y.cross(n) }).normalize_or_zero()
+    let b = n.cross(t)
+    let e: f32 = 0.0006
+    let share = h.shares()
+    let at = s.bend(p, h.bone, share)
+    let u = s.bend(p.add(t.scale(e)), h.bone, share).sub(at)
+    let v = s.bend(p.add(b.scale(e)), h.bone, share).sub(at)
+    u.cross(v).try_normalize() ?? n
+}
+
+/// The joints of the woman's body.
+priv const JOINTS: [[f32; 3]; 22] = [
+    [0.0, 0.149919, 0.048316], [0.0, 0.228868, 0.049061], [0.0, 0.322473, 0.051611], [0.0, 0.436158, 0.061371],
+    [0.0, 0.557689, 0.077501], [0.0, 0.626461, 0.051731], [-0.051333, 0.542337, 0.076858], [-0.158075, 0.50696, 0.075545],
+    [-0.204698, 0.293519, 0.073766], [-0.280457, 0.042286, 0.023732], [0.051333, 0.542337, 0.076858], [0.158075, 0.50696, 0.075545],
+    [0.204698, 0.293519, 0.073766], [0.280457, 0.042286, 0.023732], [-0.099383, 0.09673, 0.059548], [-0.131823, -0.361263, 0.044098],
+    [-0.19524, -0.798092, 0.032248], [-0.198347, -0.887509, -0.094588], [0.099383, 0.09673, 0.059548], [0.131823, -0.361263, 0.044098],
+    [0.19524, -0.798092, 0.032248], [0.198347, -0.887509, -0.094588]
+]
+priv fn a_body() -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for j in JOINTS {
+        out.push(math.Vec3.new(j[0], j[1], j[2]))
+    }
+    out
+}
+priv const EYES: [math.Vec3; 2] = [math.Vec3 { x: -0.0336, y: 0.7323, z: -0.057 }, math.Vec3 { x: 0.0336, y: 0.7323, z: -0.057 }]
+test "untouched dials change nothing" {
+    let s = Shape.new(app.character.Character.new(), a_body(), EYES)
+    let p = math.Vec3.new(0.1, 0.2, 0.0)
+    assert s.plain && s.bend(p, [0u8, 0u8, 0u8, 0u8], [1.0, 0.0, 0.0, 0.0]) == p
+}
+test "every dial moves something a little and never folds the face" {
+    let whole: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    for d in app.dial.WEIGHT..=app.dial.EARS {
+        for v in [-1.0f32, 1.0] {
+            let c = app.character.Character.new()
+            c.set(d, v)
+            let s = Shape.new(c, a_body(), EYES)
+            let most: f32 = 0.0
+            for x in -40i32..=40 {
+                for y in -60i32..=95 {
+                    for (z, b) in [(-0.085f32, 5u8), (0.0, 2u8), (0.05, 14u8), (0.03, 7u8), (0.05, 4u8)] {
+                        let p = math.Vec3.new(x.to_f32() * 0.005, y.to_f32() * 0.01, z)
+                        let bones = [b, 0u8, 0u8, 0u8]
+                        let at = s.bend(p, bones, whole)
+                        most = std.f32.max(most, at.distance(p))
+                        if b == 5u8 && y > 62 {
+                            // Left stays left of right, and low stays below high.
+                            assert s.bend(p.add(math.Vec3.X.scale(0.0005)), bones, whole).x > at.x
+                            assert s.bend(p.add(math.Vec3.Y.scale(0.0005)), bones, whole).y > at.y
+                        }
+                    }
+                }
+            }
+            assert most > 0.0015 && most < 0.14
+        }
+    }
+}

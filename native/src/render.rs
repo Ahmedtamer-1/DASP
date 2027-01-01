@@ -67,6 +67,9 @@ struct FrameData {
     body_was: u64,
     body_index: u64,
     body_rest: u64,
+    moody: u64,
+    moods: u64,
+    hair_moods: u64,
     vp: [f32; 16],
     vp_flat: [f32; 16],
     vp_was: [f32; 16],
@@ -126,6 +129,8 @@ struct FrameData {
     shadow_tex: i32,
     floor_y: f32,
     glare: f32,
+    mood: [f32; 16],
+    mood_was: [f32; 16],
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
@@ -761,7 +766,7 @@ impl Renderer {
                 continue;
             }
             let (n, to) = p.fine.as_ref().map_or((p.count, p.live[now].at), |f| (f.count, f.coarse.at));
-            g.dispatch(c, self.programs.pose, &Push { i: [n, if p.sim { 2 } else { 0 }, 0, 0], v: [p.mesh.pull, if p.mask == CLOTH && p.mesh.cut >= 30 { p.mesh.tuck } else { -9.0 }, 0.0, 0.0], p: p.rest.at, q: to, r: from, ..push }, n.div_ceil(64), 1, 1);
+            g.dispatch(c, self.programs.pose, &Push { i: [n, if p.sim { 2 } else { (p.mask == BODY) as u32 }, 0, 0], v: [p.mesh.pull, if p.mask == CLOTH && p.mesh.cut >= 30 { p.mesh.tuck } else { -9.0 }, 0.0, 0.0], p: p.rest.at, q: to, r: from, ..push }, n.div_ceil(64), 1, 1);
         }
         g.barrier(c);
         for (p, _) in &list {
@@ -1062,7 +1067,9 @@ impl Renderer {
         f.veins = c.get(Dial::Veins);
         f.grain = c.get(Dial::Grey);
         f.eyes = h.body.eyes;
-        f.gaze = h.gaze;
+        f.gaze = h.mind.gaze;
+        (f.mood, f.mood_was) = (h.mind.now, h.mind.was);
+        [f.moody, f.moods, f.hair_moods] = [0, 1, 2].map(|i| h.moods[i].at);
         f.sway = h.sway.at.map(|v| v.into());
         f.sway_was = h.sway_was.at.map(|v| v.into());
         (f.spin, f.spin_was) = (h.sway.spin, h.sway_was.spin);
@@ -1123,7 +1130,7 @@ impl HairInfo {
             let (f, full, thin) = (&FACE_STYLE, c.get(Dial::Brows), (size / 300.0).min(1.0));
             let w = [f.loose, f.ragged, 0.12, f.rough];
             let (brows, lashes) = (h.brow_guides, h.brows.count - h.brow_guides);
-            out.draws.push(Draw { i: [h.brows.points, 0, brows, 3], v: [0.00006 * (0.8 + 0.2 * full) / thin.powf(0.7), 0.0011 * full, f.tip, f.frizz], w, strands: (brows as f32 * 3.0 * full * thin) as u32, head: false });
+            out.draws.push(Draw { i: [h.brows.points, 0, brows, 3], v: [0.00006 * (0.8 + 0.2 * full) / thin.powf(0.7), 0.0014 * full, f.tip, f.frizz], w, strands: (brows as f32 * 5.0 * full * thin.sqrt()) as u32, head: false });
             out.draws.push(Draw { i: [h.brows.points, brows, lashes, 1], v: [0.00005 / thin.powf(0.7), 0.0003, f.tip, f.frizz], w, strands: (lashes as f32 * 1.6 * thin) as u32, head: false });
         }
         let (_, face, body) = h.fine_hair();

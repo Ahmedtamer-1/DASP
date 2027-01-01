@@ -1,0 +1,71 @@
+/// The simulation: movement, skeleton, cloth, and the course, which live in `dasp/src` and `play/src`.
+namespace app.sim
+
+/// Numbers in the record of one step: 12 for each bone, and then what pulls and blows.
+pub const RECORD: u64 = 272u64
+priv const HEAD: u64 = 288u64
+
+/// Where a character stands, its bones, and one record per step for the clothes.
+pub struct Pose {
+    pub steps: u64
+    pub blend: f32
+    /// Which part of each foot stands: 0 none, 1 heel, 2 ball.
+    pub held: [f32; 2]
+    pub model: math.Mat4
+    pub bones: Vec<f32>
+    pub records: Vec<f32>
+}
+priv fn pose_of(f: Vec<f32>) -> Pose {
+    let steps = f[0].to_u64()
+    let axis = [math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO]
+    for i in 0u64..4u64 {
+        let k = 8u64 + i * 4u64
+        axis[i] = math.Vec4.new(f[k], f[k + 1u64], f[k + 2u64], f[k + 3u64])
+    }
+    Pose { steps, blend: f[1], held: [f[2], f[3]], model: math.Mat4.from_cols(axis[0], axis[1], axis[2], axis[3]), bones: f.slice(24u64, HEAD), records: f.slice(HEAD, HEAD + steps * RECORD) }
+}
+/// Where a bone takes a point.
+pub fn through(bones: Vec<f32>, bone: u64, p: math.Vec3, w: f32) -> math.Vec3 {
+    let m = bones.view_of()[bone * 12u64..bone * 12u64 + 12u64]
+    math.Vec3.new(m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3] * w, m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7] * w, m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11] * w)
+}
+
+/// A skeleton that walks on the spot.
+pub struct Rig { pub walker: dasp_play.Walker, out: Vec<f32> }
+pub fn Rig.new(joints: Vec<f32>, soles: Vec<f32>, clips: Vec<app.body.Clip>, scale: f32, sole: f32) -> Rig {
+    let walker = dasp_play.Walker.new(joints, soles)
+    for k in 0u64..clips.len() {
+        walker.learn(k.to_u32(), clips[k].time, clips[k].speed, clips[k].rot, clips[k].hips, clips[k].down)
+    }
+    assert walker.stand(scale, sole)
+    Rig { walker, out: Vec.filled(HEAD + 8u64 * RECORD, 0.0) }
+}
+/// Walks on the spot for `dt` seconds, looking along `look`.
+pub fn Rig.walk(mut r: Rig, dt: f32, speed: f32, look: math.Vec3) -> Pose {
+    let n = r.walker.pose(dt, speed, look, mut r.out)
+    assert n >= HEAD
+    pose_of(r.out)
+}
+
+/// The course.
+pub struct Game { pub it: dasp_play.Game, pub out: Vec<f32>, pose: Vec<f32> }
+pub fn Game.new() -> Option<Game> {
+    let .Some(it) = dasp_play.new_game() else { return .None }
+    .Some(Game { it, out: [], pose: Vec.filled(HEAD + 8u64 * RECORD, 0.0) })
+}
+pub fn Game.scene(g: Game) -> Vec<f32> {
+    let none: Vec<f32> = []
+    let out: Vec<f32> = Vec.filled(g.it.scene(mut none), 0.0)
+    let _ = g.it.scene(mut out)
+    out
+}
+/// Advances a display frame of `dt` seconds. What to draw is in `out` then, at most `size` numbers.
+pub fn Game.frame(mut g: Game, size: u64, dt: f32, aspect: f32, buttons: u32, go: [f32; 2], look: [f32; 2]) {
+    if g.out.len() != size {
+        g.out = Vec.filled(size, 0.0)
+    }
+    let _ = g.it.play(dt, aspect, buttons, go, look, mut g.out)
+}
+pub fn Game.pose(mut g: Game) -> Option<Pose> {
+    if g.it.pose(mut g.pose) >= HEAD { .Some(pose_of(g.pose)) } else { .None }
+}

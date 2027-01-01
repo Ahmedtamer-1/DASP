@@ -1,0 +1,869 @@
+/// The parts of the graphics card everything else is built on: device, memory, pictures, programs, and ray structures.
+namespace app.gpu
+
+pub const FRAMES: u64 = 2u64
+pub const TEXTURES: u32 = 256u32
+pub const STORES: u32 = 64u32
+priv const ALL: u32 = 2147483647u32 // Every kind of program.
+priv const WHOLE: u32 = 4294967295u32
+
+pub struct Trouble { why: str }
+
+/// Where a program gets its window's pictures from.
+pub struct Gpu {
+    pub pad: app.raw.Pad
+    pub inst: u64 = 0u64
+    pub phys: u64 = 0u64
+    pub dev: u64 = 0u64
+    pub queue: u64 = 0u64
+    pub name: str = ""
+    pub surface: u64 = 0u64
+    pub rays: bool = false
+    pub period: f32 = 1.0
+    scratch_align: u64 = 1u64
+    calls: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    pool: u64 = 0u64
+    pub layout: u64 = 0u64
+    set: u64 = 0u64
+    samplers: [u64; 3] = [0u64, 0u64, 0u64]
+    kinds: Vec<app.vk.MemoryType> = []
+    blocks: Vec<Block> = []
+    next_texture: u32 = 0u32
+    next_store: u32 = 0u32
+    graves: Vec<Grave> = []
+    pub clock: u64 = 0u64
+}
+priv struct Block { mem: u64, size: u64, kind: u32, image: bool, map: u64, free: Vec<Span> }
+@derive(Copy) priv struct Span { at: u64, size: u64 }
+@derive(Copy) pub struct Spot { block: u64 = 0u64, at: u64 = 0u64, size: u64 = 0u64 }
+@derive(Copy) priv enum Kind { Buffer, Image, View, Accel }
+@derive(Copy) priv struct Grave { time: u64, kind: Kind, raw: u64, spot: Spot }
+@derive(Copy, Eq) pub enum Home { Card, Upload, Readback }
+
+/// `at` is its address for programs, `map` its address for us or 0.
+@derive(Copy) pub struct Buffer { pub raw: u64 = 0u64, spot: Spot = Spot {}, pub at: u64 = 0u64, pub map: u64 = 0u64, pub size: u64 = 0u64 }
+/// A picture. `tex` is its place among the textures and `store` its place among the pictures programs write.
+@derive(Copy) pub struct Image {
+    pub raw: u64 = 0u64
+    pub face: u64 = 0u64
+    top: u64 = 0u64
+    spot: Spot = Spot {}
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+    pub tex: u32 = 0u32
+    pub store: u32 = 0u32
+    pub mips: u32 = 1u32
+    pub layers: u32 = 1u32
+}
+@derive(Copy, Eq) pub enum Filter { Repeat, Clamp, Nearest }
+/// Where a picture goes in the tables. Pictures made again at another size keep their places.
+@derive(Copy) pub struct Slot { pub tex: u32 = 0u32, pub store: u32 = 0u32 }
+@derive(Copy) pub struct Accel { pub raw: u64 = 0u64, pub at: u64 = 0u64, body: Buffer = Buffer {}, scratch: Buffer = Buffer {}, built: bool = false }
+
+pub layer Card = { app.vk.Vk, app.vk.VkMore, app.raw.C }
+
+priv fn good(r: i32, what: str) -> () fails { Trouble } {
+    if r != app.vk.SUCCESS {
+        fail Trouble { why: "$what ($r)" }
+    }
+}
+priv fn bit(on: bool) -> u32 { if on { 1u32 } else { 0u32 } }
+
+/// Opens Vulkan. `extensions` are what the window system asks for.
+pub fn open(extensions: [str], check: bool) -> Gpu needs { Card, std.Unsafe } fails { Trouble } {
+    let g = Gpu { pad: app.raw.Pad.new() }
+    let names: Vec<u64> = []
+    for e in extensions {
+        names.push(g.pad.text(e))
+    }
+    let layers: Vec<u64> = []
+    if check {
+        layers.push(g.pad.text("VK_LAYER_KHRONOS_validation"))
+    }
+    let title = g.pad.text("DASP")
+    let about = g.pad.put(app.vk.ApplicationInfo { p_application_name: title, api_version: 4206592u32 })
+    let info = app.vk.InstanceCreateInfo {
+        p_application_info: about
+        enabled_layer_count: layers.len().to_u32()
+        pp_enabled_layer_names: g.pad.list(layers)
+        enabled_extension_count: names.len().to_u32()
+        pp_enabled_extension_names: g.pad.list(names)
+    }
+    let out = g.pad.room(8u64)
+    good(app.vk.Vk.create_instance(g.pad.put(info), 0u64, out), "Vulkan could not start. Update your graphics driver.")?
+    g.inst = app.raw.read<u64>(out)
+    g
+}
+
+priv fn extensions_of(mut g: Gpu, p: u64) -> Vec<str> needs { Card, std.Unsafe } {
+    let n = g.pad.room(4u64)
+    let _ = app.vk.Vk.enumerate_device_extension_properties(p, 0u64, n, 0u64)
+    let count = app.raw.read<u32>(n).to_u64()
+    let list = g.pad.room(count * 260u64)
+    let _ = app.vk.Vk.enumerate_device_extension_properties(p, 0u64, n, list)
+    let out: Vec<str> = []
+    for i in 0u64..count {
+        out.push(app.raw.read_text(list + i * 260u64, 256u64))
+    }
+    out
+}
+
+/// Takes the best card that can show the window: a separate one first, then one that traces rays. `surface` is 0 when
+/// only pictures are made. `no_rays` leaves ray tracing off even if the card has it.
+pub fn Gpu.start(mut g: Gpu, surface: u64, no_rays: bool) -> () needs { Card, std.Unsafe } fails { Trouble } {
+    g.surface = surface
+    let n = g.pad.room(4u64)
+    good(app.vk.Vk.enumerate_physical_devices(g.inst, n, 0u64), "Vulkan found no graphics card")?
+    let count = app.raw.read<u32>(n).to_u64()
+    let list = g.pad.room(count * 8u64)
+    let _ = app.vk.Vk.enumerate_physical_devices(g.inst, n, list)
+    let best = -1i32
+    let family = 0u32
+    for p in app.raw.read_list<u64>(list, count) {
+        g.pad.clear()
+        // The start of VkPhysicalDeviceProperties: three versions, the device, its type, its name.
+        let props = g.pad.room(2048u64)
+        app.vk.Vk.get_physical_device_properties(p, props)
+        if app.raw.read<u32>(props) < 4206592u32 {
+            continue
+        }
+        let has = extensions_of(mut g, p)
+        let rays = !no_rays && has.contains("VK_KHR_ray_query") && has.contains("VK_KHR_acceleration_structure")
+        let m = g.pad.room(4u64)
+        app.vk.Vk.get_physical_device_queue_family_properties(p, m, 0u64)
+        let families = app.raw.read<u32>(m)
+        let at = g.pad.room(families.to_u64() * 24u64)
+        app.vk.Vk.get_physical_device_queue_family_properties(p, m, at)
+        let found = WHOLE
+        for i in 0u32..families {
+            let q = app.raw.read<app.vk.QueueFamilyProperties>(at + i.to_u64() * 24u64)
+            let yes = g.pad.room(4u64)
+            if surface != 0u64 {
+                let _ = app.vk.Vk.get_physical_device_surface_support_khr(p, i, surface, yes)
+            }
+            if found == WHOLE && (q.queue_flags & 3u32) == 3u32 && (surface == 0u64 || app.raw.read<u32>(yes) != 0u32) {
+                found = i
+            }
+        }
+        if found == WHOLE {
+            continue
+        }
+        let score = (match app.raw.read<u32>(props + 16u64) {
+            2u32 => 100i32
+            1u32 => 50i32
+            _ => 0i32
+        }) + (if rays { 10i32 } else { 0i32 })
+        if score > best {
+            best = score
+            g.phys = p
+            g.rays = rays
+            g.name = app.raw.read_text(props + 20u64, 256u64)
+            family = found
+        }
+    }
+    if best < 0i32 {
+        fail Trouble { why: "No graphics card with Vulkan 1.3 was found. Update your graphics driver." }
+    }
+    g.pad.clear()
+    let wanted: Vec<u64> = []
+    if surface != 0u64 {
+        wanted.push(g.pad.text("VK_KHR_swapchain"))
+    }
+    if g.rays {
+        for e in ["VK_KHR_acceleration_structure", "VK_KHR_ray_query", "VK_KHR_deferred_host_operations"] {
+            wanted.push(g.pad.text(e))
+        }
+    }
+    let next = 0u64
+    if g.rays {
+        next = g.pad.put(app.vk.PhysicalDeviceRayQueryFeaturesKHR { ray_query: 1u32 })
+        next = g.pad.put(app.vk.PhysicalDeviceAccelerationStructureFeaturesKHR { p_next: next, acceleration_structure: 1u32, descriptor_binding_acceleration_structure_update_after_bind: 1u32 })
+    }
+    next = g.pad.put(app.vk.PhysicalDeviceVulkan13Features { p_next: next, dynamic_rendering: 1u32, synchronization2: 1u32, maintenance4: 1u32, shader_demote_to_helper_invocation: 1u32 })
+    next = g.pad.put(app.vk.PhysicalDeviceVulkan12Features {
+        p_next: next
+        buffer_device_address: 1u32
+        scalar_block_layout: 1u32
+        descriptor_indexing: 1u32
+        runtime_descriptor_array: 1u32
+        descriptor_binding_partially_bound: 1u32
+        descriptor_binding_sampled_image_update_after_bind: 1u32
+        descriptor_binding_storage_image_update_after_bind: 1u32
+        descriptor_binding_update_unused_while_pending: 1u32
+        shader_sampled_image_array_non_uniform_indexing: 1u32
+        timeline_semaphore: 1u32
+    })
+    let can_at = g.pad.room(256u64)
+    app.vk.Vk.get_physical_device_features(g.phys, can_at)
+    let can = app.raw.read<app.vk.PhysicalDeviceFeatures>(can_at)
+    let core = app.vk.PhysicalDeviceFeatures {
+        shader_int64: 1u32
+        sampler_anisotropy: can.sampler_anisotropy
+        independent_blend: 1u32
+        shader_storage_image_write_without_format: 1u32
+        shader_storage_image_read_without_format: 1u32
+        depth_bias_clamp: can.depth_bias_clamp
+    }
+    let one: f32 = 1.0
+    let queue = app.vk.DeviceQueueCreateInfo { queue_family_index: family, queue_count: 1u32, p_queue_priorities: g.pad.put(one) }
+    let info = app.vk.DeviceCreateInfo {
+        p_next: next
+        queue_create_info_count: 1u32
+        p_queue_create_infos: g.pad.put(queue)
+        enabled_extension_count: wanted.len().to_u32()
+        pp_enabled_extension_names: g.pad.list(wanted)
+        p_enabled_features: g.pad.put(core)
+    }
+    let out = g.pad.room(8u64)
+    good(app.vk.Vk.create_device(g.phys, g.pad.put(info), 0u64, out), "${g.name} could not be used")?
+    g.dev = app.raw.read<u64>(out)
+    app.vk.Vk.get_device_queue(g.dev, family, 0u32, out)
+    g.queue = app.raw.read<u64>(out)
+    let mem = g.pad.room(1024u64)
+    app.vk.Vk.get_physical_device_memory_properties(g.phys, mem)
+    g.kinds = app.raw.read_list<app.vk.MemoryType>(mem + 4u64, app.raw.read<u32>(mem).to_u64())
+
+    let sharp = can.sampler_anisotropy != 0u32
+    g.samplers = [g.sampler(1u32, 0u32, sharp)?, g.sampler(1u32, 2u32, false)?, g.sampler(0u32, 2u32, false)?]
+    g.tables(family)?
+    if g.rays {
+        let p = g.pad.put(app.vk.PhysicalDeviceAccelerationStructurePropertiesKHR {})
+        // VkPhysicalDeviceProperties2 is a type, a pointer, and the properties.
+        let all = g.pad.room(2048u64)
+        app.raw.write(all, [1000059001u64, p])
+        app.vk.Vk.get_physical_device_properties2(g.phys, all)
+        g.scratch_align = std.num.max(app.raw.read<app.vk.PhysicalDeviceAccelerationStructurePropertiesKHR>(p).min_acceleration_structure_scratch_offset_alignment.to_u64(), 1u64)
+        let names = ["vkCreateAccelerationStructureKHR", "vkDestroyAccelerationStructureKHR", "vkGetAccelerationStructureBuildSizesKHR", "vkGetAccelerationStructureDeviceAddressKHR", "vkCmdBuildAccelerationStructuresKHR"]
+        for i in 0u64..5u64 {
+            g.calls[i] = app.vk.Vk.get_device_proc_addr(g.dev, g.pad.text(names[i]))
+            assert g.calls[i] != 0u64
+        }
+    }
+    g.pad.clear()
+}
+
+priv fn Gpu.sampler(mut g: Gpu, filter: u32, wrap: u32, sharp: bool) -> u64 needs { Card, std.Unsafe } fails { Trouble } {
+    let info = app.vk.SamplerCreateInfo { mag_filter: filter, min_filter: filter, mipmap_mode: filter, address_mode_u: wrap, address_mode_v: wrap, address_mode_w: wrap, max_lod: 16.0, anisotropy_enable: bit(sharp), max_anisotropy: if sharp { 8.0 } else { 1.0 } }
+    let out = g.pad.room(8u64)
+    good(app.vk.Vk.create_sampler(g.dev, g.pad.put(info), 0u64, out), "sampler")?
+    app.raw.read<u64>(out)
+}
+
+/// One set for everything: textures, pictures that programs write, and the scene for rays.
+priv fn Gpu.tables(mut g: Gpu, family: u32) -> () needs { Card, std.Unsafe } fails { Trouble } {
+    let kinds = [app.vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, app.vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, app.vk.DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR]
+    let many = [TEXTURES, STORES, FRAMES.to_u32()]
+    let binds: Vec<app.vk.DescriptorSetLayoutBinding> = []
+    let flags: Vec<u32> = []
+    let sizes: Vec<app.vk.DescriptorPoolSize> = []
+    for i in 0u64..(if g.rays { 3u64 } else { 2u64 }) {
+        binds.push(app.vk.DescriptorSetLayoutBinding { binding: i.to_u32(), descriptor_type: kinds[i], descriptor_count: many[i], stage_flags: ALL })
+        flags.push(app.vk.DESCRIPTOR_BINDING_PARTIALLY_BOUND | app.vk.DESCRIPTOR_BINDING_UPDATE_AFTER_BIND | app.vk.DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING)
+        sizes.push(app.vk.DescriptorPoolSize { type_: kinds[i], descriptor_count: many[i] })
+    }
+    let n = binds.len().to_u32()
+    let fl = app.vk.DescriptorSetLayoutBindingFlagsCreateInfo { binding_count: n, p_binding_flags: g.pad.list(flags) }
+    let out = g.pad.room(8u64)
+    let sl = app.vk.DescriptorSetLayoutCreateInfo { p_next: g.pad.put(fl), flags: 2u32, binding_count: n, p_bindings: g.pad.list(binds) }
+    good(app.vk.Vk.create_descriptor_set_layout(g.dev, g.pad.put(sl), 0u64, out), "table layout")?
+    let layouts = g.pad.put(app.raw.read<u64>(out))
+    let dp = app.vk.DescriptorPoolCreateInfo { flags: 2u32, max_sets: 1u32, pool_size_count: n, p_pool_sizes: g.pad.list(sizes) }
+    good(app.vk.Vk.create_descriptor_pool(g.dev, g.pad.put(dp), 0u64, out), "tables")?
+    let ask = app.vk.DescriptorSetAllocateInfo { descriptor_pool: app.raw.read<u64>(out), descriptor_set_count: 1u32, p_set_layouts: layouts }
+    good(app.vk.Vk.allocate_descriptor_sets(g.dev, g.pad.put(ask), out), "tables")?
+    g.set = app.raw.read<u64>(out)
+    let pc = g.pad.put(app.vk.PushConstantRange { stage_flags: ALL, offset: 0u32, size: 128u32 })
+    let pl = app.vk.PipelineLayoutCreateInfo { set_layout_count: 1u32, p_set_layouts: layouts, push_constant_range_count: 1u32, p_push_constant_ranges: pc }
+    good(app.vk.Vk.create_pipeline_layout(g.dev, g.pad.put(pl), 0u64, out), "program layout")?
+    g.layout = app.raw.read<u64>(out)
+    good(app.vk.Vk.create_command_pool(g.dev, g.pad.put(app.vk.CommandPoolCreateInfo { flags: 2u32, queue_family_index: family }), 0u64, out), "commands")?
+    g.pool = app.raw.read<u64>(out)
+}
+
+/// A call that should not fail on a working card.
+priv fn sure(r: i32) {
+    if r != app.vk.SUCCESS {
+        dbg(r)
+    }
+    assert r == app.vk.SUCCESS
+}
+
+// --- Memory ---
+priv fn Gpu.kind(g: Gpu, bits: u32, home: Home) -> u32 {
+    let wishes = match home {
+        .Card => [1u32, 0u32]
+        .Upload => [7u32, 6u32]
+        .Readback => [14u32, 6u32]
+    }
+    for w in wishes {
+        for i in 0u64..g.kinds.len() {
+            if (bits >> i.to_u32() & 1u32) == 1u32 && (g.kinds[i].property_flags & w) == w {
+                return i.to_u32()
+            }
+        }
+    }
+    0u32
+}
+priv fn Gpu.take(mut g: Gpu, need: app.vk.MemoryRequirements, home: Home, image: bool) -> Spot needs { Card, std.Unsafe } {
+    let kind = g.kind(need.memory_type_bits, home)
+    for b in 0u64..g.blocks.len() {
+        if g.blocks[b].kind != kind || g.blocks[b].image != image || (home == .Card) != (g.blocks[b].map == 0u64) {
+            continue
+        }
+        for i in 0u64..g.blocks[b].free.len() {
+            let f: Span = g.blocks[b].free[i]
+            let at = (f.at + need.alignment - 1u64) / need.alignment * need.alignment
+            if at + need.size <= f.at + f.size {
+                // The gap before it and the rest behind it stay free.
+                let _ = g.blocks[b].free.swap_remove(i) ?? Span { at: 0u64, size: 0u64 }
+                if at > f.at {
+                    g.blocks[b].free.push(Span { at: f.at, size: at - f.at })
+                }
+                let end = at + need.size
+                if f.at + f.size > end {
+                    g.blocks[b].free.push(Span { at: end, size: f.at + f.size - end })
+                }
+                return Spot { block: b, at, size: need.size }
+            }
+        }
+    }
+    let size = std.num.max(need.size, if home == .Card { 67108864u64 } else { 16777216u64 })
+    let flags = g.pad.put(app.vk.MemoryAllocateFlagsInfo { flags: 2u32 })
+    let ask = app.vk.MemoryAllocateInfo { p_next: if image { 0u64 } else { flags }, allocation_size: size, memory_type_index: kind }
+    let out = g.pad.room(8u64)
+    sure(app.vk.Vk.allocate_memory(g.dev, g.pad.put(ask), 0u64, out))
+    let mem = app.raw.read<u64>(out)
+    let map = 0u64
+    if home != .Card {
+        sure(app.vk.Vk.map_memory(g.dev, mem, 0u64, size, 0u32, out))
+        map = app.raw.read<u64>(out)
+    }
+    g.blocks.push(Block { mem, size, kind, image, map, free: [Span { at: 0u64, size }] })
+    g.take(need, home, image)
+}
+priv fn Gpu.give(mut g: Gpu, s: Spot) {
+    let b = s.block
+    let (at, end) = (s.at, s.at + s.size)
+    let i = 0u64
+    // Free neighbours grow together.
+    while i < g.blocks[b].free.len() {
+        let f: Span = g.blocks[b].free[i]
+        if f.at + f.size == at || f.at == end {
+            at = std.num.min(at, f.at)
+            end = std.num.max(end, f.at + f.size)
+            let _ = g.blocks[b].free.swap_remove(i) ?? Span { at: 0u64, size: 0u64 }
+        } else {
+            i += 1u64
+        }
+    }
+    g.blocks[b].free.push(Span { at, size: end - at })
+}
+
+pub fn Gpu.buffer(mut g: Gpu, bytes: u64, usage: u32, home: Home) -> Buffer needs { Card, std.Unsafe } {
+    let size = std.num.max(bytes, 16u64)
+    let all = usage | app.vk.BUFFER_USAGE_SHADER_DEVICE_ADDRESS | app.vk.BUFFER_USAGE_STORAGE_BUFFER | app.vk.BUFFER_USAGE_TRANSFER_DST
+    let keep = g.pad.at
+    let out = g.pad.room(64u64)
+    sure(app.vk.Vk.create_buffer(g.dev, g.pad.put(app.vk.BufferCreateInfo { size, usage: all }), 0u64, out))
+    let raw = app.raw.read<u64>(out)
+    app.vk.Vk.get_buffer_memory_requirements(g.dev, raw, out)
+    let spot = g.take(app.raw.read<app.vk.MemoryRequirements>(out), home, false)
+    sure(app.vk.Vk.bind_buffer_memory(g.dev, raw, g.blocks[spot.block].mem, spot.at))
+    let at = app.vk.Vk.get_buffer_device_address(g.dev, g.pad.put(app.vk.BufferDeviceAddressInfo { buffer: raw }))
+    g.pad.at = keep
+    let map = g.blocks[spot.block].map
+    Buffer { raw, spot, at, map: if map == 0u64 { 0u64 } else { map + spot.at }, size }
+}
+pub fn Gpu.geometry_usage(g: Gpu) -> u32 {
+    app.vk.BUFFER_USAGE_INDEX_BUFFER | (if g.rays { app.vk.BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR } else { 0u32 })
+}
+pub fn Buffer.write<T: std.Copy>(b: Buffer, offset: u64, data: [T]) needs { Card, std.Unsafe } {
+    assert b.map != 0u64 && offset + data.len() * std.mem.size_of<T>() <= b.size
+    app.raw.write(b.map + offset, data)
+}
+pub fn Buffer.write_f32(b: Buffer, offset: u64, data: [f32]) needs { Card, std.Unsafe } {
+    let n = data.len() * 4u64
+    assert b.map != 0u64 && offset + n <= b.size
+    if n > 0u64 {
+        let _ = app.raw.C.put_f32(b.map + offset, data, n)
+    }
+}
+pub fn Buffer.write_bytes(b: Buffer, offset: u64, data: [u8]) needs { Card, std.Unsafe } {
+    assert b.map != 0u64 && offset + data.len() <= b.size
+    if data.len() > 0u64 {
+        let _ = app.raw.C.put_u8(b.map + offset, data, data.len())
+    }
+}
+pub fn Buffer.bytes(b: Buffer, n: u64) -> Vec<u8> needs { Card, std.Unsafe } {
+    assert b.map != 0u64 && n <= b.size
+    let out = Vec.filled<u8>(n, 0u8)
+    let _ = app.raw.C.get_u8(mut out, b.map, n)
+    out
+}
+/// Data that stays as it is, in the card's own memory.
+pub fn Gpu.fixed<T: std.Copy>(mut g: Gpu, data: [T]) -> Buffer needs { Card, std.Unsafe } {
+    let size = data.len() * std.mem.size_of<T>()
+    let usage = g.geometry_usage()
+    let out = g.buffer(size, usage, .Card)
+    if size > 0u64 {
+        let up = g.buffer(size, app.vk.BUFFER_USAGE_TRANSFER_SRC, .Upload)
+        up.write(0u64, data)
+        let c = g.begin_now()
+        app.vk.Vk.cmd_copy_buffer(c, up.raw, out.raw, 1u32, g.pad.put(app.vk.BufferCopy { src_offset: 0u64, dst_offset: 0u64, size }))
+        g.end_now(c)
+        g.free(up)
+    }
+    out
+}
+/// Commands that `end_now` runs and waits for.
+pub fn Gpu.begin_now(mut g: Gpu) -> u64 needs { Card, std.Unsafe } {
+    let c = g.commands()
+    g.record(c)
+    c
+}
+pub fn Gpu.commands(mut g: Gpu) -> u64 needs { Card, std.Unsafe } {
+    let out = g.pad.room(8u64)
+    sure(app.vk.Vk.allocate_command_buffers(g.dev, g.pad.put(app.vk.CommandBufferAllocateInfo { command_pool: g.pool, command_buffer_count: 1u32 }), out))
+    app.raw.read<u64>(out)
+}
+pub fn Gpu.record(mut g: Gpu, c: u64) needs { Card, std.Unsafe } {
+    sure(app.vk.Vk.begin_command_buffer(c, g.pad.put(app.vk.CommandBufferBeginInfo { flags: 1u32 })))
+}
+pub fn Gpu.end_now(mut g: Gpu, c: u64) needs { Card, std.Unsafe } {
+    let fence = g.fence(false)
+    g.submit(c, 0u64, 0u64, fence)
+    g.wait(fence)
+    app.vk.Vk.destroy_fence(g.dev, fence, 0u64)
+    app.vk.Vk.free_command_buffers(g.dev, g.pool, 1u32, g.pad.put(c))
+    g.pad.clear()
+}
+/// Ends the commands and hands them to the card, which waits for `wait` and raises `done`, if there are any.
+pub fn Gpu.submit(mut g: Gpu, c: u64, wait: u64, done: u64, fence: u64) needs { Card, std.Unsafe } {
+    sure(app.vk.Vk.end_command_buffer(c))
+    let info = app.vk.SubmitInfo {
+        command_buffer_count: 1u32
+        p_command_buffers: g.pad.put(c)
+        wait_semaphore_count: bit(wait != 0u64)
+        p_wait_semaphores: g.pad.put(wait)
+        p_wait_dst_stage_mask: g.pad.put(65536u32)
+        signal_semaphore_count: bit(done != 0u64)
+        p_signal_semaphores: g.pad.put(done)
+    }
+    sure(app.vk.Vk.queue_submit(g.queue, 1u32, g.pad.put(info), fence))
+}
+pub fn Gpu.fence(mut g: Gpu, raised: bool) -> u64 needs { Card, std.Unsafe } {
+    let out = g.pad.room(8u64)
+    sure(app.vk.Vk.create_fence(g.dev, g.pad.put(app.vk.FenceCreateInfo { flags: bit(raised) }), 0u64, out))
+    app.raw.read<u64>(out)
+}
+pub fn Gpu.wait(mut g: Gpu, fence: u64) needs { Card, std.Unsafe } {
+    sure(app.vk.Vk.wait_for_fences(g.dev, 1u32, g.pad.put(fence), 1u32, std.u64.MAX))
+}
+pub fn Gpu.lower(mut g: Gpu, fence: u64) needs { Card, std.Unsafe } {
+    sure(app.vk.Vk.reset_fences(g.dev, 1u32, g.pad.put(fence)))
+}
+pub fn Gpu.semaphore(mut g: Gpu) -> u64 needs { Card, std.Unsafe } {
+    let out = g.pad.room(8u64)
+    sure(app.vk.Vk.create_semaphore(g.dev, g.pad.put(app.vk.SemaphoreCreateInfo {}), 0u64, out))
+    app.raw.read<u64>(out)
+}
+pub fn Gpu.idle(g: Gpu) needs { Card, std.Unsafe } { let _ = app.vk.Vk.device_wait_idle(g.dev) }
+
+/// Things are let go of once no frame can be using them.
+pub fn Gpu.free(mut g: Gpu, b: Buffer) {
+    if b.raw != 0u64 {
+        g.graves.push(Grave { time: g.clock, kind: .Buffer, raw: b.raw, spot: b.spot })
+    }
+}
+pub fn Gpu.free_image(mut g: Gpu, i: Image) {
+    if i.raw == 0u64 {
+        return
+    }
+    g.graves.push(Grave { time: g.clock, kind: .View, raw: i.face, spot: Spot {} })
+    if i.top != 0u64 {
+        g.graves.push(Grave { time: g.clock, kind: .View, raw: i.top, spot: Spot {} })
+    }
+    g.graves.push(Grave { time: g.clock, kind: .Image, raw: i.raw, spot: i.spot })
+}
+pub fn Gpu.free_accel(mut g: Gpu, a: Accel) {
+    if a.raw != 0u64 {
+        g.graves.push(Grave { time: g.clock, kind: .Accel, raw: a.raw, spot: Spot {} })
+        g.free(a.body)
+        g.free(a.scratch)
+    }
+}
+/// Frees what no frame in flight can still be using. Call once a frame.
+pub fn Gpu.sweep(mut g: Gpu, all: bool) needs { Card, std.Unsafe } {
+    let old = std.mem.take(mut g.graves)
+    for x in old {
+        if !all && x.time + FRAMES + 1u64 >= g.clock {
+            g.graves.push(x)
+            continue
+        }
+        match x.kind {
+            .Buffer => { app.vk.Vk.destroy_buffer(g.dev, x.raw, 0u64); g.give(x.spot) }
+            .Image => { app.vk.Vk.destroy_image(g.dev, x.raw, 0u64); g.give(x.spot) }
+            .View => app.vk.Vk.destroy_image_view(g.dev, x.raw, 0u64)
+            .Accel => app.vk.VkMore.destroy_acceleration_structure_khr(g.calls[1], g.dev, x.raw, 0u64)
+        }
+    }
+}
+
+// --- Pictures ---
+pub fn Gpu.slot(mut g: Gpu) -> Slot {
+    g.next_texture += 1u32
+    g.next_store += 1u32
+    assert g.next_texture < TEXTURES && g.next_store < STORES
+    Slot { tex: g.next_texture, store: g.next_store }
+}
+/// A picture to draw or write into.
+pub fn Gpu.target(mut g: Gpu, w: u32, h: u32, format: u32, slot: Slot, filter: Filter) -> Image needs { Card, std.Unsafe } {
+    g.image(w, h, format, 1u32, 1u32, slot, filter, true)
+}
+priv fn Gpu.face_of(mut g: Gpu, raw: u64, format: u32, aspect: u32, mips: u32, layers: u32) -> u64 needs { Card, std.Unsafe } {
+    let range = app.vk.ImageSubresourceRange { aspect_mask: aspect, level_count: mips, layer_count: layers }
+    let out = g.pad.room(8u64)
+    sure(app.vk.Vk.create_image_view(g.dev, g.pad.put(app.vk.ImageViewCreateInfo { image: raw, view_type: if layers > 1u32 { 5u32 } else { 1u32 }, format, subresource_range: range }), 0u64, out))
+    app.raw.read<u64>(out)
+}
+pub fn Gpu.image(mut g: Gpu, width: u32, height: u32, format: u32, mips: u32, layers: u32, slot: Slot, filter: Filter, written: bool) -> Image needs { Card, std.Unsafe } {
+    let depth = format == app.vk.FORMAT_D32_SFLOAT
+    let usage = app.vk.IMAGE_USAGE_SAMPLED | app.vk.IMAGE_USAGE_TRANSFER_DST | app.vk.IMAGE_USAGE_TRANSFER_SRC
+    if depth {
+        usage |= app.vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT
+    } else if written {
+        usage |= app.vk.IMAGE_USAGE_COLOR_ATTACHMENT | app.vk.IMAGE_USAGE_STORAGE
+    }
+    let (w, h) = (std.num.max(width, 1u32), std.num.max(height, 1u32))
+    let out = g.pad.room(64u64)
+    sure(app.vk.Vk.create_image(g.dev, g.pad.put(app.vk.ImageCreateInfo { image_type: 1u32, format, extent: app.vk.Extent3D { width: w, height: h, depth: 1u32 }, mip_levels: mips, array_layers: layers, samples: 1u32, usage }), 0u64, out))
+    let raw = app.raw.read<u64>(out)
+    app.vk.Vk.get_image_memory_requirements(g.dev, raw, out)
+    let spot = g.take(app.raw.read<app.vk.MemoryRequirements>(out), .Card, true)
+    sure(app.vk.Vk.bind_image_memory(g.dev, raw, g.blocks[spot.block].mem, spot.at))
+    let aspect = if depth { app.vk.IMAGE_ASPECT_DEPTH } else { app.vk.IMAGE_ASPECT_COLOR }
+    let face = g.face_of(raw, format, aspect, mips, layers)
+    let sampler = g.samplers[match filter { .Repeat => 0u64, .Clamp => 1u64, .Nearest => 2u64 }]
+    g.enter(0u32, slot.tex, app.vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, app.vk.DescriptorImageInfo { sampler, image_view: face, image_layout: app.vk.IMAGE_LAYOUT_GENERAL })
+    let top = 0u64
+    if written && !depth && slot.store > 0u32 {
+        top = g.face_of(raw, format, aspect, 1u32, layers)
+        g.enter(1u32, slot.store, app.vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, app.vk.DescriptorImageInfo { image_view: top, image_layout: app.vk.IMAGE_LAYOUT_GENERAL })
+    }
+    // Pictures stay in the general layout all their life. Cards of today lose next to nothing by it.
+    let c = g.begin_now()
+    g.relayout(c, raw, aspect, 0u32, app.vk.IMAGE_LAYOUT_GENERAL)
+    g.end_now(c)
+    Image { raw, face, top, spot, w, h, tex: slot.tex, store: slot.store, mips, layers }
+}
+priv fn Gpu.enter(mut g: Gpu, binding: u32, place: u32, kind: u32, info: app.vk.DescriptorImageInfo) needs { Card, std.Unsafe } {
+    let w = app.vk.WriteDescriptorSet { dst_set: g.set, dst_binding: binding, dst_array_element: place, descriptor_count: 1u32, descriptor_type: kind, p_image_info: g.pad.put(info) }
+    app.vk.Vk.update_descriptor_sets(g.dev, 1u32, g.pad.put(w), 0u32, 0u64)
+}
+/// A texture from pixels, with smaller copies for the distance.
+pub fn Gpu.texture(mut g: Gpu, w: u32, h: u32, format: u32, data: [u8], filter: Filter, mipped: bool) -> Image needs { Card, std.Unsafe } {
+    let mips = 1u32
+    if mipped {
+        while (std.num.max(w, h) >> mips) > 0u32 {
+            mips += 1u32
+        }
+    }
+    g.next_texture += 1u32
+    assert g.next_texture < TEXTURES
+    let slot = Slot { tex: g.next_texture, store: 0u32 }
+    let im = g.image(w, h, format, mips, 1u32, slot, filter, false)
+    g.fill(im, data)
+    im
+}
+pub fn Gpu.fill(mut g: Gpu, im: Image, data: [u8]) needs { Card, std.Unsafe } {
+    let up = g.buffer(data.len(), app.vk.BUFFER_USAGE_TRANSFER_SRC, .Upload)
+    up.write_bytes(0u64, data)
+    let c = g.begin_now()
+    app.vk.Vk.cmd_copy_buffer_to_image(c, up.raw, im.raw, app.vk.IMAGE_LAYOUT_GENERAL, 1u32, g.pad.put(whole(im)))
+    g.barrier(c)
+    g.mipmap(c, im)
+    g.end_now(c)
+    g.free(up)
+}
+/// All of a picture's largest copy.
+pub fn whole(im: Image) -> app.vk.BufferImageCopy {
+    app.vk.BufferImageCopy { image_subresource: app.vk.ImageSubresourceLayers { aspect_mask: app.vk.IMAGE_ASPECT_COLOR, layer_count: 1u32 }, image_extent: app.vk.Extent3D { width: im.w, height: im.h, depth: 1u32 } }
+}
+pub fn Gpu.mipmap(mut g: Gpu, c: u64, im: Image) needs { Card, std.Unsafe } {
+    let (w, h) = (im.w.to_i32(), im.h.to_i32())
+    for m in 1u32..im.mips {
+        let (nw, nh) = (std.num.max(w / 2i32, 1i32), std.num.max(h / 2i32, 1i32))
+        let sub = app.vk.ImageSubresourceLayers { aspect_mask: app.vk.IMAGE_ASPECT_COLOR, mip_level: m - 1u32, layer_count: im.layers }
+        let blit = app.vk.ImageBlit {
+            src_subresource: sub
+            src_offsets: [app.vk.Offset3D {}, app.vk.Offset3D { x: w, y: h, z: 1i32 }]
+            dst_subresource: app.vk.ImageSubresourceLayers { mip_level: m, ..sub }
+            dst_offsets: [app.vk.Offset3D {}, app.vk.Offset3D { x: nw, y: nh, z: 1i32 }]
+        }
+        app.vk.Vk.cmd_blit_image(c, im.raw, app.vk.IMAGE_LAYOUT_GENERAL, im.raw, app.vk.IMAGE_LAYOUT_GENERAL, 1u32, g.pad.put(blit), 1u32)
+        g.barrier(c)
+        w = nw
+        h = nh
+    }
+}
+pub fn Gpu.relayout(mut g: Gpu, c: u64, image: u64, aspect: u32, from_layout: u32, to_layout: u32) needs { Card, std.Unsafe } {
+    let b = app.vk.ImageMemoryBarrier2 {
+        src_stage_mask: 65536u64, src_access_mask: 65536u64, dst_stage_mask: 65536u64, dst_access_mask: 98304u64
+        old_layout: from_layout, new_layout: to_layout, image
+        subresource_range: app.vk.ImageSubresourceRange { aspect_mask: aspect, level_count: WHOLE, layer_count: WHOLE }
+    }
+    app.vk.Vk.cmd_pipeline_barrier2(c, g.pad.put(app.vk.DependencyInfo { image_memory_barrier_count: 1u32, p_image_memory_barriers: g.pad.put(b) }))
+}
+/// Everything before is finished, and seen by everything after.
+pub fn Gpu.barrier(mut g: Gpu, c: u64) needs { Card, std.Unsafe } {
+    let b = app.vk.MemoryBarrier2 { src_stage_mask: 65536u64, src_access_mask: 65536u64, dst_stage_mask: 65536u64, dst_access_mask: 98304u64 }
+    app.vk.Vk.cmd_pipeline_barrier2(c, g.pad.put(app.vk.DependencyInfo { memory_barrier_count: 1u32, p_memory_barriers: g.pad.put(b) }))
+}
+
+// --- Programs ---
+priv fn Gpu.module(mut g: Gpu, code: [u8]) -> u64 needs { Card, std.Unsafe } {
+    // Too large for the pad.
+    let at = app.raw.C.alloc(code.len() + 4u64)
+    let _ = app.raw.C.put_u8(at, code, code.len())
+    let out = g.pad.room(8u64)
+    sure(app.vk.Vk.create_shader_module(g.dev, g.pad.put(app.vk.ShaderModuleCreateInfo { code_size: code.len(), p_code: at }), 0u64, out))
+    app.raw.C.release(at)
+    app.raw.read<u64>(out)
+}
+priv fn Gpu.stage(mut g: Gpu, kind: u32, module: u64, mode: u32) -> app.vk.PipelineShaderStageCreateInfo needs { Card, std.Unsafe } {
+    let map = g.pad.put(app.vk.SpecializationMapEntry { constant_id: 0u32, offset: 0u32, size: 4u64 })
+    let spec = g.pad.put(app.vk.SpecializationInfo { map_entry_count: 1u32, p_map_entries: map, data_size: 4u64, p_data: g.pad.put(mode) })
+    app.vk.PipelineShaderStageCreateInfo { stage: kind, module, p_name: g.pad.text("main"), p_specialization_info: spec }
+}
+/// A program that writes pictures. `mode` is its constant 0.
+pub fn Gpu.compute(mut g: Gpu, code: [u8], mode: u32) -> u64 needs { Card, std.Unsafe } {
+    let m = g.module(code)
+    let stage = g.stage(32u32, m, mode)
+    let out = g.pad.room(8u64)
+    sure(app.vk.Vk.create_compute_pipelines(g.dev, 0u64, 1u32, g.pad.put(app.vk.ComputePipelineCreateInfo { stage, layout: g.layout }), 0u64, out))
+    app.vk.Vk.destroy_shader_module(g.dev, m, 0u64)
+    let p = app.raw.read<u64>(out)
+    g.pad.clear()
+    p
+}
+/// A program that draws. Without `fs` it only leaves depth.
+pub fn Gpu.draw(mut g: Gpu, vs: [u8], fs: [u8], colors: [u32], depth: bool, strip: bool, blend: bool, mode: u32) -> u64 needs { Card, std.Unsafe } {
+    let v = g.module(vs)
+    let stages = [g.stage(1u32, v, mode)].to_vec()
+    let f = 0u64
+    if fs.len() > 0u64 {
+        f = g.module(fs)
+        stages.push(g.stage(16u32, f, mode))
+    }
+    let att: Vec<app.vk.PipelineColorBlendAttachmentState> = []
+    for _ in colors {
+        att.push(app.vk.PipelineColorBlendAttachmentState { color_write_mask: 15u32, blend_enable: bit(blend), src_color_blend_factor: 1u32, dst_color_blend_factor: 7u32, src_alpha_blend_factor: 1u32, dst_alpha_blend_factor: 7u32 })
+    }
+    let n = colors.len().to_u32()
+    let rend = app.vk.PipelineRenderingCreateInfo { color_attachment_count: n, p_color_attachment_formats: g.pad.list(colors), depth_attachment_format: if depth { app.vk.FORMAT_D32_SFLOAT } else { 0u32 } }
+    let info = app.vk.GraphicsPipelineCreateInfo {
+        p_next: g.pad.put(rend)
+        stage_count: stages.len().to_u32()
+        p_stages: g.pad.list(stages)
+        p_vertex_input_state: g.pad.put(app.vk.PipelineVertexInputStateCreateInfo {})
+        p_input_assembly_state: g.pad.put(app.vk.PipelineInputAssemblyStateCreateInfo { topology: if strip { 4u32 } else { 3u32 } })
+        p_viewport_state: g.pad.put(app.vk.PipelineViewportStateCreateInfo { viewport_count: 1u32, scissor_count: 1u32 })
+        p_rasterization_state: g.pad.put(app.vk.PipelineRasterizationStateCreateInfo { line_width: 1.0, depth_bias_enable: bit(depth && n == 0u32), depth_bias_constant_factor: 1.5, depth_bias_slope_factor: 2.0 })
+        p_multisample_state: g.pad.put(app.vk.PipelineMultisampleStateCreateInfo { rasterization_samples: 1u32 })
+        p_depth_stencil_state: g.pad.put(app.vk.PipelineDepthStencilStateCreateInfo { depth_test_enable: bit(depth), depth_write_enable: bit(depth), depth_compare_op: 3u32 })
+        p_color_blend_state: g.pad.put(app.vk.PipelineColorBlendStateCreateInfo { attachment_count: n, p_attachments: g.pad.list(att) })
+        p_dynamic_state: g.pad.put(app.vk.PipelineDynamicStateCreateInfo { dynamic_state_count: 2u32, p_dynamic_states: g.pad.list([0u32, 1u32]) })
+        layout: g.layout
+    }
+    let out = g.pad.room(8u64)
+    sure(app.vk.Vk.create_graphics_pipelines(g.dev, 0u64, 1u32, g.pad.put(info), 0u64, out))
+    app.vk.Vk.destroy_shader_module(g.dev, v, 0u64)
+    if f != 0u64 {
+        app.vk.Vk.destroy_shader_module(g.dev, f, 0u64)
+    }
+    let p = app.raw.read<u64>(out)
+    g.pad.clear()
+    p
+}
+pub fn Gpu.push<T: std.Copy>(mut g: Gpu, c: u64, data: T) needs { Card, std.Unsafe } {
+    app.vk.Vk.cmd_push_constants(c, g.layout, ALL, 0u32, std.mem.size_of<T>().to_u32(), g.pad.put(data))
+}
+pub fn Gpu.bind(mut g: Gpu, c: u64) needs { Card, std.Unsafe } {
+    let sets = g.pad.put(g.set)
+    for p in [0u32, 1u32] {
+        app.vk.Vk.cmd_bind_descriptor_sets(c, p, g.layout, 0u32, 1u32, sets, 0u32, 0u64)
+    }
+}
+pub fn Gpu.dispatch<T: std.Copy>(mut g: Gpu, c: u64, p: u64, data: T, x: u32, y: u32, z: u32) needs { Card, std.Unsafe } {
+    app.vk.Vk.cmd_bind_pipeline(c, 1u32, p)
+    g.push(c, data)
+    app.vk.Vk.cmd_dispatch(c, x, y, z)
+}
+/// Starts drawing into pictures, which are cleared to nothing first. `depth` may be 0.
+pub fn Gpu.begin(mut g: Gpu, c: u64, colors: [u64], depth: u64, w: u32, h: u32) needs { Card, std.Unsafe } {
+    let att: Vec<app.vk.RenderingAttachmentInfo> = []
+    for v in colors {
+        att.push(app.vk.RenderingAttachmentInfo { image_view: v, image_layout: app.vk.IMAGE_LAYOUT_GENERAL, load_op: 1u32, store_op: 0u32 })
+    }
+    let d = app.vk.RenderingAttachmentInfo { image_view: depth, image_layout: app.vk.IMAGE_LAYOUT_GENERAL, load_op: 1u32, store_op: 0u32, clear_value: [1.0, 0.0, 0.0, 0.0] }
+    let area = app.vk.Rect2D { extent: app.vk.Extent2D { width: w, height: h } }
+    let info = app.vk.RenderingInfo { render_area: area, layer_count: 1u32, color_attachment_count: att.len().to_u32(), p_color_attachments: g.pad.list(att), p_depth_attachment: if depth == 0u64 { 0u64 } else { g.pad.put(d) } }
+    app.vk.Vk.cmd_begin_rendering(c, g.pad.put(info))
+    // Up is up, as on paper.
+    app.vk.Vk.cmd_set_viewport(c, 0u32, 1u32, g.pad.put(app.vk.Viewport { x: 0.0, y: h.to_f32(), width: w.to_f32(), height: -h.to_f32(), min_depth: 0.0, max_depth: 1.0 }))
+    app.vk.Vk.cmd_set_scissor(c, 0u32, 1u32, g.pad.put(area))
+}
+
+// --- Ray structures ---
+priv fn Gpu.accel(mut g: Gpu, kind: u32, size: app.vk.AccelerationStructureBuildSizesInfoKHR) -> Accel needs { Card, std.Unsafe } {
+    let body = g.buffer(size.acceleration_structure_size, app.vk.BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_KHR, .Card)
+    let scratch = g.buffer(std.num.max(size.build_scratch_size, size.update_scratch_size) + g.scratch_align, 0u32, .Card)
+    let out = g.pad.room(8u64)
+    sure(app.vk.VkMore.create_acceleration_structure_khr(g.calls[0], g.dev, g.pad.put(app.vk.AccelerationStructureCreateInfoKHR { buffer: body.raw, size: size.acceleration_structure_size, type_: kind }), 0u64, out))
+    let raw = app.raw.read<u64>(out)
+    let at = app.vk.VkMore.get_acceleration_structure_device_address_khr(g.calls[3], g.dev, g.pad.put(app.vk.AccelerationStructureDeviceAddressInfoKHR { acceleration_structure: raw }))
+    Accel { raw, at, body, scratch }
+}
+priv fn Gpu.build(mut g: Gpu, c: u64, mut a: Accel, info: app.vk.AccelerationStructureBuildGeometryInfoKHR, count: u32, most: u32, update: bool) needs { Card, std.Unsafe } {
+    if a.raw == 0u64 {
+        let size = g.pad.put(app.vk.AccelerationStructureBuildSizesInfoKHR {})
+        app.vk.VkMore.get_acceleration_structure_build_sizes_khr(g.calls[2], g.dev, 1u32, g.pad.put(info), g.pad.put(most), size)
+        a = g.accel(info.type_, app.raw.read<app.vk.AccelerationStructureBuildSizesInfoKHR>(size))
+    }
+    let again = update && a.built
+    a.built = true
+    let full = app.vk.AccelerationStructureBuildGeometryInfoKHR {
+        mode: bit(again)
+        src_acceleration_structure: if again { a.raw } else { 0u64 }
+        dst_acceleration_structure: a.raw
+        scratch_data: (a.scratch.at + g.scratch_align - 1u64) / g.scratch_align * g.scratch_align
+        ..info
+    }
+    let range = g.pad.put(app.vk.AccelerationStructureBuildRangeInfoKHR { primitive_count: count })
+    app.vk.VkMore.cmd_build_acceleration_structures_khr(g.calls[4], c, 1u32, g.pad.put(full), g.pad.put(range))
+}
+/// Builds the structure of one mesh, or adjusts it when only its points have moved.
+pub fn Gpu.mesh_accel(mut g: Gpu, c: u64, mut a: Accel, points: u64, count: u32, stride: u64, indices: u64, tris: u32, moving: bool) needs { Card, std.Unsafe } {
+    let data = app.vk.AccelerationStructureGeometryTrianglesDataKHR { vertex_format: app.vk.FORMAT_R32G32B32_SFLOAT, vertex_data: points, vertex_stride: stride, max_vertex: std.num.max(count, 1u32) - 1u32, index_type: 1u32, index_data: indices }
+    let geo = app.vk.AccelerationStructureGeometryKHR { geometry_type: 0u32, flags: 1u32, geometry: data }
+    let info = app.vk.AccelerationStructureBuildGeometryInfoKHR { type_: app.vk.ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, flags: if moving { 9u32 } else { 4u32 }, geometry_count: 1u32, p_geometries: g.pad.put(geo) }
+    g.build(c, mut a, info, tris, tris, true)
+}
+/// Builds the structure of the whole scene from `count` instances, and puts it at place `frame` for programs.
+pub fn Gpu.scene_accel(mut g: Gpu, c: u64, mut a: Accel, instances: u64, count: u32, most: u32, frame: u32) needs { Card, std.Unsafe } {
+    let first = a.raw == 0u64
+    // The data of instances lies over that of triangles: a type, nothing, whether these are pointers, and where they are.
+    let geo = app.vk.AccelerationStructureGeometryKHR { geometry_type: 2u32, geometry: app.vk.AccelerationStructureGeometryTrianglesDataKHR { s_type: 1000150004u32, vertex_format: 0u32, vertex_data: instances } }
+    let info = app.vk.AccelerationStructureBuildGeometryInfoKHR { type_: app.vk.ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, flags: 8u32, geometry_count: 1u32, p_geometries: g.pad.put(geo) }
+    g.build(c, mut a, info, count, most, false)
+    if first {
+        let w = app.vk.WriteDescriptorSetAccelerationStructureKHR { acceleration_structure_count: 1u32, p_acceleration_structures: g.pad.put(a.raw) }
+        let write = app.vk.WriteDescriptorSet { p_next: g.pad.put(w), dst_set: g.set, dst_binding: 2u32, dst_array_element: frame, descriptor_count: 1u32, descriptor_type: app.vk.DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR }
+        app.vk.Vk.update_descriptor_sets(g.dev, 1u32, g.pad.put(write), 0u32, 0u64)
+    }
+}
+
+/// The pictures of the window.
+pub struct Swap { pub raw: u64, pub format: u32, pub images: Vec<u64>, pub faces: Vec<u64>, pub w: u32, pub h: u32 }
+
+/// None when the window has no size now.
+pub fn Gpu.swap(mut g: Gpu, w: u32, h: u32, sync: bool, move old: Option<Swap>) -> Option<Swap> needs { Card, std.Unsafe } {
+    g.idle()
+    g.pad.clear()
+    let at = g.pad.room(128u64)
+    sure(app.vk.Vk.get_physical_device_surface_capabilities_khr(g.phys, g.surface, at))
+    let caps = app.raw.read<app.vk.SurfaceCapabilitiesKHR>(at)
+    let n = g.pad.room(4u64)
+    let _ = app.vk.Vk.get_physical_device_surface_formats_khr(g.phys, g.surface, n, 0u64)
+    let list = g.pad.room(app.raw.read<u32>(n).to_u64() * 8u64)
+    let _ = app.vk.Vk.get_physical_device_surface_formats_khr(g.phys, g.surface, n, list)
+    let formats = app.raw.read_list<app.vk.SurfaceFormatKHR>(list, app.raw.read<u32>(n).to_u64())
+    let f = formats[0]
+    for x in formats {
+        if x.format == app.vk.FORMAT_B8G8R8A8_UNORM || x.format == app.vk.FORMAT_R8G8B8A8_UNORM {
+            f = x
+            break
+        }
+    }
+    let _ = app.vk.Vk.get_physical_device_surface_present_modes_khr(g.phys, g.surface, n, 0u64)
+    let list2 = g.pad.room(app.raw.read<u32>(n).to_u64() * 4u64)
+    let _ = app.vk.Vk.get_physical_device_surface_present_modes_khr(g.phys, g.surface, n, list2)
+    let modes = app.raw.read_list<u32>(list2, app.raw.read<u32>(n).to_u64())
+    let mode = app.vk.PRESENT_MODE_FIFO_KHR
+    if !sync {
+        if modes.contains(app.vk.PRESENT_MODE_MAILBOX_KHR) {
+            mode = app.vk.PRESENT_MODE_MAILBOX_KHR
+        } else if modes.contains(app.vk.PRESENT_MODE_IMMEDIATE_KHR) {
+            mode = app.vk.PRESENT_MODE_IMMEDIATE_KHR
+        }
+    }
+    let size = if caps.current_extent.width != WHOLE { caps.current_extent } else { app.vk.Extent2D { width: w, height: h } }
+    if size.width == 0u32 || size.height == 0u32 {
+        return old
+    }
+    let info = app.vk.SwapchainCreateInfoKHR {
+        surface: g.surface
+        min_image_count: std.num.min(caps.min_image_count + 1u32, if caps.max_image_count == 0u32 { WHOLE } else { caps.max_image_count })
+        image_format: f.format
+        image_color_space: f.color_space
+        image_extent: size
+        image_array_layers: 1u32
+        image_usage: app.vk.IMAGE_USAGE_COLOR_ATTACHMENT
+        pre_transform: caps.current_transform
+        composite_alpha: 1u32
+        present_mode: mode
+        clipped: 1u32
+        old_swapchain: if old is .Some(o) { o.raw } else { 0u64 }
+    }
+    let out = g.pad.room(8u64)
+    if app.vk.Vk.create_swapchain_khr(g.dev, g.pad.put(info), 0u64, out) != app.vk.SUCCESS {
+        return old
+    }
+    let raw = app.raw.read<u64>(out)
+    if old is .Some(o) {
+        for v in o.faces {
+            app.vk.Vk.destroy_image_view(g.dev, v, 0u64)
+        }
+        app.vk.Vk.destroy_swapchain_khr(g.dev, o.raw, 0u64)
+    }
+    sure(app.vk.Vk.get_swapchain_images_khr(g.dev, raw, n, 0u64))
+    let many = app.raw.read<u32>(n).to_u64()
+    let all = g.pad.room(many * 8u64)
+    sure(app.vk.Vk.get_swapchain_images_khr(g.dev, raw, n, all))
+    let images = app.raw.read_list<u64>(all, many)
+    let faces: Vec<u64> = []
+    for i in images {
+        faces.push(g.face_of(i, f.format, app.vk.IMAGE_ASPECT_COLOR, 1u32, 1u32))
+    }
+    g.pad.clear()
+    .Some(Swap { raw, format: f.format, images, faces, w: size.width, h: size.height })
+}
+/// The number of the next picture of the window. None when the window has changed.
+pub fn Gpu.acquire(mut g: Gpu, swap: u64, raise: u64) -> Option<u64> needs { Card, std.Unsafe } {
+    let out = g.pad.room(8u64)
+    let r = app.vk.Vk.acquire_next_image_khr(g.dev, swap, std.u64.MAX, raise, 0u64, out)
+    if r == app.vk.SUCCESS || r == app.vk.SUBOPTIMAL_KHR { .Some(app.raw.read<u32>(out).to_u64()) } else { .None }
+}
+/// Shows a picture of the window. False when the window should be measured again.
+pub fn Gpu.present(mut g: Gpu, swap: u64, i: u64, wait: u64) -> bool needs { Card, std.Unsafe } {
+    let info = app.vk.PresentInfoKHR { wait_semaphore_count: 1u32, p_wait_semaphores: g.pad.put(wait), swapchain_count: 1u32, p_swapchains: g.pad.put(swap), p_image_indices: g.pad.put(i.to_u32()) }
+    app.vk.Vk.queue_present_khr(g.queue, g.pad.put(info)) == app.vk.SUCCESS
+}
+pub fn Gpu.copy_out(mut g: Gpu, c: u64, im: Image, to: Buffer) needs { Card, std.Unsafe } {
+    app.vk.Vk.cmd_copy_image_to_buffer(c, im.raw, app.vk.IMAGE_LAYOUT_GENERAL, to.raw, 1u32, g.pad.put(whole(im)))
+}
+/// Places for `n` points in time.
+pub fn Gpu.clocks(mut g: Gpu, n: u32) -> u64 needs { Card, std.Unsafe } {
+    let out = g.pad.room(8u64)
+    sure(app.vk.Vk.create_query_pool(g.dev, g.pad.put(app.vk.QueryPoolCreateInfo { query_type: 2u32, query_count: n }), 0u64, out))
+    app.raw.read<u64>(out)
+}
+/// Milliseconds between point `first` and the one after it, if both have passed.
+pub fn Gpu.took(mut g: Gpu, pool: u64, first: u32) -> Option<f32> needs { Card, std.Unsafe } {
+    let out = g.pad.room(16u64)
+    if app.vk.Vk.get_query_pool_results(g.dev, pool, first, 2u32, 16u64, out, 8u64, 1u32) != app.vk.SUCCESS {
+        return .None
+    }
+    let t = app.raw.read<[u64; 2]>(out)
+    .Some(if t[1] > t[0] { (t[1] - t[0]).to_f32() * g.period * 0.000001 } else { 0.0 })
+}

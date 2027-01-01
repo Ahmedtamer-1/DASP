@@ -1,0 +1,98 @@
+/// Sound on Linux, through ALSA, which is loaded only when it is there.
+namespace app.sound
+
+pub extern service Alsa {
+    @indirect fn pcm_open(f: u64, handle: u64, name: u64, stream: i32, mode: i32) -> i32
+    @indirect fn set_params(f: u64, pcm: u64, format: i32, access: i32, channels: u32, rate: u32, resample: i32, latency: u32) -> i32
+    @indirect fn writei(f: u64, pcm: u64, from: u64, frames: u64) -> i64
+    @indirect fn delay(f: u64, pcm: u64, frames: u64) -> i32
+    @indirect fn recover(f: u64, pcm: u64, error: i32, silent: i32) -> i32
+    @indirect fn state(f: u64, pcm: u64) -> i32
+    /// `snd_pcm_start`, and `snd_pcm_close`.
+    @indirect fn plain(f: u64, pcm: u64) -> i32
+}
+
+struct AlsaCalls {
+    writei: u64 = 0u64
+    delay: u64 = 0u64
+    recover: u64 = 0u64
+    state: u64 = 0u64
+    start: u64 = 0u64
+    close: u64 = 0u64
+}
+
+fn alsa_open(device: str) -> Sound needs { app.window.Desk, app.raw.C, std.Unsafe } {
+    let quiet = Sound {}
+    let pad = app.raw.Pad.new()
+    let library = app.window.Dl.dlopen(pad.text("libasound.so.2"), 2i32)
+    if library == 0u64 {
+        return quiet
+    }
+    let names = ["snd_pcm_open", "snd_pcm_set_params", "snd_pcm_writei", "snd_pcm_delay", "snd_pcm_recover", "snd_pcm_state", "snd_pcm_start", "snd_pcm_close"]
+    let f: Vec<u64> = []
+    for n in names {
+        f.push(app.window.Dl.dlsym(library, pad.text(n)))
+    }
+    if f.contains(0u64) {
+        return quiet
+    }
+    let out = pad.room(8u64)
+    // Playback, without waiting (SND_PCM_NONBLOCK).
+    if Alsa.pcm_open(f[0], out, pad.text(device), 0i32, 1i32) < 0i32 {
+        return quiet
+    }
+    let pcm = app.raw.read<u64>(out)
+    // 16 bits, interleaved, two channels, and room for 100 ms.
+    if Alsa.set_params(f[1], pcm, 2i32, 3i32, 2u32, RATE, 1i32, 100000u32) < 0i32 {
+        let _ = Alsa.plain(f[7], pcm)
+        return quiet
+    }
+    let calls = AlsaCalls { writei: f[2], delay: f[3], recover: f[4], state: f[5], start: f[6], close: f[7] }
+    Sound { at: pcm, samples: app.raw.C.alloc(AHEAD * 4u64 + 8u64), alsa: calls }
+}
+
+fn alsa_pump(mut s: Sound) needs { app.window.Desk, std.Unsafe } {
+    // The last 8 bytes take the number of frames waiting.
+    let out = s.samples + AHEAD * 4u64
+    let e = Alsa.delay(s.alsa.delay, s.at, out)
+    let waiting: i64 = 0i64
+    if e < 0i32 {
+        // It ran dry while a frame took long.
+        let _ = Alsa.recover(s.alsa.recover, s.at, e, 1i32)
+    } else {
+        waiting = app.raw.read<i64>(out)
+    }
+    let want = AHEAD.to_i64() - std.num.max(waiting, 0i64)
+    if want <= 0i64 {
+        return
+    }
+    let frames = want.to_u64()
+    s.mix(s.samples, frames)
+    let wrote = Alsa.writei(s.alsa.writei, s.at, s.samples, frames)
+    if wrote < 0i64 {
+        let _ = Alsa.recover(s.alsa.recover, s.at, wrote.to_i32(), 1i32)
+    }
+    // SND_PCM_STATE_PREPARED: ALSA would wait for a full buffer before starting.
+    if Alsa.state(s.alsa.state, s.at) == 2i32 {
+        let _ = Alsa.plain(s.alsa.start, s.at)
+    }
+}
+
+fn alsa_close(move s: Sound) needs { app.window.Desk, app.raw.C } {
+    let _ = Alsa.plain(s.alsa.close, s.at)
+    app.raw.C.release(s.samples)
+}
+
+@target(os: "linux")
+test "sound is queued on a device that takes it all" {
+    provide { app.window.Desk, app.raw.C, std.Unsafe } {
+        let s = alsa_open("null")
+        assert s.at != 0u64
+        s.play(app.voice.tone(660.0, 1320.0, 0.01, 0.5))
+        for _ in 0u32..5u32 {
+            s.pump()
+        }
+        assert s.voices.is_empty()
+        s.close()
+    }
+}

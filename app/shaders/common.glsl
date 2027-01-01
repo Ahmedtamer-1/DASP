@@ -28,8 +28,10 @@ struct Mesh {
 layout(buffer_reference, scalar) readonly buffer Meshes { Mesh v[]; };
 struct Lamp { vec3 dir; float size; vec3 color; float tall; };   // `dir` points to it. `size` and `tall` are half its width and height as seen from here.
 
+/* How far an expression moves a point, and how it turns its normal. */
+layout(buffer_reference, scalar) readonly buffer Shifts { uvec3 v[]; };
 layout(buffer_reference, scalar) readonly buffer Frame {
-  Meshes meshes; Points guides; Points brows; Ints roots; Lives body, bodyWas; Ints bodyIndex; Rests bodyRest;
+  Meshes meshes; Points guides; Points brows; Ints roots; Lives body, bodyWas; Ints bodyIndex; Rests bodyRest; Ints moody; Shifts moods, hairMoods;   // Which points of the body have expressions, and those.
   mat4 vp, vpFlat, vpWas, inv, lightVp, model, modelWas;
   vec4 bones[66], bonesWas[66];
   vec3 eye; float time; vec3 eyeWas; float pixel;
@@ -38,7 +40,7 @@ layout(buffer_reference, scalar) readonly buffer Frame {
   ivec2 size; uint count; uint samples; vec2 jitter; int lights; int frameSlot; // lights: 0 fast, 1 ray traced, 2 path traced
   vec3 tan; float freckles; vec3 lipTint; float moles; vec3 iris; float blush; vec3 hairTint; float scar;
   vec4 eyes[2]; vec2 gaze; float scalp, stubble; float brow, pores, age, oil; vec3 shadeTint; float shadeAmount; float liner, gloss, flush, veins;
-  vec3 sway[2]; vec3 swayWas[2]; vec3 skull[2]; float spin, spinWas; float still, grain; int skinTex, shadowTex; float floorY, glare;
+  vec3 sway[2]; vec3 swayWas[2]; vec3 skull[2]; float spin, spinWas; float still, grain; int skinTex, shadowTex; float floorY, glare; float mood[16], moodWas[16];
 };
 layout(push_constant, scalar) uniform Push { Frame F; uint a, b, c, d; vec4 v, w; uint64_t p, q, r; } P;
 #define F P.F
@@ -63,6 +65,9 @@ float any1() { seed = seed * 747796405u + 2891336453u; uint w = ((seed >> ((seed
 vec2 any2() { return vec2(any1(), any1()); }
 
 vec4 four(uint x) { return unpackUnorm4x8(x); }
+void mood_at(bool hair, uint i, bool was, inout vec3 at, inout vec3 n) {
+  for (int k = 0; k < 16; k++) { float w = was ? F.moodWas[k] : F.mood[k]; if (w == 0.) continue; uvec3 s = hair ? F.hairMoods.v[i * 16u + uint(k)] : F.moods.v[i * 16u + uint(k)]; vec2 a = unpackHalf2x16(s.x), b = unpackHalf2x16(s.y), c = unpackHalf2x16(s.z); at += w * vec3(a, b.x); n += w * vec3(b.y, c); }
+}
 mat3x4 bones_of(Rest r, bool was) {
   mat3x4 m = mat3x4(0.); vec4 share = four(r.share);
   for (int i = 0; i < 4; i++) { int k = int((r.bone >> (8 * i)) & 255u) * 3; if (was) m += mat3x4(F.bonesWas[k], F.bonesWas[k + 1], F.bonesWas[k + 2]) * share[i]; else m += mat3x4(F.bones[k], F.bones[k + 1], F.bones[k + 2]) * share[i]; }

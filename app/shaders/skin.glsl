@@ -15,8 +15,8 @@ void carve(inout Relief r, vec3 at, vec3 n, float tile, float deep, int layer, f
 float fold(float d, float w) { return -exp(-d * d / (w * w)); }
 
 Look skin_look(vec3 base, vec4 mark, vec3 at, vec3 rn, vec3 N, mat3 turn, vec3 world) {
-  float px = length(fwidth(at)), near = 1. - smoothstep(.00025, .0011, px), lip = smoothstep(.12, .75, mark.x), up = F.eyes[0].y; vec3 f = vec3(abs(at.x), at.y - up, at.z);   // Measured from the eyes.
-  float face = smoothstep(-.15, -.10, f.y) * smoothstep(.03, -.01, f.z), h = 0., rough = .47;
+  float px = length(fwidth(at)), near = 1. - smoothstep(.00025, .0011, px), lip = smoothstep(.0, .95, mark.x + .10 * (noise(at.xy * 900.) - .5) * step(.02, mark.x)), up = F.eyes[0].y; vec3 f = vec3(abs(at.x), at.y - up, at.z);   // Measured from the eyes.
+  float face = smoothstep(-.15, -.10, f.y) * smoothstep(.03, -.01, f.z), h = 0., rough = mix(.47, .60, face);   // Cheeks and jaw are matte.
   base *= F.tan; base = mix(vec3(lum(base)), base, .90);
   // Blood shows in patches, more in cheeks, nose, ears, knuckles, and knees.
   float mottle = cloud(at * 70.) * .5 + cloud(at * 190.) * .3 + cloud(at * 26.) * .2 - .5;
@@ -42,9 +42,9 @@ Look skin_look(vec3 base, vec4 mark, vec3 at, vec3 rn, vec3 N, mat3 turn, vec3 w
   float ends = 0.; vec4 e = specks(at * 1150.); float dots = (1. - smoothstep(.16, .34, e.x)) * near;
   float beard = F.stubble * smoothstep(-.036, -.056, f.y + .30 * max(f.x - .045, 0.)) * smoothstep(-.135, -.112, f.y) * smoothstep(.030, .0, at.z) * (1. - lip) * smoothstep(.0, .006, abs(f.y + .0585) + smoothstep(.028, .040, f.x) * .01);
   float shaved = smoothstep(.08, .75, mark.z) * step(F.scalp, 1.5) * step(.5, F.scalp); ends = max(beard, shaved);
-  base = mix(base, base * .62 + F.hairTint * .10, ends * .62); base = mix(base, F.hairTint * .7, ends * dots * .75); h += ends * dots * .00006;
-  if (F.scalp > 1.5) base = mix(base, F.hairTint * .55 + base * .06, smoothstep(.25, 1.1, mark.z + .5 * (noise(at.xy * 1400.) - .5)) * .92);
-  base = mix(base, F.hairTint * .5 + base * .30, mark.w * F.brow * .34);
+  base = mix(base, base * .62 + F.hairTint * .10, max(beard * .62, shaved * .95)); base = mix(base, F.hairTint * .7, ends * dots * .75); h += ends * dots * .00006;
+  if (F.scalp > 1.5) base = mix(base, F.hairTint * .55 + base * .06, smoothstep(.02, .95, mark.z + .34 * (noise(at.xy * 1400.) - .5) * smoothstep(0., .2, mark.z)) * .90);   // Runs out softly into the forehead.
+  base = mix(base, F.hairTint * .5 + base * .30, mark.w * min(F.brow * mix(.62, .95, smoothstep(.0005, .0017, px)), 1.));
   // The relief. Which kind lies where follows the anatomy: big pores beside the nose, none on the lids.
   float lids = face * gauss(f.xy, vec2(.034, .002), vec2(.022, .017)), t_zone = face * max(nose, max(gauss(f.xy, vec2(.016, -.036), vec2(.016, .020)), .75 * gauss(f.xy, vec2(0., .045), vec2(.035, .022)))), much = F.pores * (1. - lip);
   Relief r = Relief(0., vec3(0.), 0.);
@@ -55,29 +55,35 @@ Look skin_look(vec3 base, vec4 mark, vec3 at, vec3 rn, vec3 N, mat3 turn, vec3 w
   carve(r, at, rn, .026, .00016, 3, F.pores * (lids * .8 + .30 * (1. - face) * clamp(joint, 0., 1.)));
   float cavity = clamp(-r.h * 5200., 0., 1.);
   // Lines of the years: across the forehead, beside the eyes, from nose to mouth, and round the neck.
-  if (F.age > 0.) { float w = .0011, wave = .002 * sin(f.x * 70.) + .0022 * (noise(at.xy * vec2(40., 90.)) - .5), l = 0.;
-    for (int i = 0; i < 4; i++) l += fold(f.y - .038 - float(i) * .0095 - wave * (1. + float(i) * .3), w) * smoothstep(.050, .022, f.x) * (.7 + .3 * hash(vec2(i, 3)));
-    for (int i = 0; i < 4; i++) { float a = float(i) * .42 - .55; vec2 q = f.xy - vec2(.052, -.001), d = vec2(cos(a), sin(a)); float s = dot(q, d); l += .75 * fold(dot(q, vec2(-d.y, d.x)) + .003 * sin(s * 150.) * s * 20., .0008) * smoothstep(.001, .005, s) * smoothstep(.022, .011, s); }
-    l += 1.5 * fold(f.x - .0175 - (-.036 - f.y) * .52, .0019) * smoothstep(-.032, -.039, f.y) * smoothstep(-.072, -.058, f.y); l += .5 * fold(f.x - .0055 - .2 * (f.y - .02), .0009) * smoothstep(.012, .018, f.y) * smoothstep(.036, .028, f.y);
-    l *= step(at.z, .0); for (int i = 0; i < 2; i++) l += .8 * fold(at.y - .575 - float(i) * .021 + .02 * f.x, .0012) * smoothstep(.06, .03, f.x) * step(at.z, .03);
-    h += l * .00055 * F.age; base *= 1. + l * .10 * F.age * vec3(.6, 1., 1.); cavity = max(cavity, clamp(-l, 0., 1.) * .5 * F.age); }
+  float brows = .55 * F.mood[8] + .45 * F.mood[6], frown = .9 * F.mood[7] + .25 * F.mood[6], smile = .55 * F.mood[9] + .30 * F.mood[14], narrow = .35 * F.mood[4] + .25 * F.mood[9];   // Expressions fold the skin as well.
+  if (F.age + max(max(brows, frown), max(smile, narrow)) > .01) { float w = .0011, wave = .002 * sin(f.x * 70.) + .0022 * (noise(at.xy * vec2(40., 90.)) - .5), l = 0.;
+    for (int i = 0; i < 4; i++) l += fold(f.y - .038 - float(i) * .0095 - wave * (1. + float(i) * .3), w) * smoothstep(.050, .022, f.x) * (.7 + .3 * hash(vec2(i, 3))) * (F.age + max(brows, 0.));
+    for (int i = 0; i < 4; i++) { float a = float(i) * .42 - .55; vec2 q = f.xy - vec2(.052, -.001), d = vec2(cos(a), sin(a)); float s = dot(q, d); l += .75 * fold(dot(q, vec2(-d.y, d.x)) + .003 * sin(s * 150.) * s * 20., .0008) * smoothstep(.001, .005, s) * smoothstep(.022, .011, s) * (F.age + max(narrow, 0.)); }
+    l += 1.5 * fold(f.x - .0175 - (-.036 - f.y) * .52, .0019) * smoothstep(-.032, -.039, f.y) * smoothstep(-.072, -.058, f.y) * (F.age + max(smile, 0.)); l += (.5 * F.age + max(frown, 0.)) * fold(f.x - .0055 - .2 * (f.y - .02), .0009) * smoothstep(.012, .018, f.y) * smoothstep(.036, .028, f.y);
+    l *= step(at.z, .0); for (int i = 0; i < 2; i++) l += .8 * F.age * fold(at.y - .575 - float(i) * .021 + .02 * f.x, .0012) * smoothstep(.06, .03, f.x) * step(at.z, .03);
+    h += l * .00055; base *= 1. + l * .10 * vec3(.6, 1., 1.); cavity = max(cavity, clamp(-l, 0., 1.) * .5); }
   h += (cloud(at * 300.) - .5) * .00006 * near + (cloud(at * 120.) - .5) * .00012 * (1. - lip) * F.pores;
   base *= 1. - vec3(.22, .30, .30) * cavity * mix(1., .5, lip);
   vec3 redder = base * vec3(1.02, .80, .78); base = mix(base, mix(redder, F.lipTint * (.55 + .9 * dot(base, vec3(.35, .45, .2))), step(0., F.lipTint.x) * .72), lip);
-  float oil = face * (exp(-pow(f.x / .016, 2.)) + smoothstep(.02, .05, f.y) * .8 + t_zone * .5); rough = mix(rough - (.05 + .16 * F.oil) * clamp(oil, 0., 1.) - .07 * F.oil + .06 * mottle, .36 - .20 * F.gloss, lip) + ends * .10 - scar * .08;
+  float oil = face * (exp(-pow(f.x / .016, 2.)) + smoothstep(.02, .05, f.y) * .8 + t_zone * .5); rough = mix(rough - (mix(.05, .17, face) + .16 * F.oil) * clamp(oil, 0., 1.) - .07 * F.oil + .06 * mottle, .29 - .13 * F.gloss, lip) + ends * .10 - scar * .08;
   // Slopes were measured on the resting body and turn with it.
   vec3 g = turn * r.slope; g -= N * dot(N, g); N = normalize(N - g * 1.15); N = bump(N, world, h);
   rough = clamp(sqrt(rough * rough + min(r.fuzz * .5, .10)) + cavity * .10, .12, 1.);
-  return Look(base, N, rough, mix(.028, .036, lip) * (1. - .55 * cavity), .0, lip, SKIN);
+  // Where the light comes through: nose, lids, lips, and ears.
+  float thin = max(max(nose, .8 * lids), max(.6 * lip, smoothstep(.066, .074, f.x) * smoothstep(-.045, -.03, f.y) * smoothstep(-.02, .0, at.z)));
+  return Look(base, N, rough, mix(.028, .042, lip) * (1. - .55 * cavity), .0, thin, SKIN);
 }
 Look eye_look(vec3 at, vec3 N) {
   vec4 e = F.eyes[at.x > 0. ? 1 : 0]; vec2 q = (at.xy - e.xy - F.gaze) / (e.w * .84); float r = length(q), a = atan(q.y, q.x), px = length(fwidth(q));
   float thread = noise(vec2(a * 9.5 + 40., r * 2.2)) * .5 + noise(vec2(a * 26. + 90., r * 3.)) * .32 + noise(vec2(a * 60. + 190., r * 5.)) * .18, pupil = .36;
   vec3 color = mix(F.iris, vec3(dot(F.iris, vec3(.3, .5, .2))), .25) * .52 * (.35 + 1.35 * thread) * mix(1.35, .75, smoothstep(pupil, 1., r)); color = mix(color, F.iris.brg * .3 + vec3(.20, .11, .04), .35 * (1. - smoothstep(pupil, .62, r)));
   color *= 1. + .35 * smoothstep(.1, .9, -q.y) * smoothstep(1., .5, r);   // Light gathered by the lens lands on the far side of the iris.
-  color *= 1. - .82 * smoothstep(.78, 1.0, r); color = mix(vec3(.004), color, smoothstep(pupil - .03 - px, pupil + .03 + px, r));
+  color *= 1. - .92 * smoothstep(.70, .97, r);   // The dark ring around the iris.
+  color = mix(vec3(.004), color, smoothstep(pupil - .03 - px, pupil + .03 + px, r));
   vec2 o = at.xy - e.xy; float corner = smoothstep(.007, .0135, abs(o.x)); float vein = smoothstep(.70, .95, noise(vec2(o.x * 900. + 3. * noise(o * 700.), o.y * 2600.))) * corner;
-  vec3 white = mix(vec3(.33, .31, .295), vec3(.33, .20, .17), corner * .55 + vein * .28), base = mix(color, white, smoothstep(.96 - px, 1.07 + px, r));
-  float lid = smoothstep(.0078, .0022, o.y) * smoothstep(-.0095, -.0035, o.y);   // The lids and lashes shade the ball.
-  return Look(base * mix(.38, 1., lid), N, .09, .04 * mix(.3, 1., lid), 0., 0., EYE);
+  vec3 white = mix(vec3(.285, .27, .26), vec3(.20, .125, .11), corner * .62 + vein * .30), base = mix(color, white, smoothstep(.96 - px, 1.07 + px, r));
+  // The lids stand in front of the ball and shade it, wherever they are in a blink. Tears gather along the lower one.
+  int side = at.x > 0. ? 1 : 0; float bow = o.x * o.x * 15., shut = clamp(F.mood[side] + .14 * F.mood[4] - .2 * F.mood[5], -.2, 1.), low = -.0052 + bow * .8 + .0014 * F.mood[4], high = mix(.0052 - bow, low, shut);
+  float shade = mix(.26, 1., smoothstep(-.0002, -.0046, o.y - high)) * mix(.55, 1., smoothstep(.0, .0026, o.y - low)), tear = smoothstep(.0011, .0003, abs(o.y - low - .0006));
+  return Look(base * shade + tear * .02, N, mix(.045, .02, tear), .035 * mix(.35, 1., shade) + .03 * tear, 0., 0., EYE);
 }

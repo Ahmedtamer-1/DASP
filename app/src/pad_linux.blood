@@ -1,0 +1,219 @@
+/// Controllers on Linux, read from /dev/input/event*.
+namespace app.pad
+
+pub extern service Evdev {
+    fn open(path: u64, flags: i32) -> i32 = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn read(fd: i32, to: u64, bytes: u64) -> i64 = "read"
+    fn ioctl(fd: i32, request: u64, at: u64) -> i32 = "ioctl"
+}
+
+// What a controller has down.
+priv const SOUTH: u32 = 1u32
+priv const EAST: u32 = 2u32
+priv const LEFT_STICK: u32 = 4u32
+priv const LEFT_TRIGGER: u32 = 8u32
+priv const RIGHT_TRIGGER: u32 = 16u32
+
+// Places of the analogue axes.
+priv const AXES: u64 = 24u64
+priv const X: u64 = 0u64
+priv const Y: u64 = 1u64
+priv const Z: u64 = 2u64
+priv const RX: u64 = 3u64
+priv const RY: u64 = 4u64
+priv const RZ: u64 = 5u64
+priv const GAS: u64 = 9u64
+priv const BRAKE: u64 = 10u64
+
+/// One open controller, and what it last said.
+struct Device {
+    fd: i32 = -1i32
+    /// Room for events and for the answers of the system.
+    room: u64 = 0u64
+    value: [i32; 24] = [0; 24]
+    low: [i32; 24] = [0; 24]
+    high: [i32; 24] = [0; 24]
+    down: u32 = 0u32
+}
+
+priv const ROOM: u64 = 1536u64
+
+fn evdev_open(mut p: Pads) needs { app.window.Desk, app.raw.C, std.Unsafe } {
+    p.evdev.room = app.raw.C.alloc(ROOM)
+    evdev_search(mut p.evdev)
+}
+
+/// Opens the first device that has the buttons of a controller.
+priv fn evdev_search(mut d: Device) needs { app.window.Desk, std.Unsafe } {
+    for i in 0u32..32u32 {
+        let path = "/dev/input/event$i"
+        app.raw.write(d.room, [0u64, 0u64, 0u64, 0u64])
+        let b: [u8] = path
+        app.raw.write(d.room, b)
+        // Reading only, without waiting (O_NONBLOCK).
+        let fd = Evdev.open(d.room, 2048i32)
+        if fd < 0i32 {
+            continue
+        }
+        // EVIOCGBIT of the keys: BTN_SOUTH is bit 304.
+        app.raw.write(d.room + 38u64, [0u8])
+        if Evdev.ioctl(fd, 2153792801u64, d.room) >= 0i32 && (app.raw.read<u8>(d.room + 38u64) & 1u8) != 0u8 {
+            d.fd = fd
+            evdev_state(mut d)
+            return
+        }
+        let _ = Evdev.close(fd)
+    }
+}
+
+/// Reads where everything is now: at the start, and after events were lost.
+priv fn evdev_state(mut d: Device) needs { app.window.Desk, std.Unsafe } {
+    d.value = [0; 24]
+    d.low = [0; 24]
+    d.high = [0; 24]
+    d.down = 0u32
+    for a in 0u64..AXES {
+        // EVIOCGABS: value, lowest, highest, and three more.
+        if Evdev.ioctl(d.fd, 2149074240u64 + a, d.room) >= 0i32 {
+            d.value[a] = app.raw.read<i32>(d.room)
+            d.low[a] = app.raw.read<i32>(d.room + 4u64)
+            d.high[a] = app.raw.read<i32>(d.room + 8u64)
+        }
+    }
+    // EVIOCGKEY.
+    if Evdev.ioctl(d.fd, 2153792792u64, d.room) >= 0i32 {
+        for code in 304u32..319u32 {
+            let byte = app.raw.read<u8>(d.room + (code / 8u32).to_u64())
+            d.button(code, (byte & (1u8 << (code % 8u32).to_u8())) != 0u8)
+        }
+    }
+}
+
+priv fn Device.button(mut d: Device, code: u32, down: bool) {
+    // BTN_SOUTH, BTN_EAST, BTN_THUMBL, BTN_TL2 and BTN_TR2.
+    let bit = match code {
+        304u32 => SOUTH
+        305u32 => EAST
+        317u32 => LEFT_STICK
+        312u32 => LEFT_TRIGGER
+        313u32 => RIGHT_TRIGGER
+        _ => 0u32
+    }
+    d.down = if down { d.down | bit } else { d.down & (bit ^ 4294967295u32) }
+}
+
+/// Takes in events as the system writes them: 16 bytes of time, a type, a code and a value, 24 bytes each. True
+/// when some were lost on the way.
+priv fn Device.take(mut d: Device, bytes: [u8]) -> bool {
+    let lost = false
+    for i in 0u64..(bytes.len() / 24u64) {
+        let at = i * 24u64 + 16u64
+        let kind = bytes[at]
+        let code = bytes[at + 2u64].to_u32() | (bytes[at + 3u64].to_u32() << 8u32)
+        let value = (bytes[at + 4u64].to_u32() | (bytes[at + 5u64].to_u32() << 8u32) | (bytes[at + 6u64].to_u32() << 16u32) | (bytes[at + 7u64].to_u32() << 24u32)).to_i32()
+        // EV_KEY, EV_ABS, and SYN_DROPPED.
+        if kind == 1u8 {
+            d.button(code, value != 0i32)
+        } else if kind == 3u8 && code.to_u64() < AXES {
+            d.value[code.to_u64()] = value
+        } else if kind == 0u8 && code == 3u32 {
+            lost = true
+        }
+    }
+    lost
+}
+
+priv fn Device.has(d: Device, a: u64) -> bool { d.high[a] > d.low[a] }
+
+/// From 0 at the lowest to 1 at the highest.
+priv fn Device.part(d: Device, a: u64) -> f32 {
+    if !d.has(a) {
+        return 0.0
+    }
+    (d.value[a] - d.low[a]).to_f32() / (d.high[a] - d.low[a]).to_f32()
+}
+
+priv fn Device.stick(d: Device, a: u64) -> f32 { if d.has(a) { dead(d.part(a) * 2.0 - 1.0) } else { 0.0 } }
+
+priv fn Device.pad(d: Device) -> app.input.Pad {
+    // Most controllers put the right stick at RX and RY and the triggers at Z and RZ. Some have the stick at Z and
+    // RZ, and the triggers at brake and gas.
+    let usual = d.has(RX)
+    let right = if usual { [d.stick(RX), -d.stick(RY)] } else { [d.stick(Z), -d.stick(RZ)] }
+    let lt = (d.down & LEFT_TRIGGER) != 0u32 || d.part(BRAKE) > 0.75 || (usual && d.part(Z) > 0.75)
+    let rt = (d.down & RIGHT_TRIGGER) != 0u32 || d.part(GAS) > 0.75 || (usual && d.part(RZ) > 0.75)
+    app.input.Pad {
+        there: true
+        left: [d.stick(X), -d.stick(Y)]
+        right
+        jump: (d.down & SOUTH) != 0u32
+        sprint: (d.down & LEFT_STICK) != 0u32 || rt
+        crouch: (d.down & EAST) != 0u32 || lt
+    }
+}
+
+fn evdev_read(mut p: Pads) -> app.input.Pad needs { app.window.Desk, std.Unsafe } {
+    if p.evdev.fd < 0i32 {
+        // Looking opens every device, so not every frame.
+        p.wait += 1u32
+        if p.wait >= 60u32 {
+            p.wait = 0u32
+            evdev_search(mut p.evdev)
+        }
+        if p.evdev.fd < 0i32 {
+            return app.input.Pad {}
+        }
+    }
+    loop {
+        let n = Evdev.read(p.evdev.fd, p.evdev.room, ROOM)
+        if n <= 0i64 {
+            break
+        }
+        if p.evdev.take(app.raw.read_list<u8>(p.evdev.room, n.to_u64())) {
+            evdev_state(mut p.evdev)
+        }
+    }
+    // EVIOCGVERSION fails once the controller is unplugged.
+    if Evdev.ioctl(p.evdev.fd, 2147763457u64, p.evdev.room) < 0i32 {
+        let _ = Evdev.close(p.evdev.fd)
+        p.evdev.fd = -1i32
+        return app.input.Pad {}
+    }
+    p.evdev.pad()
+}
+
+/// One event as the system writes it.
+priv fn event(mut to: Vec<u8>, kind: u8, code: u16, value: i32) {
+    for _ in 0u32..16u32 {
+        to.push(0u8)
+    }
+    let v = value.to_u32()
+    for b in [kind, 0u8, (code & 255u16).to_u8(), (code >> 8u16).to_u8(), (v & 255u32).to_u8(), ((v >> 8u32) & 255u32).to_u8(), ((v >> 16u32) & 255u32).to_u8(), (v >> 24u32).to_u8()] {
+        to.push(b)
+    }
+}
+
+test "events of a controller move its sticks and buttons" {
+    let d = Device {}
+    for a in [X, Y, RX, RY] {
+        d.low[a] = -32768
+        d.high[a] = 32767
+    }
+    d.high[Z] = 255
+    d.high[RZ] = 255
+    let b: Vec<u8> = []
+    event(mut b, 3u8, 0u16, 32767i32)
+    event(mut b, 3u8, 1u16, -32768i32)
+    event(mut b, 3u8, 3u16, 2000i32)
+    event(mut b, 3u8, 5u16, 255i32)
+    event(mut b, 1u8, 304u16, 1i32)
+    event(mut b, 1u8, 305u16, 1i32)
+    event(mut b, 1u8, 305u16, 0i32)
+    assert !d.take(b)
+    let p = d.pad()
+    assert p.left[0] == 1.0 && p.left[1] == 1.0
+    // Near the middle counts as the middle.
+    assert p.right[0] == 0.0
+    assert p.jump && p.sprint && !p.crouch
+}

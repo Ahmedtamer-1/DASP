@@ -206,3 +206,28 @@ test "hands come up before a wall and the head follows the eyes" {
     assert highest > 1.15
     assert a.now.turn[HEAD].mul_vec3(math.Vec3.NEG_Z).x > 0.3
 }
+
+test "feet stay planted sideways and backward while the chest faces ahead" {
+    let set = world([])
+    let a = stand()
+    let m = dasp.loco.Mover.new(math.Vec3.ZERO, dasp.loco.MoveConfig { run_speed: 2.7, strafe: true })
+    for (x, z) in [(0.0f32, 1.0f32), (-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (1.0, -1.0), (0.0, 0.0)] {
+        let input = dasp.InputState { move_x: x, move_z: z }
+        assert worst_slide(mut a, mut m, set, input, 80u32) < 0.004
+        assert std.f32.abs(m.pose.yaw) < 0.02
+        assert std.f32.abs(heading(a.now.turn[CHEST])) < 0.16
+        assert std.f32.abs(heading(a.now.turn[HEAD])) < 0.05
+        // Hips turn towards a side step, and the recording runs in reverse for steps back.
+        assert a.hip_turn * x <= 0.0 || z < 0.0
+        assert (a.way < 0.0) == (z < 0.0)
+    }
+}
+
+test "a heel that brushes the floor does not count as a step" {
+    let c = gait(1.1, 1.5, 0.42)
+    c.down[24u64 * 4u64] = true
+    let t = one_step_each(mut c)
+    assert !c.down[24u64 * 4u64]
+    assert t.len() == 4u64
+    assert c.down[8u64 * 4u64] && c.down[24u64 * 4u64 + 2u64]
+}

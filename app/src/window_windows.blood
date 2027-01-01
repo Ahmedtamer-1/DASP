@@ -1,0 +1,372 @@
+/// The window on Windows. Keys, the pointer and typing are read from the queue of messages; what Windows tells the
+/// window itself arrives in `window_proc`.
+namespace app.window
+
+pub extern service Kernel {
+    fn GetModuleHandleW(name: u64) -> u64 = "GetModuleHandleW"
+    fn LoadLibraryA(name: u64) -> u64 = "LoadLibraryA"
+    fn GetProcAddress(library: u64, name: u64) -> u64 = "GetProcAddress"
+    fn MultiByteToWideChar(page: u32, flags: u32, text: u64, n: i32, out: u64, room: i32) -> i32 = "MultiByteToWideChar"
+}
+
+pub extern service User {
+    @c_symbol("dasp_window_proc")
+    fn window_proc_address() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    fn SetProcessDpiAwarenessContext(context: i64) -> i32 = "SetProcessDpiAwarenessContext"
+    fn RegisterClassExW(class: u64) -> u16 = "RegisterClassExW"
+    fn CreateWindowExW(extra: u32, class: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn DefWindowProcW(hwnd: u64, message: u32, w: u64, l: i64) -> i64 = "DefWindowProcW"
+    fn DestroyWindow(hwnd: u64) -> i32 = "DestroyWindow"
+    fn ShowWindow(hwnd: u64, how: i32) -> i32 = "ShowWindow"
+    fn SetForegroundWindow(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn GetFocus() -> u64 = "GetFocus"
+    fn IsIconic(hwnd: u64) -> i32 = "IsIconic"
+    fn GetClientRect(hwnd: u64, rect: u64) -> i32 = "GetClientRect"
+    fn ClientToScreen(hwnd: u64, point: u64) -> i32 = "ClientToScreen"
+    fn GetDpiForWindow(hwnd: u64) -> u32 = "GetDpiForWindow"
+    fn AdjustWindowRectExForDpi(rect: u64, style: u32, menu: i32, extra: u32, dpi: u32) -> i32 = "AdjustWindowRectExForDpi"
+    fn SetWindowPos(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn SetWindowLongPtrW(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW"
+    fn GetWindowLongPtrW(hwnd: u64, index: i32) -> u64 = "GetWindowLongPtrW"
+    fn GetWindowPlacement(hwnd: u64, placement: u64) -> i32 = "GetWindowPlacement"
+    fn SetWindowPlacement(hwnd: u64, placement: u64) -> i32 = "SetWindowPlacement"
+    fn MonitorFromWindow(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn GetMonitorInfoW(monitor: u64, info: u64) -> i32 = "GetMonitorInfoW"
+    fn PeekMessageW(message: u64, hwnd: u64, least: u32, most: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn TranslateMessage(message: u64) -> i32 = "TranslateMessage"
+    fn DispatchMessageW(message: u64) -> i64 = "DispatchMessageW"
+    fn MapVirtualKeyW(code: u32, kind: u32) -> u32 = "MapVirtualKeyW"
+    fn LoadCursorW(instance: u64, name: u64) -> u64 = "LoadCursorW"
+    fn SetCursor(cursor: u64) -> u64 = "SetCursor"
+    fn ClipCursor(rect: u64) -> i32 = "ClipCursor"
+    fn SetCapture(hwnd: u64) -> u64 = "SetCapture"
+    fn ReleaseCapture() -> i32 = "ReleaseCapture"
+    fn RegisterRawInputDevices(devices: u64, n: u32, size: u32) -> i32 = "RegisterRawInputDevices"
+    fn GetRawInputData(input: u64, command: u32, data: u64, size: u64, header: u32) -> u32 = "GetRawInputData"
+}
+
+/// What only the window on Windows keeps.
+struct Win32 {
+    /// Shared with `window_proc`, at the places below.
+    told: u64 = 0u64
+    /// The first half of a character that takes two.
+    half: u32 = 0u32
+    /// Where the window was before it filled the screen.
+    place: u64 = 0u64
+    /// Where an absolute pointer, as over a remote desktop, was last.
+    absolute: [i32; 2] = [-1i32, -1i32]
+}
+
+// Places in what `window_proc` shares, each a u32.
+priv const LEAST_W: u64 = 0u64
+priv const LEAST_H: u64 = 4u64
+priv const CLOSING: u64 = 8u64
+priv const HIDDEN: u64 = 12u64
+priv const LEFT_IT: u64 = 16u64
+
+/// WS_OVERLAPPEDWINDOW, and WS_POPUP for the whole screen.
+priv const FRAMED: u32 = 13565952u32
+priv const BARE: u32 = 2147483648u32
+priv const VISIBLE: u32 = 268435456u32
+
+/// What Windows calls for its messages to the window.
+@target(os: "windows")
+@c_fn("dasp_window_proc")
+fn window_proc(hwnd: u64, message: u32, w: u64, l: i64) -> i64 {
+    provide { User, std.Unsafe } {
+        let told = User.GetWindowLongPtrW(hwnd, -21i32)
+        if told == 0u64 {
+            return User.DefWindowProcW(hwnd, message, w, l)
+        }
+        match message {
+            // WM_CLOSE: the program closes the window itself.
+            16u32 => {
+                app.raw.write(told + CLOSING, [1u32])
+                0i64
+            }
+            // WM_KILLFOCUS.
+            8u32 => {
+                app.raw.write(told + LEFT_IT, [1u32])
+                0i64
+            }
+            // WM_GETMINMAXINFO: the smallest size of the window.
+            36u32 => {
+                app.raw.write(l.to_u64() + 24u64, [app.raw.read<u32>(told + LEAST_W), app.raw.read<u32>(told + LEAST_H)])
+                0i64
+            }
+            // WM_SETCURSOR, over the inside of the window.
+            32u32 => {
+                if app.raw.read<u32>(told + HIDDEN) != 0u32 && (l & 65535i64) == 1i64 {
+                    let _ = User.SetCursor(0u64)
+                    return 1i64
+                }
+                User.DefWindowProcW(hwnd, message, w, l)
+            }
+            // WM_SYSCOMMAND with SC_KEYMENU: Alt and F10 do not stop the program in a menu.
+            274u32 if (w & 65520u64) == 61696u64 => 0i64
+            // WM_DPICHANGED: take the size Windows suggests.
+            736u32 => {
+                let r = l.to_u64()
+                let x = app.raw.read<i32>(r)
+                let y = app.raw.read<i32>(r + 4u64)
+                let _ = User.SetWindowPos(hwnd, 0u64, x, y, app.raw.read<i32>(r + 8u64) - x, app.raw.read<i32>(r + 12u64) - y, 20u32)
+                0i64
+            }
+            _ => User.DefWindowProcW(hwnd, message, w, l)
+        }
+    }
+}
+
+priv fn wide(mut w: Window, text: str) -> u64 needs { Desk, std.Unsafe } {
+    let from = w.pad.text(text)
+    let room = (text.len() + 1u64).to_i32()
+    let out = w.pad.room(text.len() * 2u64 + 2u64)
+    // Code page 65001 is UTF-8.
+    let _ = Kernel.MultiByteToWideChar(65001u32, 0u32, from, -1i32, out, room)
+    out
+}
+
+fn win_open(title: str, width: u32, height: u32) -> Window needs { Desk, app.raw.C, std.Unsafe } fails { app.pack.Trouble } {
+    let w = Window { pad: app.raw.Pad.new() }
+    // Sharp on every screen: the program measures in real pixels (PER_MONITOR_AWARE_V2).
+    let _ = User.SetProcessDpiAwarenessContext(-4i64)
+    w.display = Kernel.GetModuleHandleW(0u64)
+    let name = wide(mut w, "DASP")
+    // WNDCLASSEXW.
+    let class = w.pad.room(80u64)
+    app.raw.write(class, [80u32, 35u32])
+    app.raw.write(class + 8u64, [User.window_proc_address().raw()])
+    app.raw.write(class + 24u64, [w.display])
+    app.raw.write(class + 40u64, [User.LoadCursorW(0u64, 32512u64)])
+    app.raw.write(class + 64u64, [name])
+    // Fails only when the class is already there.
+    let _ = User.RegisterClassExW(class)
+    let heading = wide(mut w, title)
+    // CW_USEDEFAULT lets Windows place the window.
+    let anywhere = -2147483647i32 - 1i32
+    w.at = User.CreateWindowExW(0u32, name, heading, FRAMED, anywhere, anywhere, 100i32, 100i32, 0u64, 0u64, w.display, 0u64)
+    if w.at == 0u64 {
+        fail app.pack.Trouble { why: "No window could be opened." }
+    }
+    w.win.told = app.raw.C.alloc(32u64)
+    w.win.place = app.raw.C.alloc(48u64)
+    app.raw.write(w.win.told, [0u64, 0u64, 0u64, 0u64])
+    let dpi = User.GetDpiForWindow(w.at)
+    w.scale = dpi.to_f32() / 96.0
+    let least = framed(mut w, 760.0, 480.0, dpi)
+    app.raw.write(w.win.told, [least[0].to_u32(), least[1].to_u32()])
+    let _ = User.SetWindowLongPtrW(w.at, -21i32, w.win.told)
+    let size = framed(mut w, width.to_f32(), height.to_f32(), dpi)
+    // SWP_NOMOVE and SWP_NOZORDER.
+    let _ = User.SetWindowPos(w.at, 0u64, 0i32, 0i32, size[0], size[1], 6u32)
+    // Raw movement of mice: usage page 1, usage 2.
+    let mouse = w.pad.room(16u64)
+    app.raw.write(mouse, [1u16, 2u16])
+    app.raw.write(mouse + 8u64, [w.at])
+    let _ = User.RegisterRawInputDevices(mouse, 1u32, 16u32)
+    let _ = User.ShowWindow(w.at, 5i32)
+    let _ = User.SetForegroundWindow(w.at)
+    measure(mut w)
+    w
+}
+
+/// The size of a whole window whose inside is `w` by `h` points.
+priv fn framed(mut w: Window, width: f32, height: f32, dpi: u32) -> [i32; 2] needs { Desk, std.Unsafe } {
+    let r = w.pad.room(16u64)
+    app.raw.write(r + 8u64, [(width * w.scale).to_i32(), (height * w.scale).to_i32()])
+    let _ = User.AdjustWindowRectExForDpi(r, FRAMED, 0i32, 0u32, dpi)
+    [app.raw.read<i32>(r + 8u64) - app.raw.read<i32>(r), app.raw.read<i32>(r + 12u64) - app.raw.read<i32>(r + 4u64)]
+}
+
+priv fn measure(mut w: Window) needs { Desk, std.Unsafe } {
+    let r = w.pad.room(16u64)
+    let shown = User.IsIconic(w.at) == 0i32 && User.GetClientRect(w.at, r) != 0i32
+    w.size = if shown { [app.raw.read<u32>(r + 8u64), app.raw.read<u32>(r + 12u64)] } else { [0u32, 0u32] }
+    w.scale = User.GetDpiForWindow(w.at).to_f32() / 96.0
+}
+
+fn win_poll(mut w: Window, mut s: app.input.State) needs { Desk, std.Unsafe } {
+    let m = w.pad.room(48u64)
+    // PM_REMOVE.
+    while User.PeekMessageW(m, 0u64, 0u32, 0u32, 1u32) != 0i32 {
+        win_message(mut w, mut s, m)
+        let _ = User.TranslateMessage(m)
+        let _ = User.DispatchMessageW(m)
+    }
+    s.closing = s.closing || app.raw.read<u32>(w.win.told + CLOSING) != 0u32
+    s.focused = User.GetFocus() == w.at
+    if app.raw.read<u32>(w.win.told + LEFT_IT) != 0u32 {
+        app.raw.write(w.win.told + LEFT_IT, [0u32])
+        w.let_go(mut s)
+        if w.hold {
+            let _ = User.ClipCursor(0u64)
+        }
+    }
+    measure(mut w)
+    // Windows lets the pointer out again when focus or size change.
+    if w.hold && s.focused {
+        clip(mut w)
+    }
+}
+
+priv fn win_message(mut w: Window, mut s: app.input.State, m: u64) needs { Desk, std.Unsafe } {
+    let message = app.raw.read<u32>(m + 8u64)
+    let wp = app.raw.read<u64>(m + 16u64)
+    let lp = app.raw.read<u64>(m + 24u64)
+    match message {
+        // WM_KEYDOWN, WM_KEYUP, and the same with Alt.
+        256u32 | 260u32 => w.press(mut s, place_of(wp, lp)),
+        257u32 | 261u32 => w.release(mut s, place_of(wp, lp)),
+        // WM_CHAR.
+        258u32 => win_char(mut w, mut s, (wp & 65535u64).to_u32()),
+        // WM_MOUSEMOVE, and the left button, which keeps the pointer's messages coming while it is down.
+        512u32 => win_pointer(mut w, mut s, m),
+        513u32 => {
+            win_pointer(mut w, mut s, m)
+            let _ = User.SetCapture(w.at)
+            s.button(true)
+        }
+        514u32 => {
+            win_pointer(mut w, mut s, m)
+            let _ = User.ReleaseCapture()
+            s.button(false)
+        }
+        // WM_MOUSEWHEEL: 120 a notch, in the upper half.
+        522u32 => { s.input.wheel += app.raw.read<i16>(m + 18u64).to_f32() / 120.0 }
+        // WM_INPUT.
+        255u32 => win_raw(mut w, mut s, lp),
+        _ => {}
+    }
+}
+
+/// The scan code of a key message, as Linux numbers places.
+priv fn place_of(wp: u64, lp: u64) -> u32 needs { Desk } {
+    let scan = ((lp >> 16u64) & 255u64).to_u32()
+    // Some made-up key presses carry no scan code.
+    let scan = if scan == 0u32 { User.MapVirtualKeyW((wp & 65535u64).to_u32(), 0u32) } else { scan }
+    if (lp & 16777216u64) == 0u64 {
+        return scan
+    }
+    match scan {
+        28u32 => 96u32
+        29u32 => 97u32
+        71u32 => 102u32
+        72u32 => 103u32
+        73u32 => 104u32
+        75u32 => 105u32
+        77u32 => 106u32
+        79u32 => 107u32
+        80u32 => 108u32
+        // The rest of the extended keys do nothing here.
+        _ => scan + 256u32
+    }
+}
+
+/// UTF-16 units, made into UTF-8.
+priv fn win_char(mut w: Window, mut s: app.input.State, unit: u32) {
+    if unit >= 55296u32 && unit < 56320u32 {
+        w.win.half = unit
+        return
+    }
+    let c = if unit >= 56320u32 && unit < 57344u32 { 65536u32 + (w.win.half - 55296u32) * 1024u32 + (unit - 56320u32) } else { unit }
+    let b: Vec<u8> = []
+    if c < 128u32 {
+        b.push(c.to_u8())
+    } else if c < 2048u32 {
+        b.push((192u32 | (c >> 6u32)).to_u8())
+        b.push((128u32 | (c & 63u32)).to_u8())
+    } else if c < 65536u32 {
+        b.push((224u32 | (c >> 12u32)).to_u8())
+        b.push((128u32 | ((c >> 6u32) & 63u32)).to_u8())
+        b.push((128u32 | (c & 63u32)).to_u8())
+    } else {
+        b.push((240u32 | (c >> 18u32)).to_u8())
+        b.push((128u32 | ((c >> 12u32) & 63u32)).to_u8())
+        b.push((128u32 | ((c >> 6u32) & 63u32)).to_u8())
+        b.push((128u32 | (c & 63u32)).to_u8())
+    }
+    s.typed(b)
+}
+
+priv fn win_pointer(mut w: Window, mut s: app.input.State, m: u64) needs { std.Unsafe } {
+    let at = [app.raw.read<i16>(m + 24u64).to_f32(), app.raw.read<i16>(m + 26u64).to_f32()]
+    // While it is held, raw input tells how far it went.
+    if !w.hold {
+        s.moved = [s.moved[0] + at[0] - w.last[0], s.moved[1] + at[1] - w.last[1]]
+    }
+    w.last = at
+    s.input.mouse = at
+}
+
+priv fn win_raw(mut w: Window, mut s: app.input.State, input: u64) needs { Desk, std.Unsafe } {
+    // RAWINPUT of a mouse: a header of 24 bytes, flags, buttons, then the movement.
+    let data = w.pad.room(64u64)
+    let size = w.pad.put(64u32)
+    let got = User.GetRawInputData(input, 268435459u32, data, size, 24u32)
+    if !w.hold || got == 4294967295u32 || app.raw.read<u32>(data) != 0u32 {
+        return
+    }
+    let at = [app.raw.read<i32>(data + 36u64), app.raw.read<i32>(data + 40u64)]
+    // MOUSE_MOVE_ABSOLUTE: the numbers are places from 0 to 65535, not steps.
+    if (app.raw.read<u16>(data + 24u64) & 1u16) != 0u16 {
+        if w.win.absolute[0] >= 0i32 {
+            s.moved[0] += (at[0] - w.win.absolute[0]).to_f32() / 65535.0 * w.size[0].to_f32()
+            s.moved[1] += (at[1] - w.win.absolute[1]).to_f32() / 65535.0 * w.size[1].to_f32()
+        }
+        w.win.absolute = at
+    } else {
+        s.moved[0] += at[0].to_f32()
+        s.moved[1] += at[1].to_f32()
+    }
+}
+
+/// Keeps the pointer inside the window.
+priv fn clip(mut w: Window) needs { Desk, std.Unsafe } {
+    let r = w.pad.room(16u64)
+    let _ = User.GetClientRect(w.at, r)
+    let _ = User.ClientToScreen(w.at, r)
+    let _ = User.ClientToScreen(w.at, r + 8u64)
+    let _ = User.ClipCursor(r)
+}
+
+fn win_hold(mut w: Window) needs { Desk, std.Unsafe } {
+    app.raw.write(w.win.told + HIDDEN, [if w.hold { 1u32 } else { 0u32 }])
+    w.win.absolute = [-1i32, -1i32]
+    if w.hold {
+        let _ = User.SetCursor(0u64)
+        clip(mut w)
+    } else {
+        let _ = User.ClipCursor(0u64)
+        let _ = User.SetCursor(User.LoadCursorW(0u64, 32512u64))
+    }
+}
+
+/// A window without a frame over the whole of its monitor, and back to where it was.
+fn win_full(mut w: Window) needs { Desk, std.Unsafe } {
+    // SWP_FRAMECHANGED and SWP_NOZORDER.
+    if w.full {
+        app.raw.write(w.win.place, [44u32])
+        let _ = User.GetWindowPlacement(w.at, w.win.place)
+        let info = w.pad.room(40u64)
+        app.raw.write(info, [40u32])
+        let _ = User.GetMonitorInfoW(User.MonitorFromWindow(w.at, 2u32), info)
+        let x = app.raw.read<i32>(info + 4u64)
+        let y = app.raw.read<i32>(info + 8u64)
+        // GWL_STYLE.
+        let _ = User.SetWindowLongPtrW(w.at, -16i32, (BARE | VISIBLE).to_u64())
+        let _ = User.SetWindowPos(w.at, 0u64, x, y, app.raw.read<i32>(info + 12u64) - x, app.raw.read<i32>(info + 16u64) - y, 36u32)
+    } else {
+        let _ = User.SetWindowLongPtrW(w.at, -16i32, (FRAMED | VISIBLE).to_u64())
+        let _ = User.SetWindowPlacement(w.at, w.win.place)
+        // Also SWP_NOMOVE and SWP_NOSIZE.
+        let _ = User.SetWindowPos(w.at, 0u64, 0i32, 0i32, 0i32, 0i32, 39u32)
+    }
+}
+
+fn win_close(move w: Window) needs { Desk, app.raw.C, std.Unsafe } {
+    let _ = User.ClipCursor(0u64)
+    let _ = User.SetWindowLongPtrW(w.at, -21i32, 0u64)
+    let _ = User.DestroyWindow(w.at)
+    app.raw.C.release(w.win.told)
+    app.raw.C.release(w.win.place)
+}

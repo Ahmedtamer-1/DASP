@@ -1,0 +1,165 @@
+/// Meshes on the card, in the form the programs in `shaders` read them.
+namespace app.mesh
+
+// What rays meet, as bits.
+pub const BODY: u32 = 1u32
+pub const CLOTH: u32 = 2u32
+pub const MANE: u32 = 4u32
+pub const THINGS: u32 = 8u32
+/// Rays do not meet it.
+pub const NEVER: u32 = 0u32
+
+/// A point as it was made, the same as `Rest` in common.glsl.
+@repr(C)
+@derive(Copy)
+pub struct Rest {
+    at: [f32; 3] = [0.0, 0.0, 0.0]
+    arm: f32 = 0.0
+    info: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    dye: u32 = 0u32
+    marks: u32 = 0u32
+    bone: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    share: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    shaped: [f32; 3] = [0.0, 0.0, 0.0]
+    nrm: [f32; 3] = [0.0, 0.0, 0.0]
+}
+pub fn three(v: math.Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
+
+/// The same as `Mesh` in common.glsl.
+@repr(C)
+@derive(Copy)
+pub struct Mesh {
+    rest: u64 = 0u64
+    live: u64 = 0u64
+    was: u64 = 0u64
+    index: u64 = 0u64
+    model: math.Mat4 = math.Mat4.IDENTITY
+    model_was: math.Mat4 = math.Mat4.IDENTITY
+    tint: [f32; 3] = [0.0, 0.0, 0.0]
+    mode: i32 = 0
+    accent: [f32; 3] = [0.0, 0.0, 0.0]
+    cut: i32 = 0
+    stuff: i32 = 0
+    art: i32 = 0
+    tex: i32 = 0
+    creases: i32 = 0
+    tuck: f32 = -9.0
+    pull: f32 = 0.0
+    behind: f32 = 0.0
+    sheer: f32 = 0.0
+    glow: [f32; 3] = [0.0, 0.0, 0.0]
+    metal: f32 = 0.0
+    rough: f32 = 0.8
+    flags: i32 = 0
+    spare: [f32; 2] = [0.0, 0.0]
+}
+
+/// A rounder copy of a garment. See refine.comp.
+pub struct Fine { coarse: app.gpu.Buffer, links: app.gpu.Buffer, count: u32 }
+pub struct Piece {
+    rest: app.gpu.Buffer
+    live: [app.gpu.Buffer; 2]
+    index: app.gpu.Buffer
+    tris: u32
+    count: u32
+    posed: bool
+    sim: bool
+    up: [app.gpu.Buffer; 2]
+    /// What the simulation made of it, 8 numbers a point.
+    next: Vec<f32>
+    mesh: Mesh
+    mask: u32
+    hidden: bool
+    accel: app.gpu.Accel
+    fine: Option<Fine>
+}
+/// A piece of a character, moved by its bones or by the simulation.
+pub fn Piece.new(mut g: app.gpu.Gpu, rest: Vec<Rest>, index: Vec<u32>, sim: bool, mask: u32, mesh: Mesh) -> Piece needs { app.gpu.Card, std.Unsafe } {
+    let usage = g.geometry_usage()
+    let bytes = rest.len() * 32u64
+    Piece {
+        rest: g.fixed(rest), live: [g.buffer(bytes, usage, .Card), g.buffer(bytes, usage, .Card)], index: g.fixed(index), tris: (index.len() / 3u64).to_u32(), count: rest.len().to_u32()
+        posed: true, sim, up: [app.gpu.Buffer {}, app.gpu.Buffer {}], next: [], mesh, mask, hidden: false, accel: app.gpu.Accel {}, fine: .None
+    }
+}
+/// Scenery: points, normals, and texture places, eight numbers a point. `cloth` is streamed every frame.
+pub fn Piece.scenery(mut g: app.gpu.Gpu, points: Vec<f32>, index: Vec<u32>, cloth: bool, mesh: Mesh) -> Piece needs { app.gpu.Card, std.Unsafe } {
+    let n = points.len() / 8u64
+    let rest: Vec<Rest> = Vec.with_capacity(n)
+    let live: Vec<f32> = Vec.with_capacity(n * 8u64)
+    for i in 0u64..n {
+        let p = points.view_of()[i * 8u64..i * 8u64 + 8u64]
+        rest.push(Rest { at: [p[0], p[1], p[2]], info: [p[6], p[7], 0.0, 0.0], shaped: [p[0], p[1], p[2]], nrm: [p[3], p[4], p[5]] })
+        for x in [p[0], p[1], p[2], p[3], p[4], p[5], 0.0, 0.0] {
+            live.push(x)
+        }
+    }
+    let usage = g.geometry_usage()
+    let bytes = live.len() * 4u64
+    let a = if cloth { g.buffer(bytes, usage, .Upload) } else { g.fixed(live) }
+    let b = if cloth { g.buffer(bytes, usage, .Upload) } else { a }
+    Piece {
+        rest: g.fixed(rest), live: [a, b], index: g.fixed(index), tris: (index.len() / 3u64).to_u32(), count: n.to_u32()
+        posed: false, sim: cloth, up: [app.gpu.Buffer {}, app.gpu.Buffer {}], next: live, mesh, mask: THINGS, hidden: false, accel: app.gpu.Accel {}, fine: .None
+    }
+}
+pub fn Piece.free(p: Piece, mut g: app.gpu.Gpu) {
+    for b in [p.rest, p.live[0], p.index, p.up[0], p.up[1]] {
+        g.free(b)
+    }
+    if p.live[1].raw != p.live[0].raw {
+        g.free(p.live[1])
+    }
+    g.free_accel(p.accel)
+    if p.fine is .Some(f) {
+        g.free(f.coarse)
+        g.free(f.links)
+    }
+}
+/// Adds the rounder copy.
+pub fn Piece.refine(mut p: Piece, mut g: app.gpu.Gpu, rest: Vec<Rest>, seams: app.body.Seams, seen: [u32]) needs { app.gpu.Card, std.Unsafe } {
+    let usage = g.geometry_usage()
+    p.count = seams.count().to_u32()
+    for i in 0u64..2u64 {
+        g.free(p.live[i])
+        p.live[i] = g.buffer(seams.count() * 32u64, usage, .Card)
+    }
+    p.fine = .Some(Fine { coarse: g.buffer(rest.len() * 32u64, usage, .Card), links: g.fixed(seams.links), count: rest.len().to_u32() })
+    p.resculpt(mut g, rest, seams)
+    p.set_index(mut g, seen, seams)
+}
+priv fn mid(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5] }
+/// Gives it new resting points. The patterns stay where they were, so only the pose of what is fixed needs the new shape.
+pub fn Piece.resculpt(mut p: Piece, mut g: app.gpu.Gpu, rest: Vec<Rest>, seams: app.body.Seams) needs { app.gpu.Card, std.Unsafe } {
+    g.free(p.rest)
+    if p.fine is .None {
+        p.rest = g.fixed(rest)
+        return
+    }
+    let all: Vec<Rest> = Vec.with_capacity(seams.count())
+    all.append_copy(rest)
+    for k in rest.len()..seams.count() {
+        let a = rest[seams.links[k][0].to_u64()]
+        let b = rest[seams.links[k][1].to_u64()]
+        let info = a.info
+        for i in 0u64..4u64 {
+            if std.f32.abs(a.info[i] - b.info[i]) <= 1000.0 {
+                info[i] = (a.info[i] + b.info[i]) * 0.5
+            }
+        }
+        all.push(Rest { at: mid(a.at, b.at), shaped: mid(a.shaped, b.shaped), nrm: mid(a.nrm, b.nrm), arm: (a.arm + b.arm) * 0.5, info, ..a })
+    }
+    p.rest = g.fixed(all)
+}
+pub fn Piece.set_index(mut p: Piece, mut g: app.gpu.Gpu, index: [u32], seams: app.body.Seams) needs { app.gpu.Card, std.Unsafe } {
+    let all = if p.fine is .Some(_) { seams.split(index) } else { index.to_vec() }
+    g.free(p.index)
+    g.free_accel(p.accel)
+    p.accel = app.gpu.Accel {}
+    p.tris = (all.len() / 3u64).to_u32()
+    p.index = if all.is_empty() { g.fixed([0u32, 0u32, 0u32]) } else { g.fixed(all) }
+}
+test "the card and the program agree on sizes" {
+    assert std.mem.size_of<Rest>() == 72u64
+    assert std.mem.size_of<Mesh>() == 256u64
+}

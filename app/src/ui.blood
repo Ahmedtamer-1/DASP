@@ -1,0 +1,871 @@
+/// The interface: frosted panels, text, sliders, and the rest, drawn anew every frame. All sizes are in points,
+/// which `unit` turns into pixels.
+namespace app.ui
+
+@derive(Copy, Eq)
+pub struct Rect { x: f32, y: f32, w: f32, h: f32 }
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect { Rect { x, y, w, h } }
+pub fn Rect.has(r: Rect, p: [f32; 2]) -> bool { p[0] >= r.x && p[1] >= r.y && p[0] < r.x + r.w && p[1] < r.y + r.h }
+pub fn Rect.inset(r: Rect, d: f32) -> Rect { rect(r.x + d, r.y + d, r.w - 2.0 * d, r.h - 2.0 * d) }
+pub fn Rect.mid(r: Rect) -> [f32; 2] { [r.x + r.w * 0.5, r.y + r.h * 0.5] }
+
+@derive(Copy, Eq)
+pub enum Weight { Regular, Medium, Bold }
+priv const FONTS: [str; 3] = ["fonts/Inter-Regular.ttf", "fonts/Inter-Medium.ttf", "fonts/Inter-SemiBold.ttf"]
+priv fn place_of(w: Weight) -> u64 {
+    match w {
+        .Regular => 0u64
+        .Medium => 1u64
+        .Bold => 2u64
+    }
+}
+
+pub const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+/// White with this much cover.
+pub fn ink(a: f32) -> [f32; 4] { [1.0, 1.0, 1.0, a] }
+pub fn shade(l: f32, a: f32) -> [f32; 4] { [l, l, l, a] }
+priv fn lay(c: [f32; 4]) -> [f32; 4] { [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]] }
+
+priv const ATLAS: u64 = 2048u64
+priv const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6]
+
+/// A letter on the sheet of letters.
+@derive(Copy)
+priv struct Glyph { uv: [f32; 4] = [0.0; 4], w: f32 = 0.0, h: f32 = 0.0, dx: f32 = 0.0, dy: f32 = 0.0, advance: f32 = 0.0 }
+
+/// The fonts, and every letter that was drawn so far.
+priv struct Letters {
+    fonts: text.font.Store
+    faces: Vec<text.font.FaceId>
+    scratch: text.font.Scratch
+    glyphs: Map<u64, Glyph>
+    atlas: Vec<u8>
+    /// Where the next letter goes, and how tall the row is.
+    pen: [u64; 3]
+    dirty: bool
+}
+
+/// Straight pieces of the outline of a letter, in the units of the font.
+priv struct Path {
+    /// How many pixels a unit of the font is.
+    scale: f32
+    lines: Vec<[f32; 4]>
+    start: [f32; 2] = [0.0, 0.0]
+    at: [f32; 2] = [0.0, 0.0]
+}
+priv fn Path.to(mut p: Path, x: f32, y: f32) {
+    p.lines.push([p.at[0], p.at[1], x, y])
+    p.at = [x, y]
+}
+impl text.font.OutlineSink for Path {
+    fn move_to(mut p: Path, x: f32, y: f32) {
+        p.start = [x, y]
+        p.at = [x, y]
+    }
+    fn line_to(mut p: Path, x: f32, y: f32) { p.to(x, y) }
+    fn quad_to(mut p: Path, cx: f32, cy: f32, x: f32, y: f32) {
+        let a = p.at
+        let bend = std.f32.abs(a[0] - 2.0 * cx + x) + std.f32.abs(a[1] - 2.0 * cy + y)
+        // So many pieces that none is further than a twentieth of a pixel from the curve.
+        let n = std.f32.max(std.f32.ceil(std.f32.sqrt(bend * p.scale * 5.0)), 1.0).to_u64()
+        for k in 1u64..(n + 1u64) {
+            let t = k.to_f32() / n.to_f32()
+            let s = 1.0 - t
+            p.to(s * s * a[0] + 2.0 * s * t * cx + t * t * x, s * s * a[1] + 2.0 * s * t * cy + t * t * y)
+        }
+    }
+    // TrueType outlines have no cubic curves.
+    fn cubic_to(mut p: Path, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) { p.to(x, y) }
+    fn close(mut p: Path) {
+        if p.at[0] != p.start[0] || p.at[1] != p.start[1] {
+            p.to(p.start[0], p.start[1])
+        }
+    }
+}
+
+/// Adds the area to the right of one line to a field of `w` cells a row. Summed up along the field, this is how much
+/// of each pixel the shape covers.
+priv fn edge(mut a: Vec<f32>, w: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f32) {
+    if std.f32.abs(y0 - y1) <= 1e-7 {
+        return
+    }
+    let down = y0 < y1
+    let dir: f32 = if down { 1.0 } else { -1.0 }
+    let top_x = if down { x0 } else { x1 }
+    let top_y = if down { y0 } else { y1 }
+    let low_x = if down { x1 } else { x0 }
+    let low_y = if down { y1 } else { y0 }
+    let dxdy = (low_x - top_x) / (low_y - top_y)
+    let x = if top_y < 0.0 { top_x - top_y * dxdy } else { top_x }
+    let first = std.f32.max(top_y, 0.0).to_u64()
+    let end = std.num.min(h, std.f32.max(std.f32.ceil(low_y), 0.0).to_u64())
+    let widest = w.to_f32()
+    for y in first..end {
+        let row = y * w
+        let dy = std.f32.min((y + 1u64).to_f32(), low_y) - std.f32.max(y.to_f32(), top_y)
+        let next = x + dxdy * dy
+        let d = dy * dir
+        let a0 = std.f32.clamp(std.f32.min(x, next), 0.0, widest)
+        let a1 = std.f32.clamp(std.f32.max(x, next), 0.0, widest)
+        let left = std.f32.floor(a0)
+        let right = std.f32.ceil(a1)
+        let i = left.to_u64()
+        let j = right.to_u64()
+        if j <= i + 1u64 {
+            let mid = 0.5 * (a0 + a1) - left
+            a[row + i] += d - d * mid
+            a[row + i + 1u64] += d * mid
+        } else {
+            let s = 1.0 / (a1 - a0)
+            let f0 = a0 - left
+            let part = 0.5 * s * (1.0 - f0) * (1.0 - f0)
+            let f1 = a1 - right + 1.0
+            let last = 0.5 * s * f1 * f1
+            a[row + i] += d * part
+            if j == i + 2u64 {
+                a[row + i + 1u64] += d * (1.0 - part - last)
+            } else {
+                let second = s * (1.5 - f0)
+                a[row + i + 1u64] += d * (second - part)
+                for k in (i + 2u64)..(j - 1u64) {
+                    a[row + k] += d * s
+                }
+                let so_far = second + (j - i - 3u64).to_f32() * s
+                a[row + j - 1u64] += d * (1.0 - so_far - last)
+            }
+            a[row + j] += d * last
+        }
+        x = next
+    }
+}
+
+/// A letter as cover from 0 to 255, and where it sits: its left edge and its bottom from the start of the baseline.
+priv struct Bitmap { bits: Vec<u8> = [], w: u64 = 0u64, h: u64 = 0u64, left: f32 = 0.0, bottom: f32 = 0.0 }
+
+priv fn raster(p: Path) -> Bitmap {
+    if p.lines.is_empty() {
+        return Bitmap {}
+    }
+    let lo: [f32; 2] = [1e9, 1e9]
+    let hi: [f32; 2] = [-1e9, -1e9]
+    for l in p.lines {
+        for k in 0u64..2u64 {
+            lo[k] = std.f32.min(lo[k], std.f32.min(l[k], l[k + 2u64]))
+            hi[k] = std.f32.max(hi[k], std.f32.max(l[k], l[k + 2u64]))
+        }
+    }
+    let s = p.scale
+    let left = std.f32.floor(lo[0] * s)
+    let bottom = std.f32.floor(lo[1] * s)
+    let w = (std.f32.ceil(hi[0] * s) - left).to_u64()
+    let h = (std.f32.ceil(hi[1] * s) - bottom).to_u64()
+    if w == 0u64 || h == 0u64 {
+        return Bitmap {}
+    }
+    let area: Vec<f32> = Vec.filled(w * h + 4u64, 0.0)
+    let top = bottom + h.to_f32()
+    for l in p.lines {
+        edge(mut area, w, h, l[0] * s - left, top - l[1] * s, l[2] * s - left, top - l[3] * s)
+    }
+    let bits: Vec<u8> = Vec.with_capacity(w * h)
+    let sum: f32 = 0.0
+    for i in 0u64..(w * h) {
+        sum += area[i]
+        bits.push((std.f32.min(std.f32.abs(sum), 1.0) * 255.9).to_u8())
+    }
+    Bitmap { bits, w, h, left, bottom }
+}
+
+priv fn Letters.new(assets: str) -> Letters needs { std.sys.Fs } fails { app.pack.Trouble } {
+    let fonts = text.font.Store.new()
+    let faces: Vec<text.font.FaceId> = []
+    for name in FONTS {
+        let data = app.pack.own_file(assets, name)?
+        let id = try { fonts.insert(move data)? } catch { text.font.Error { .. } => fail app.pack.Trouble { why: "$name is broken" } }
+        faces.push(id)
+    }
+    Letters { fonts, faces, scratch: text.font.Scratch.new(), glyphs: Map.new(), atlas: Vec.filled(ATLAS * ATLAS, 0u8), pen: [1u64, 1u64, 0u64], dirty: true }
+}
+/// How far the pen moves for a letter, in pixels.
+priv fn Letters.advance(l: Letters, weight: Weight, code: u32, px: f32) -> f32 {
+    let .Some(face) = l.fonts.face(l.faces[place_of(weight)]) else { return 0.0 }
+    let glyph = face.glyph_id(code) ?? text.font.GlyphId.NOTDEF
+    face.advance_width(glyph).to_f32() * (px / face.metrics().units_per_em.to_f32())
+}
+priv fn Letters.draw(mut l: Letters, weight: Weight, code: u32, px: f32) -> Bitmap {
+    let .Some(face) = l.fonts.face(l.faces[place_of(weight)]) else { return Bitmap {} }
+    let glyph = face.glyph_id(code) ?? text.font.GlyphId.NOTDEF
+    let path = Path { scale: px / face.metrics().units_per_em.to_f32(), lines: [] }
+    try { face.outline_into(glyph, mut l.scratch, mut path)? } catch { text.font.Error { .. } => return Bitmap {} }
+    raster(path)
+}
+/// The letter on the sheet, drawn onto it when it is new.
+priv fn Letters.glyph(mut l: Letters, weight: Weight, code: u32, px: f32) -> Glyph {
+    let key = (place_of(weight) << 56u64) | (code.to_u64() << 24u64) | (px * 4.0).to_u64()
+    if l.glyphs.lookup(key) is .Some(g) {
+        return g
+    }
+    let b = l.draw(weight, code, px)
+    if l.pen[0] + b.w + 2u64 > ATLAS {
+        l.pen = [1u64, l.pen[1] + l.pen[2] + 1u64, 0u64]
+    }
+    if l.pen[1] + b.h + 2u64 > ATLAS {
+        // Full: begin again. This can only happen after many changes of size.
+        l.glyphs.clear()
+        l.atlas = Vec.filled(ATLAS * ATLAS, 0u8)
+        l.pen = [1u64, 1u64, 0u64]
+    }
+    let x = l.pen[0]
+    let y = l.pen[1]
+    for r in 0u64..b.h {
+        for c in 0u64..b.w {
+            l.atlas[(y + r) * ATLAS + x + c] = b.bits[r * b.w + c]
+        }
+    }
+    l.pen = [x + b.w + 2u64, y, std.num.max(l.pen[2], b.h + 1u64)]
+    if b.w > 0u64 {
+        l.dirty = true
+    }
+    let side = ATLAS.to_f32()
+    let g = Glyph {
+        uv: [x.to_f32() / side, y.to_f32() / side, (x + b.w).to_f32() / side, (y + b.h).to_f32() / side]
+        w: b.w.to_f32(), h: b.h.to_f32(), dx: b.left, dy: -b.bottom - b.h.to_f32(), advance: l.advance(weight, code, px)
+    }
+    l.glyphs.insert(key, g)
+    g
+}
+
+/// The parts of a text that are one letter each.
+pub fn pieces(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    while from < s.len() {
+        let to = from + 1u64
+        // A byte that is not the first of its letter begins with the bits 10.
+        while to < s.len() && (s.byte(to) & 192u8) == 128u8 {
+            to += 1u64
+        }
+        out.push(s[from..to].clone())
+        from = to
+    }
+    out
+}
+priv fn codes(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+priv fn is_control(code: u32) -> bool { code < 32u32 || (code >= 127u32 && code < 160u32) }
+
+@overflow(wrap)
+pub fn id(s: str) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    for i in 0u64..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+/// Whether a dial or a color changed, was taken hold of, or was let go.
+@derive(Copy, Eq)
+pub struct Moved { now: bool = false, begun: bool = false, ended: bool = false }
+/// Whether the pointer is over something, and whether it was clicked.
+@derive(Copy)
+pub struct Touch { over: bool, hit: bool }
+/// How far a part was asked to scroll, and how far it can.
+@derive(Copy)
+priv struct Scroll { goal: f32 = 0.0, most: f32 = 0.0 }
+
+pub struct Ui {
+    priv letters: Letters
+    priv image: Option<app.gpu.Image> = .None
+    pub quads: Vec<app.render.Quad> = []
+    priv clip: Vec<[f32; 4]> = []
+    pub input: app.input.Input = app.input.Input {}
+    pub unit: f32 = 1.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    priv dt: f32 = 0.0
+    priv at: [f32; 2] = [-1.0, -1.0]
+    /// What the pointer holds.
+    pub held: u64 = 0u64
+    pub typing: u64 = 0u64
+    priv glow: Map<u64, f32>
+    priv scroll: Map<u64, Scroll>
+    priv fade: f32 = 1.0
+    /// Something of the interface is under the pointer.
+    pub covered: bool = false
+    pub shield: bool = false
+}
+
+pub fn Ui.new(assets: str) -> Ui needs { std.sys.Fs } fails { app.pack.Trouble } {
+    Ui { letters: Letters.new(assets)?, glow: Map.new(), scroll: Map.new() }
+}
+pub fn Ui.begin(mut ui: Ui, move input: app.input.Input, w: u32, h: u32, unit: f32, dt: f32) {
+    ui.quads.clear()
+    ui.clip.clear()
+    ui.unit = unit
+    ui.dt = dt
+    ui.w = w.to_f32() / unit
+    ui.h = h.to_f32() / unit
+    ui.at = [input.mouse[0] / unit, input.mouse[1] / unit]
+    ui.input = move input
+    ui.covered = false
+    ui.shield = false
+    ui.fade = 1.0
+    if ui.input.pressed {
+        ui.typing = 0u64
+    }
+}
+pub fn Ui.end(mut ui: Ui) {
+    if !ui.input.down {
+        ui.held = 0u64
+    }
+}
+pub fn Ui.pointer(ui: Ui) -> [f32; 2] { ui.at }
+pub fn Ui.faded(mut ui: Ui, a: f32) { ui.fade = a }
+/// Sends new letters to the card. Returns the place of the letters among the textures.
+pub fn Ui.sheet(mut ui: Ui, mut g: app.gpu.Gpu) -> u32 needs { app.gpu.Card, std.Unsafe } {
+    let side = ATLAS.to_u32()
+    if ui.image is .Some(im) {
+        if ui.letters.dirty {
+            g.fill(im, ui.letters.atlas)
+        }
+    } else {
+        ui.image = .Some(g.texture(side, side, app.vk.FORMAT_R8_UNORM, ui.letters.atlas, .Clamp, false))
+    }
+    ui.letters.dirty = false
+    if ui.image is .Some(im) { im.tex } else { 0u32 }
+}
+priv fn Ui.last_clip(ui: Ui) -> [f32; 4] { if ui.clip.is_empty() { NO_CLIP } else { ui.clip[ui.clip.len() - 1u64] } }
+priv fn Ui.push(mut ui: Ui, r: Rect, move q: app.render.Quad) {
+    let u = ui.unit
+    q.b = [r.x * u, r.y * u, r.w * u, r.h * u]
+    q.clip = ui.last_clip()
+    q.radius *= u
+    q.width *= u
+    if ui.fade < 1.0 {
+        if q.kind == 1.0 {
+            return
+        }
+        for i in 0u64..4u64 {
+            q.from[i] *= ui.fade
+            q.to[i] *= ui.fade
+        }
+    }
+    ui.quads.push(q)
+}
+pub fn Ui.clip_to(mut ui: Ui, r: Rect) {
+    let u = ui.unit
+    let c = ui.last_clip()
+    ui.clip.push([std.f32.max(c[0], r.x * u), std.f32.max(c[1], r.y * u), std.f32.min(c[2], (r.x + r.w) * u), std.f32.min(c[3], (r.y + r.h) * u)])
+}
+pub fn Ui.unclip(mut ui: Ui) {
+    if !ui.clip.is_empty() {
+        ui.clip.truncate(ui.clip.len() - 1u64)
+    }
+}
+pub fn Ui.over(ui: Ui, r: Rect) -> bool {
+    let u = ui.unit
+    let c = ui.last_clip()
+    let seen = ui.at[0] * u >= c[0] && ui.at[1] * u >= c[1] && ui.at[0] * u < c[2] && ui.at[1] * u < c[3]
+    seen && !ui.shield && r.has(ui.at)
+}
+/// Eases towards `goal`, remembered under a name.
+pub fn Ui.ease(mut ui: Ui, id: u64, goal: f32) -> f32 {
+    let k = 1.0 - std.f32.exp(-ui.dt * 14.0)
+    let v = ui.glow.lookup(id) ?? goal
+    v += (goal - v) * k
+    ui.glow.insert(id, v)
+    v
+}
+/// 1 while a thing is so, eased, and remembered under a name.
+priv fn Ui.eased(mut ui: Ui, id: u64, on: bool) -> f32 { ui.ease(id, if on { 1.0 } else { 0.0 }) }
+
+// --- Shapes ---
+
+/// A sheet of frosted glass.
+pub fn Ui.glass(mut ui: Ui, r: Rect, radius: f32) { ui.tinted(r, radius, shade(0.05, 0.32)) }
+pub fn Ui.tinted(mut ui: Ui, r: Rect, radius: f32, tint: [f32; 4]) {
+    if ui.over(r) {
+        ui.covered = true
+    }
+    ui.push(r, app.render.Quad { from: tint, radius, kind: 1.0 })
+}
+pub fn Ui.fill(mut ui: Ui, r: Rect, radius: f32, c: [f32; 4]) { ui.push(r, app.render.Quad { from: lay(c), to: lay(c), radius }) }
+pub fn Ui.fade_fill(mut ui: Ui, r: Rect, radius: f32, top: [f32; 4], bottom: [f32; 4]) { ui.push(r, app.render.Quad { from: lay(top), to: lay(bottom), radius }) }
+pub fn Ui.ring(mut ui: Ui, r: Rect, radius: f32, width: f32, c: [f32; 4]) { ui.push(r, app.render.Quad { from: lay(c), to: lay(c), radius, width }) }
+pub fn Ui.line(mut ui: Ui, a: [f32; 2], b: [f32; 2], width: f32, c: [f32; 4]) {
+    let u = ui.unit
+    let w = width
+    let r = rect(std.f32.min(a[0], b[0]) - w, std.f32.min(a[1], b[1]) - w, std.f32.abs(a[0] - b[0]) + 2.0 * w, std.f32.abs(a[1] - b[1]) + 2.0 * w)
+    ui.push(r, app.render.Quad { from: lay(c), uv: [a[0] * u, a[1] * u, b[0] * u, b[1] * u], width, kind: 3.0 })
+}
+pub fn Ui.picture(mut ui: Ui, r: Rect, radius: f32, tex: u32, uv: [f32; 4], alpha: f32) {
+    ui.push(r, app.render.Quad { from: [1.0, 1.0, 1.0, alpha], uv, radius, kind: 4.0, more: tex.to_f32() })
+}
+
+// --- Text ---
+
+pub fn Ui.width(ui: Ui, s: str, size: f32, weight: Weight) -> f32 {
+    let px = size * ui.unit
+    let sum: f32 = 0.0
+    for c in codes(s) {
+        sum += ui.letters.advance(weight, c, px)
+    }
+    sum / ui.unit
+}
+/// `y` is the middle of the line of text. Returns how wide it became.
+pub fn Ui.text(mut ui: Ui, x: f32, y: f32, size: f32, weight: Weight, c: [f32; 4], s: str) -> f32 {
+    let u = ui.unit
+    let px = std.f32.round(size * u * 4.0) / 4.0
+    let pen = x * u
+    let base = std.f32.round(y * u + px * 0.363)
+    for code in codes(s) {
+        let g = ui.letters.glyph(weight, code, px)
+        if g.w > 0.0 {
+            ui.push(rect(std.f32.round(pen + g.dx) / u, (base + g.dy) / u, g.w / u, g.h / u), app.render.Quad { from: lay(c), uv: g.uv, kind: 2.0 })
+        }
+        pen += g.advance
+    }
+    pen / u - x
+}
+pub fn Ui.centered(mut ui: Ui, x: f32, y: f32, size: f32, weight: Weight, c: [f32; 4], s: str) {
+    let w = ui.width(s, size, weight)
+    let _ = ui.text(x - w * 0.5, y, size, weight, c, s)
+}
+pub fn Ui.right(mut ui: Ui, x: f32, y: f32, size: f32, weight: Weight, c: [f32; 4], s: str) {
+    let w = ui.width(s, size, weight)
+    let _ = ui.text(x - w, y, size, weight, c, s)
+}
+
+// --- Things to press ---
+
+pub fn Ui.press(mut ui: Ui, id: u64, r: Rect) -> Touch {
+    let over = ui.over(r)
+    ui.covered = ui.covered || over
+    if over && ui.input.pressed {
+        ui.held = id
+    }
+    Touch { over: over && (ui.held == 0u64 || ui.held == id), hit: over && ui.input.released && ui.held == id }
+}
+/// A key with a word on it. `on` marks the chosen one.
+pub fn Ui.key(mut ui: Ui, name: str, r: Rect, label: str, on: bool) -> bool {
+    let i = id(name)
+    let t = ui.press(i, r)
+    let glow = ui.eased(i, t.over)
+    let lit = ui.eased(i ^ 1u64, on)
+    let radius = std.f32.min(r.h * 0.5, 11.0)
+    ui.fill(r, radius, ink(0.055 + 0.07 * glow + 0.80 * lit))
+    ui.ring(r, radius, 1.0, ink(0.10 + 0.10 * glow))
+    let l = 1.0 - 0.94 * lit
+    ui.centered(r.x + r.w * 0.5, r.y + r.h * 0.5, 12.5, .Medium, shade(l, 0.74 + 0.2 * std.f32.max(glow, lit)), label)
+    t.hit
+}
+pub fn Ui.icon_key(mut ui: Ui, name: str, r: Rect, icon: str, on: bool, bare: bool) -> bool {
+    let i = id(name)
+    let t = ui.press(i, r)
+    let glow = ui.eased(i, t.over)
+    let lit = ui.eased(i ^ 1u64, on)
+    let radius = std.f32.min(r.h * 0.5, 13.0)
+    let base: f32 = if bare { 0.0 } else { 0.055 }
+    ui.fill(r, radius, ink(base + 0.08 * glow + 0.84 * lit))
+    ui.icon(icon, r.mid(), std.f32.min(r.h, r.w) * 0.46, shade(1.0 - 0.94 * lit, 0.62 + 0.38 * std.f32.max(glow, lit)))
+    t.hit
+}
+/// A hint beside the pointer.
+pub fn Ui.hint(mut ui: Ui, r: Rect, s: str, left: bool) {
+    if ui.over(r) && !ui.input.down {
+        let w = ui.width(s, 12.0, .Medium) + 22.0
+        let x = if left { r.x - w - 10.0 } else { r.x + r.w + 10.0 }
+        let b = rect(x, r.y + r.h * 0.5 - 14.0, w, 28.0)
+        ui.tinted(b, 9.0, shade(0.02, 0.72))
+        ui.centered(b.x + w * 0.5, b.y + 14.0, 12.0, .Medium, ink(0.92), s)
+    }
+}
+/// A whole number with its sign, and plain 0 for nothing.
+priv fn signed(x: f32) -> str {
+    let n = std.f32.round_ties_even(x).to_i64()
+    if n > 0i64 { "+$n" } else { "$n" }
+}
+/// What a dial says of its value: a part of a hundred to both sides, centimeters, or a part of the way.
+pub fn reading(v: f32, lo: f32, hi: f32) -> str {
+    if lo < 0.0 {
+        signed(v / hi * 100.0)
+    } else if lo > 0.5 {
+        "${std.f32.round_ties_even(v * 172.0).to_i64()} cm"
+    } else {
+        "${std.f32.round_ties_even((v - lo) / (hi - lo) * 100.0).to_i64()}"
+    }
+}
+/// A dial: a title, its value, and a track. A double click puts it back to where it usually is.
+pub fn Ui.slider(mut ui: Ui, name: str, r: Rect, title: str, mut v: f32, lo: f32, hi: f32, usual: f32) -> Moved {
+    let i = id(name)
+    let track = rect(r.x, r.y + 24.0, r.w, 20.0)
+    let t = ui.press(i, rect(track.x - 6.0, track.y - 4.0, track.w + 12.0, track.h + 8.0))
+    let m = Moved {}
+    let holds = ui.held == i
+    if holds {
+        let part = std.f32.clamp((ui.at[0] - track.x - 8.0) / (track.w - 16.0), 0.0, 1.0)
+        let to = lo + (hi - lo) * part
+        if std.f32.abs(to - usual) < (hi - lo) * 0.018 {
+            to = usual
+        }
+        if ui.input.double {
+            to = usual
+        }
+        m = Moved { now: to != v, begun: ui.input.pressed }
+        if ui.input.double && !ui.input.pressed {
+            m.now = false
+        } else {
+            v = to
+        }
+    }
+    m.ended = ui.input.released && holds
+    let glow = ui.eased(i, t.over || holds)
+    let _ = ui.text(r.x, r.y + 9.0, 12.5, .Medium, ink(0.78 + 0.18 * glow), title)
+    ui.right(r.x + r.w, r.y + 9.0, 12.0, .Regular, ink(0.42 + 0.3 * glow), reading(v, lo, hi))
+    let y = track.y + track.h * 0.5
+    let from = if lo < 0.0 || lo > 0.5 { usual } else { lo }
+    let a = track.x + 8.0 + (track.w - 16.0) * (from - lo) / (hi - lo)
+    let b = track.x + 8.0 + (track.w - 16.0) * (v - lo) / (hi - lo)
+    ui.fill(rect(track.x, y - 2.0, track.w, 4.0), 2.0, ink(0.13))
+    ui.fill(rect(std.f32.min(a, b), y - 2.0, std.f32.abs(a - b), 4.0), 2.0, ink(0.72 + 0.28 * glow))
+    if lo < 0.0 {
+        let x = track.x + 8.0 + (track.w - 16.0) * (usual - lo) / (hi - lo)
+        ui.fill(rect(x - 0.75, y - 5.0, 1.5, 10.0), 0.75, ink(0.30))
+    }
+    let k = 7.0 + 1.6 * glow
+    ui.fill(rect(b - k - 1.0, y - k + 1.0, 2.0 * k + 2.0, 2.0 * k + 2.0), k + 1.0, shade(0.0, 0.28))
+    ui.fade_fill(rect(b - k, y - k, 2.0 * k, 2.0 * k), k, WHITE, shade(0.82, 1.0))
+    m
+}
+/// One of several words in a row that share a frame.
+pub fn Ui.segments(mut ui: Ui, name: str, r: Rect, labels: [str], on: u64) -> Option<u64> {
+    ui.fill(r, r.h * 0.5, shade(0.0, 0.22))
+    ui.ring(r, r.h * 0.5, 1.0, ink(0.10))
+    let w = r.w / labels.len.to_f32()
+    let at = ui.ease(id(name), on.to_f32())
+    ui.fill(rect(r.x + at * w + 3.0, r.y + 3.0, w - 6.0, r.h - 6.0), r.h * 0.5 - 3.0, ink(0.90))
+    let out: Option<u64> = .None
+    for k in 0u64..labels.len {
+        let b = rect(r.x + k.to_f32() * w, r.y, w, r.h)
+        let t = ui.press(id(name) ^ ((k + 1u64) << 32u64), b)
+        let near = 1.0 - std.f32.min(std.f32.abs(at - k.to_f32()), 1.0)
+        ui.centered(b.x + w * 0.5, b.y + r.h * 0.5, 12.5, .Medium, shade(1.0 - 0.95 * near, if t.over { 1.0 } else { 0.72 + 0.28 * near }), labels[k])
+        if t.hit {
+            out = .Some(k)
+        }
+    }
+    out
+}
+/// A color of red, green, and blue, with the cover of `a`.
+pub fn solid(c: [u8; 3], a: f32) -> [f32; 4] { [c[0].to_f32() / 255.0, c[1].to_f32() / 255.0, c[2].to_f32() / 255.0, a] }
+/// A round spot of color.
+pub fn Ui.swatch(mut ui: Ui, name: str, r: Rect, c: [u8; 3], on: bool) -> bool {
+    let i = id(name)
+    let t = ui.press(i, r)
+    let glow = ui.eased(i, t.over)
+    let lit = ui.eased(i ^ 1u64, on)
+    let d = 3.0 * lit - 1.0 * glow
+    let b = r.inset(std.f32.max(d, -1.0))
+    let f = solid(c, 1.0)
+    ui.fade_fill(b, b.w * 0.5, [std.f32.min(f[0] * 1.06, 1.0), std.f32.min(f[1] * 1.06, 1.0), std.f32.min(f[2] * 1.06, 1.0), 1.0], [f[0] * 0.90, f[1] * 0.90, f[2] * 0.90, 1.0])
+    ui.ring(b, b.w * 0.5, 1.0, ink(0.20))
+    if lit > 0.02 {
+        ui.ring(r.inset(-1.0), r.w * 0.5 + 1.0, 1.75, ink(lit))
+    }
+    t.hit
+}
+priv fn part_of(x: f32, lo: f32, w: f32) -> f32 { std.f32.clamp((x - lo) / w, 0.0, 1.0) }
+/// A field for any color: how strong and how light, and a strip for the hue. `hsv` belongs to the caller, so that
+/// the hue of grey is not forgotten.
+pub fn Ui.palette(mut ui: Ui, name: str, r: Rect, mut hsv: [f32; 3]) -> Moved {
+    let field = rect(r.x, r.y, r.w, r.h - 24.0)
+    let strip = rect(r.x, r.y + r.h - 14.0, r.w, 14.0)
+    let a = id(name)
+    let b = id(name) ^ 5u64
+    let _ = ui.press(a, field)
+    let _ = ui.press(b, strip)
+    let at = ui.at
+    if ui.held == a {
+        hsv[1] = part_of(at[0], field.x, field.w)
+        hsv[2] = 1.0 - part_of(at[1], field.y, field.h)
+    }
+    if ui.held == b {
+        hsv[0] = std.f32.min(part_of(at[0], strip.x + 7.0, strip.w - 14.0), 0.999)
+    }
+    ui.push(field, app.render.Quad { radius: 10.0, kind: 5.0, more: hsv[0] })
+    ui.push(strip, app.render.Quad { radius: 7.0, kind: 6.0 })
+    ui.ring(field, 10.0, 1.0, ink(0.16))
+    ui.knob([field.x + hsv[1] * field.w, field.y + (1.0 - hsv[2]) * field.h], 2.0)
+    ui.knob([strip.x + 7.0 + hsv[0] * (strip.w - 14.0), strip.y + 7.0], 2.5)
+    let mine = ui.held == a || ui.held == b
+    Moved { now: mine && ui.input.down, begun: mine && ui.input.pressed, ended: mine && ui.input.released }
+}
+/// The small ring that marks a place in a color field.
+priv fn Ui.knob(mut ui: Ui, c: [f32; 2], w: f32) {
+    let k: f32 = 7.0
+    ui.ring(rect(c[0] - k - 1.0, c[1] - k - 1.0, 2.0 * k + 2.0, 2.0 * k + 2.0), k + 1.0, w + 1.5, shade(0.0, 0.35))
+    ui.ring(rect(c[0] - k, c[1] - k, 2.0 * k, 2.0 * k), k, w, WHITE)
+}
+/// What typing does to a line: the letters rubbed out, and those added, up to `most` letters.
+pub fn typed(mut s: str, erase: u32, added: str, most: u64) -> bool {
+    let changed = false
+    let letters = pieces(s)
+    let kept = letters.len()
+    for _ in 0u32..erase {
+        if kept > 0u64 {
+            kept -= 1u64
+            changed = true
+        }
+    }
+    let out = ""
+    for i in 0u64..kept {
+        out.push(letters[i])
+    }
+    let count = kept
+    for p in pieces(added) {
+        let c = codes(p)
+        if !is_control(c[0]) && count < most {
+            out.push(p)
+            count += 1u64
+            changed = true
+        }
+    }
+    s = out
+    changed
+}
+/// A line of text that can be changed.
+pub fn Ui.field(mut ui: Ui, name: str, r: Rect, mut s: str, most: u64, size: f32) -> Moved {
+    let i = id(name)
+    let t = ui.press(i, r)
+    let m = Moved {}
+    if t.over && ui.input.pressed {
+        ui.typing = i
+        m.begun = true
+    }
+    let on = ui.typing == i
+    if on {
+        m.now = typed(mut s, ui.input.erase, ui.input.text, most)
+        if ui.input.enter || ui.input.escape {
+            ui.typing = 0u64
+            m.ended = true
+        }
+    }
+    let glow = ui.eased(i, t.over || on)
+    ui.fill(r, 10.0, ink(0.07 * glow))
+    let w = ui.width(s, size, .Bold)
+    ui.centered(r.x + r.w * 0.5, r.y + r.h * 0.5, size, .Bold, ink(0.95), s)
+    if on {
+        ui.fill(rect(r.x + (r.w + w) * 0.5 + 2.0, r.y + r.h * 0.5 - size * 0.55, 1.5, size * 1.1), 0.75, ink(0.9))
+    }
+    m
+}
+/// Starts a part that scrolls. Returns how far down it is. Close it with `scrolled`, saying how tall it became.
+pub fn Ui.scrolling(mut ui: Ui, name: str, r: Rect) -> f32 {
+    let i = id(name)
+    let s = ui.scroll.lookup(i) ?? Scroll {}
+    if ui.over(r) && ui.input.wheel != 0.0 {
+        s.goal -= ui.input.wheel * 64.0
+        ui.scroll.insert(i, s)
+    }
+    ui.clip_to(r)
+    ui.ease(i, s.goal)
+}
+pub fn Ui.scrolled(mut ui: Ui, name: str, r: Rect, tall: f32) {
+    ui.unclip()
+    let i = id(name)
+    let most = std.f32.max(tall - r.h, 0.0)
+    let s = ui.scroll.lookup(i) ?? Scroll {}
+    s.goal = std.f32.clamp(s.goal, 0.0, most)
+    s.most = most
+    ui.scroll.insert(i, s)
+    if most > 1.0 {
+        let now = ui.glow.lookup(i) ?? 0.0
+        let h = std.f32.max(r.h * r.h / tall, 28.0)
+        ui.fill(rect(r.x + r.w + 5.0, r.y + (r.h - h) * std.f32.clamp(now / most, 0.0, 1.0), 3.0, h), 1.5, ink(0.22))
+    }
+}
+pub fn Ui.scroll_to(mut ui: Ui, name: str, y: f32) {
+    let i = id(name)
+    let s = ui.scroll.lookup(i) ?? Scroll {}
+    s.goal = y
+    ui.scroll.insert(i, s)
+    ui.glow.insert(i, y)
+}
+
+// --- Icons, drawn with lines on a field of 24 by 24 ---
+
+/// Where an icon is drawn, how large, and in what ink.
+@derive(Copy)
+priv struct Pen { c: [f32; 2], k: f32, w: f32, ink: [f32; 4] }
+priv fn Pen.at(p: Pen, x: f32, y: f32) -> [f32; 2] { [p.c[0] + (x - 12.0) * p.k, p.c[1] + (y - 12.0) * p.k] }
+/// Lines through the points, given as pairs.
+priv fn Ui.path(mut ui: Ui, p: Pen, points: [f32]) {
+    for i in 1u64..(points.len / 2u64) {
+        ui.line(p.at(points[i * 2u64 - 2u64], points[i * 2u64 - 1u64]), p.at(points[i * 2u64], points[i * 2u64 + 1u64]), p.w, p.ink)
+    }
+}
+priv fn Ui.circle(mut ui: Ui, p: Pen, x: f32, y: f32, r: f32) {
+    ui.ring(rect(p.at(x - r, y)[0], p.at(x, y - r)[1], 2.0 * r * p.k, 2.0 * r * p.k), r * p.k, p.w, p.ink)
+}
+pub fn Ui.icon(mut ui: Ui, name: str, c: [f32; 2], size: f32, ink: [f32; 4]) {
+    let k = size / 20.0
+    let p = Pen { c, k, w: std.f32.max(1.55 * k, 1.05), ink }
+    match name {
+        "people" => {
+            ui.circle(p, 9.0, 8.0, 3.4)
+            ui.path(p, [2.5, 20.0, 3.0, 16.5, 5.5, 14.3, 9.0, 13.8, 12.5, 14.3, 15.0, 16.5, 15.5, 20.0])
+            ui.path(p, [15.5, 5.0, 17.6, 6.0, 18.3, 8.0, 17.6, 10.0, 15.5, 11.0])
+            ui.path(p, [18.0, 14.2, 20.5, 16.3, 21.5, 20.0])
+        }
+        "body" => {
+            ui.circle(p, 12.0, 4.6, 2.4)
+            ui.path(p, [7.0, 14.0, 7.8, 9.6, 10.0, 8.6, 14.0, 8.6, 16.2, 9.6, 17.0, 14.0])
+            ui.path(p, [9.7, 9.0, 9.7, 14.5, 9.0, 21.5])
+            ui.path(p, [14.3, 9.0, 14.3, 14.5, 15.0, 21.5])
+        }
+        "face" => {
+            ui.path(p, [6.0, 8.0, 6.6, 15.0, 9.4, 19.6, 12.0, 21.0, 14.6, 19.6, 17.4, 15.0, 18.0, 8.0, 16.0, 4.4, 12.0, 3.0, 8.0, 4.4, 6.0, 8.0])
+            ui.path(p, [8.7, 10.6, 10.3, 10.6])
+            ui.path(p, [13.7, 10.6, 15.3, 10.6])
+            ui.path(p, [10.0, 16.4, 12.0, 17.0, 14.0, 16.4])
+        }
+        "skin" => {
+            ui.path(p, [12.0, 3.0, 17.0, 9.6, 18.4, 14.0, 17.0, 18.4, 12.0, 20.8, 7.0, 18.4, 5.6, 14.0, 7.0, 9.6, 12.0, 3.0])
+            ui.path(p, [9.0, 14.6, 10.0, 16.8, 12.0, 17.8])
+        }
+        "hair" => {
+            ui.path(p, [5.0, 20.0, 4.4, 11.0, 6.4, 6.0, 12.0, 3.4, 17.6, 6.0, 19.6, 11.0, 19.0, 20.0])
+            ui.path(p, [8.0, 20.0, 8.2, 12.0, 12.6, 8.4, 15.8, 12.0, 16.0, 20.0])
+        }
+        "makeup" => {
+            ui.path(p, [9.0, 11.0, 15.0, 11.0, 15.0, 21.0, 9.0, 21.0, 9.0, 11.0])
+            ui.path(p, [10.0, 11.0, 10.0, 6.0, 14.0, 3.0, 14.0, 11.0])
+            ui.path(p, [9.0, 14.0, 15.0, 14.0])
+        }
+        "top" => ui.path(p, [8.6, 4.0, 10.0, 5.8, 12.0, 6.4, 14.0, 5.8, 15.4, 4.0, 21.0, 7.4, 19.0, 11.6, 16.6, 10.6, 16.6, 20.0, 7.4, 20.0, 7.4, 10.6, 5.0, 11.6, 3.0, 7.4, 8.6, 4.0])
+        "bottom" => {
+            ui.path(p, [7.0, 3.0, 17.0, 3.0, 18.4, 21.0, 13.6, 21.0, 12.0, 9.0, 10.4, 21.0, 5.6, 21.0, 7.0, 3.0])
+            ui.path(p, [6.8, 6.0, 17.2, 6.0])
+        }
+        "shoes" => {
+            ui.path(p, [3.0, 7.0, 8.0, 7.0, 11.0, 11.0, 17.6, 13.2, 21.0, 15.4, 21.0, 18.0, 3.0, 18.0, 3.0, 7.0])
+            ui.path(p, [3.0, 15.6, 21.0, 15.6])
+            ui.path(p, [10.4, 12.6, 12.0, 10.8])
+            ui.path(p, [13.0, 13.4, 14.4, 11.8])
+        }
+        "none" => {
+            ui.circle(p, 12.0, 12.0, 8.0)
+            ui.path(p, [6.4, 17.6, 17.6, 6.4])
+        }
+        "undo" => ui.path(p, [8.0, 5.0, 4.0, 9.0, 8.0, 13.0, 4.0, 9.0, 15.0, 9.0, 18.6, 10.6, 20.0, 14.0, 18.6, 17.4, 15.0, 19.0, 10.0, 19.0])
+        "redo" => ui.path(p, [16.0, 5.0, 20.0, 9.0, 16.0, 13.0, 20.0, 9.0, 9.0, 9.0, 5.4, 10.6, 4.0, 14.0, 5.4, 17.4, 9.0, 19.0, 14.0, 19.0])
+        "dice" => {
+            ui.path(p, [4.5, 4.5, 19.5, 4.5, 19.5, 19.5, 4.5, 19.5, 4.5, 4.5])
+            let dots: [[f32; 2]; 5] = [[8.5, 8.5], [12.0, 12.0], [15.5, 15.5], [15.5, 8.5], [8.5, 15.5]]
+            for d in dots {
+                ui.path(p, [d[0] - 0.25, d[1], d[0] + 0.25, d[1]])
+            }
+        }
+        "save" => {
+            ui.path(p, [12.0, 4.0, 12.0, 15.0, 7.5, 10.5, 12.0, 15.0, 16.5, 10.5])
+            ui.path(p, [4.5, 16.0, 4.5, 20.0, 19.5, 20.0, 19.5, 16.0])
+        }
+        "photo" => {
+            ui.path(p, [3.5, 8.0, 7.6, 8.0, 9.2, 5.4, 14.8, 5.4, 16.4, 8.0, 20.5, 8.0, 20.5, 19.0, 3.5, 19.0, 3.5, 8.0])
+            ui.circle(p, 12.0, 13.2, 3.5)
+        }
+        "eye" => {
+            ui.path(p, [2.6, 12.0, 6.6, 7.4, 12.0, 5.6, 17.4, 7.4, 21.4, 12.0, 17.4, 16.6, 12.0, 18.4, 6.6, 16.6, 2.6, 12.0])
+            ui.circle(p, 12.0, 12.0, 2.8)
+        }
+        "play" => ui.path(p, [7.5, 4.5, 19.0, 12.0, 7.5, 19.5, 7.5, 4.5])
+        "close" => {
+            ui.path(p, [6.5, 6.5, 17.5, 17.5])
+            ui.path(p, [17.5, 6.5, 6.5, 17.5])
+        }
+        "bin" => {
+            ui.path(p, [4.5, 6.8, 19.5, 6.8])
+            ui.path(p, [9.2, 6.8, 9.8, 4.0, 14.2, 4.0, 14.8, 6.8])
+            ui.path(p, [6.4, 6.8, 7.4, 20.0, 16.6, 20.0, 17.6, 6.8])
+        }
+        "walk" => {
+            ui.circle(p, 13.4, 4.4, 1.9)
+            ui.path(p, [8.0, 12.0, 10.0, 8.8, 13.2, 8.4, 14.8, 11.4, 17.8, 12.8])
+            ui.path(p, [12.4, 9.0, 11.2, 14.4, 14.4, 17.0, 15.2, 21.2])
+            ui.path(p, [11.0, 14.6, 10.0, 18.0, 7.2, 21.0])
+        }
+        _ => ui.circle(p, 12.0, 12.0, 6.0)
+    }
+}
+
+// --- Colors ---
+
+/// Hue, strength, and lightness, each 0 to 1.
+pub fn to_hsv(c: [u8; 3]) -> [f32; 3] {
+    let f = solid(c, 1.0)
+    let r = f[0]
+    let g = f[1]
+    let b = f[2]
+    let hi = std.f32.max(std.f32.max(r, g), b)
+    let lo = std.f32.min(std.f32.min(r, g), b)
+    let d = hi - lo
+    let h: f32 = if d == 0.0 {
+        0.0
+    } else if hi == r {
+        std.f32.rem_euclid((g - b) / d, 6.0)
+    } else if hi == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    }
+    [h / 6.0, if hi == 0.0 { 0.0 } else { d / hi }, hi]
+}
+pub fn from_hsv(hsv: [f32; 3]) -> [u8; 3] {
+    let out: [u8; 3] = [0u8, 0u8, 0u8]
+    let turns: [f32; 3] = [0.0, 2.0 / 3.0, 1.0 / 3.0]
+    for i in 0u64..3u64 {
+        let k = std.f32.clamp(std.f32.abs(std.f32.fract(hsv[0] + turns[i]) * 6.0 - 3.0) - 1.0, 0.0, 1.0)
+        out[i] = std.f32.round(hsv[2] * (1.0 - hsv[1] + hsv[1] * k) * 255.0).to_u8()
+    }
+    out
+}
+
+test "colors survive the palette" {
+    for c in [[0u8, 0u8, 0u8], [255u8, 255u8, 255u8], [200u8, 30u8, 90u8], [12u8, 250u8, 3u8], [33u8, 80u8, 125u8], [128u8, 128u8, 128u8]] {
+        assert from_hsv(to_hsv(c)) == c
+    }
+}
+test "dials say their values" {
+    assert reading(0.0, -1.0, 1.0) == "0"
+    assert reading(-0.001, -1.0, 1.0) == "0"
+    assert reading(0.5, -1.0, 1.0) == "+50"
+    assert reading(-0.25, -1.0, 1.0) == "-25"
+    assert reading(1.0, 0.92, 1.08) == "172 cm"
+    assert reading(1.0, 0.0, 2.0) == "50"
+    assert reading(0.15, 0.0, 1.0) == "15"
+}
+test "typing adds and rubs out whole letters, up to the most" {
+    let s = "Adé"
+    assert typed(mut s, 1u32, "", 24u64)
+    assert s == "Ad"
+    assert typed(mut s, 0u32, "ám\n", 3u64)
+    assert s == "Adá"
+    assert !typed(mut s, 0u32, "x", 3u64)
+}
+test "the cover of a square is whole inside and half on a half pixel" {
+    let p = Path { scale: 1.0, lines: [] }
+    p.move_to(0.0, 0.0)
+    p.line_to(2.5, 0.0)
+    p.line_to(2.5, 2.0)
+    p.line_to(0.0, 2.0)
+    p.close()
+    let b = raster(p)
+    assert b.w == 3u64 && b.h == 2u64
+    assert b.bits == [255u8, 255u8, 127u8, 255u8, 255u8, 127u8]
+}

@@ -20,11 +20,11 @@ DASP is a general-purpose 3D game engine written in [Blood](https://github.com/a
 
 ![The character creator](docs/assets/app_creator.jpg)
 
-`native/` is the character creator and the game as one native program for Windows and Linux, drawn with Vulkan. It has three kinds of light, fast, ray traced, and path traced, and needs no browser.
+`app/` is the character creator and the game as one native program, written in Blood, for Windows and Linux, drawn with Vulkan. It has three kinds of light, fast, ray traced, and path traced, and needs no browser.
 
 ```sh
-python3 native/build.py && native/target/release/dasp
-python3 native/build.py --windows --package   # out/DASP-windows/DASP.exe
+python3 app/build.py && app/out/dasp
+python3 app/build.py --windows --package   # out/DASP-windows/DASP.exe
 ```
 
 <table>
@@ -34,7 +34,7 @@ python3 native/build.py --windows --package   # out/DASP-windows/DASP.exe
   </tr>
 </table>
 
-Body and face have dials, every garment comes off and combines with any other, and a plain base layer always stays. More in [`native/README.md`](native/README.md).
+Body and face have dials, every garment comes off and combines with any other, and a plain base layer always stays. More in [`app/README.md`](app/README.md). The earlier version in Rust is still in [`native/`](native/README.md).
 
 ---
 

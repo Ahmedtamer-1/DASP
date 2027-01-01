@@ -1,0 +1,309 @@
+/// Reading ahead: a worker reads what is asked for from the disk and hands it back, so that the main loop never
+/// waits for it. Around the main loop:
+///
+///     app.reader.with(assets) { mut r =>
+///         ...
+///         r.take(mut lib)                      // once a frame
+///         if !lib.ready(c) { r.ask(lib, c) }   // and dress `c` in a later frame
+///     }
+///
+/// It needs `std.tasks.Tasks` from `std.tasks.PoolTasks`, which gives the worker a thread of its own.
+namespace app.reader
+
+/// One thing to read.
+priv enum Want {
+    Body { sex: str }
+    /// Its pictures are read along with it. What the body knows of it is given where the asker has the body.
+    Garment { name: str, sex: str, about: Option<app.body.About> }
+    Hair { name: str }
+    Picture { name: str }
+    /// Everything there is for one body.
+    All { sex: str }
+}
+priv struct Job { wants: Vec<Want> }
+priv enum Done { Read { it: app.library.Item }, Failed { why: str } }
+
+pub linear struct Reader {
+    priv jobs: std.sync.Sink<Job>
+    priv done: std.sync.Channel<Done>
+    /// What has been asked for, so that it is asked for once.
+    priv asked: Vec<str>
+    /// Whether everything else is read as well, once the first character has been.
+    pub ahead: bool
+    /// How many things have come back.
+    pub read: u64
+    /// Why something could not be read.
+    pub trouble: Option<str>
+}
+
+/// Runs `body` with a reader. Its worker stops when `body` is done.
+@inline
+pub fn with<R>(assets: str, body: |mut Reader| -> R) -> R needs { std.sys.Fs, std.tasks.Tasks } {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0u64)
+    let done: std.sync.Channel<Done> = std.sync.Channel.new(0u64)
+    let ask = jobs.sink()
+    let answer = done.sink()
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Sink.release(move answer)
+    let folder = assets.clone()
+    // `body` may fail, and leaves from here then: the reader is closed either way, which ends the worker.
+    scope {
+        let worker = fork { work(jobs, answer, folder) }
+        defer worker.join_ok()
+        let r = Reader { jobs: ask, done, asked: [], ahead: true, read: 0u64, trouble: .None }
+        defer r.close()
+        body(mut r)
+    }
+}
+/// Tells the worker to stop.
+priv fn Reader.close(move r: Reader) {
+    let Reader { jobs, done, .. } = move r
+    std.sync.Sink.close(jobs)
+    std.sync.Sink.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+priv fn Reader.note(mut r: Reader, key: str, move w: Want, mut wants: Vec<Want>) {
+    if !r.asked.contains(key) {
+        r.asked.push(key.clone())
+        wants.push(move w)
+    }
+}
+/// Asks for all that `c` wears and `lib` does not have yet. Asking again costs nothing.
+pub fn Reader.ask(mut r: Reader, lib: app.library.Library, c: app.character.Character) {
+    let sex = c.pick(app.pick.BODY).to_owned()
+    let wants: Vec<Want> = []
+    let body = lib.bodies.find(sex)
+    if body is .None {
+        r.note("body_$sex", Want.Body { sex: sex.clone() }, mut wants)
+    }
+    for name in c.worn() {
+        let key = "${name}_$sex"
+        if lib.garments.find(key) is .Some(g) {
+            let tex = lib.garments.items[g].about.tex.clone()
+            if tex.len() > 0u64 {
+                for p in [tex.clone(), "${tex}_n"] {
+                    if lib.pictures.find(p) is .None {
+                        r.note(p, Want.Picture { name: p.clone() }, mut wants)
+                    }
+                }
+            }
+        } else {
+            let about: Option<app.body.About> = .None
+            if body is .Some(b) {
+                if lib.bodies.items[b].find(name) is .Some(k) {
+                    about = .Some(lib.bodies.items[b].garments[k].clone())
+                }
+            }
+            r.note(key, Want.Garment { name: name.clone(), sex: sex.clone(), about }, mut wants)
+        }
+    }
+    let hair = "hair_${c.pick(app.pick.HAIR)}_$sex"
+    if !c.bald() && lib.hair.find(hair) is .None {
+        r.note(hair, Want.Hair { name: hair.clone() }, mut wants)
+    }
+    if r.ahead {
+        for s in [sex.clone(), if sex == "f" { "m" } else { "f" }] {
+            r.note("all_$s", Want.All { sex: s.clone() }, mut wants)
+        }
+    }
+    if !wants.is_empty() {
+        let _ = r.jobs.try_send(Job { wants })
+    }
+}
+/// Puts what has been read on the shelves. To be called once a frame.
+pub fn Reader.take(mut r: Reader, mut lib: app.library.Library) {
+    loop {
+        let .Ok(d) = r.done.try_recv() else { break }
+        match move d {
+            .Read { it } => {
+                lib.add(move it)
+                r.read += 1u64
+            }
+            .Failed { why } => { r.trouble = .Some(why) }
+        }
+    }
+}
+
+/// What the worker remembers.
+priv struct Memory {
+    assets: str
+    /// What has been read and sent.
+    sent: Vec<str>
+    /// The garments of each body that has been read.
+    women: Vec<app.body.About>
+    men: Vec<app.body.About>
+    /// What is read when nothing is asked for.
+    later: std.VecDeque<Want>
+}
+/// What was asked for comes first. In between, the rest is read one thing at a time.
+priv fn work(jobs: std.sync.Channel<Job>, out: std.sync.Sink<Done>, assets: str) needs { std.sys.Fs } {
+    let m = Memory { assets: assets.clone(), sent: [], women: [], men: [], later: std.VecDeque.new() }
+    loop {
+        let job: Option<Job> = .None
+        if m.later.is_empty() {
+            let .Ok(j) = jobs.recv_timeout(std.u64.MAX) else { break }
+            job = .Some(move j)
+        } else if jobs.is_closed() {
+            break
+        } else {
+            let got = jobs.try_recv()
+            if move got is .Ok(j) {
+                job = .Some(move j)
+            }
+        }
+        if move job is .Some(j) {
+            for w in j.wants {
+                if w is .All { sex } {
+                    m.later.push_back(Want.All { sex: sex.clone() })
+                } else {
+                    m.fetch(w, out)
+                }
+            }
+        } else if m.later.pop_front() is .Some(w) {
+            m.fetch(w, out)
+        }
+    }
+}
+priv fn Memory.fetch(mut m: Memory, w: Want, out: std.sync.Sink<Done>) needs { std.sys.Fs } {
+    try { m.read(w, out)? } catch { app.pack.Trouble { why } => { let _ = out.try_send(Done.Failed { why }) } }
+}
+/// Whether this has still to be read. It counts as read from here on.
+priv fn Memory.first(mut m: Memory, key: str) -> bool {
+    if m.sent.contains(key) {
+        return false
+    }
+    m.sent.push(key.clone())
+    true
+}
+priv fn send(out: std.sync.Sink<Done>, move it: app.library.Item) { let _ = out.try_send(Done.Read { it: move it }) }
+priv fn Memory.body(mut m: Memory, sex: str, out: std.sync.Sink<Done>) needs { std.sys.Fs } fails { app.pack.Trouble } {
+    let key = "body_$sex"
+    if m.sent.contains(key) {
+        return
+    }
+    let b = app.body.Body.read(m.assets, sex)?
+    if sex == "f" {
+        m.women = b.garments.clone()
+    } else {
+        m.men = b.garments.clone()
+    }
+    m.sent.push(key)
+    send(out, app.library.Item.Body { name: sex.clone(), it: b })
+}
+priv fn Memory.picture(mut m: Memory, name: str, out: std.sync.Sink<Done>) needs { std.sys.Fs } fails { app.pack.Trouble } {
+    if m.first(name) {
+        let p = app.pack.picture(m.assets, name)?
+        send(out, app.library.Item.Picture { name: name.clone(), it: p })
+    }
+}
+priv fn Memory.garment(mut m: Memory, about: app.body.About, sex: str, out: std.sync.Sink<Done>) needs { std.sys.Fs } fails { app.pack.Trouble } {
+    let key = "${about.name}_$sex"
+    if m.first(key) {
+        let g = app.body.Garment.read(m.assets, sex, about.clone())?
+        send(out, app.library.Item.Garment { name: key, it: g })
+    }
+    if about.tex.len() > 0u64 {
+        m.picture(about.tex, out)?
+        m.picture("${about.tex}_n", out)?
+    }
+}
+priv fn Memory.about(m: Memory, name: str, sex: str) -> Option<app.body.About> {
+    for a in if sex == "f" { m.women } else { m.men } {
+        if a.name == name {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+priv fn Memory.read(mut m: Memory, w: Want, out: std.sync.Sink<Done>) needs { std.sys.Fs } fails { app.pack.Trouble } {
+    match w {
+        .Body { sex } => m.body(sex, out)?
+        .Picture { name } => m.picture(name, out)?
+        .Hair { name } => {
+            if m.first(name) {
+                let h = app.body.Hair.read(m.assets, name)?
+                send(out, app.library.Item.Hair { name: name.clone(), it: h })
+            }
+        }
+        .Garment { name, sex, about } => {
+            let known = if about is .Some(a) { Option.Some(a.clone()) } else { m.about(name, sex) }
+            let .Some(a) = known else { fail app.pack.Trouble { why: "there is no garment called $name" } }
+            m.garment(a, sex, out)?
+        }
+        .All { sex } => {
+            // One thing at a time, so that what is asked for meanwhile does not wait for the rest.
+            m.body(sex, out)?
+            for o in app.character.options(app.pick.HAIR) {
+                if o.key != "shaved" && o.key != "bald" {
+                    m.later.push_back(Want.Hair { name: "hair_${o.key}_$sex" })
+                }
+            }
+            for a in if sex == "f" { m.women.clone() } else { m.men.clone() } {
+                m.later.push_back(Want.Garment { name: a.name.clone(), sex: sex.clone(), about: .Some(a.clone()) })
+            }
+        }
+    }
+}
+
+test "what is asked for comes back, and is read once" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let lib = app.library.Library.new("play/web")
+            let c = app.character.Character.new()
+            c.choose(app.pick.TOP, "tee")
+            c.choose(app.pick.BOTTOM, "jeans")
+            let more = c.clone()
+            more.choose(app.pick.SHOES, "boots")
+            app.reader.with("play/web") { mut r =>
+                r.ahead = false
+                r.ask(lib, c)
+                r.ask(lib, c)
+                r.ask(lib, more)
+                // Waited for here only: the main loop looks once a frame.
+                for _ in 0u64..6000u64 {
+                    r.take(mut lib)
+                    if lib.ready(c) && lib.ready(more) {
+                        break
+                    }
+                    std.tasks.sleep(std.time.millis(5))?
+                }
+                assert lib.ready(c) && lib.ready(more)
+                assert r.trouble is .None
+                assert r.read == lib.bodies.items.len() + lib.garments.items.len() + lib.hair.items.len() + lib.pictures.items.len()
+                // What is on the shelves is not asked for again.
+                r.ask(lib, more)
+            }
+        }
+    }
+}
+/// For the test below: leaves the loop with a failure while the worker still reads.
+priv fn leaves_early(mut lib: app.library.Library, c: app.character.Character) needs { std.sys.Fs, std.tasks.Tasks } fails { app.pack.Trouble } {
+    app.reader.with("play/web") { mut r =>
+        r.ask(lib, c)
+        fail app.pack.Trouble { why: "left" }
+    }
+}
+test "the worker stops when the loop is left with a failure, and reading everything goes on meanwhile" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let lib = app.library.Library.new("play/web")
+            let c = app.character.Character.new()
+            let why = ""
+            try { leaves_early(mut lib, c)? } catch { app.pack.Trouble { why: w } => { why = w.clone() } }
+            assert why == "left"
+            app.reader.with("play/web") { mut r =>
+                r.ask(lib, c)
+                let both = app.character.options(app.pick.HAIR).len()
+                for _ in 0u64..12000u64 {
+                    r.take(mut lib)
+                    // Both bodies and every hairstyle of the first, which nobody wears.
+                    if lib.bodies.items.len() == 2u64 && lib.hair.items.len() >= both - 2u64 {
+                        break
+                    }
+                    std.tasks.sleep(std.time.millis(5))?
+                }
+                assert lib.ready(c) && lib.bodies.items.len() == 2u64 && lib.hair.items.len() >= both - 2u64
+            }
+        }
+    }
+}
