@@ -1,0 +1,171 @@
+/// Saved characters, pictures, and settings, in the folder where programs of a user keep such things.
+namespace app.store
+
+/// The folder of the user: what `DASP_HOME` names, or the usual place of the system.
+pub fn folder() -> str needs { std.sys.Env } {
+    if set("DASP_HOME") is .Some(at) {
+        return at
+    }
+    if std.os.target() == .Windows {
+        if set("APPDATA") is .Some(at) {
+            return "$at/DASP"
+        }
+    } else {
+        if set("XDG_DATA_HOME") is .Some(at) {
+            return "$at/dasp"
+        }
+        if set("HOME") is .Some(home) {
+            return "$home/.local/share/dasp"
+        }
+    }
+    "dasp-data"
+}
+priv fn set(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+@derive(Copy, Eq)
+pub struct Settings {
+    /// 0 fast, 1 ray traced, 2 path traced.
+    pub light: u64 = 1u64
+    pub place: u64 = 0u64
+    pub sync: bool = true
+    pub flare: bool = true
+    pub sound: bool = true
+    pub full: bool = false
+    pub game_rays: bool = false
+    /// 0 adjusts itself; otherwise tenths.
+    pub scale: u64 = 0u64
+}
+pub struct Store {
+    pub saved: Vec<app.character.Character> = []
+    pub last: Option<app.character.Character> = .None
+    pub set: Settings = Settings {}
+    priv at: str
+}
+pub fn Store.open() -> Store needs { std.sys.Fs, std.sys.Env } { open_at(folder()) }
+
+priv fn flag(v: std.json.Value, key: str, other: bool) -> bool {
+    let .Some(x) = v.get_view(key) else { return other }
+    x.as_bool() ?? other
+}
+priv fn whole(v: std.json.Value, key: str, other: u64, most: u64) -> u64 {
+    let .Some(x) = v.get_view(key) else { return other }
+    std.num.min(x.as_u64() ?? other, most)
+}
+priv fn settings_of(v: std.json.Value) -> Settings {
+    let d = Settings {}
+    Settings {
+        light: whole(v, "light", d.light, 2u64), place: whole(v, "place", d.place, 4u64), sync: flag(v, "sync", d.sync), flare: flag(v, "flare", d.flare)
+        sound: flag(v, "sound", d.sound), full: flag(v, "full", d.full), game_rays: flag(v, "gameRays", d.game_rays), scale: whole(v, "scale", d.scale, 10u64)
+    }
+}
+/// What is kept in the folder `at`. A missing or broken file gives an empty store.
+priv fn open_at(at: str) -> Store needs { std.sys.Fs } {
+    let store = Store { at: at.clone() }
+    let raw = std.sys.Fs.read("$at/dasp.json") ?? []
+    let v = try { std.json.Value.parse_bytes(raw)? } catch { std.json.Bad { .. } => return store }
+    if v.get_view("settings") is .Some(s) {
+        store.set = settings_of(s)
+    }
+    if v.get_view("characters") is .Some(all) {
+        for i in 0u64..all.len() {
+            if all.at_view(i) is .Some(c) {
+                store.saved.push(app.character.Character.from_json(c))
+            }
+        }
+    }
+    if v.get_view("playing") is .Some(c) {
+        if c.is_object() {
+            store.last = .Some(app.character.Character.from_json(c))
+        }
+    }
+    store
+}
+priv fn Store.to_json(s: Store) -> str {
+    let all: Vec<str> = []
+    for c in s.saved {
+        all.push(c.to_json())
+    }
+    let playing = "null"
+    if s.last is .Some(c) {
+        playing = c.to_json()
+    }
+    let t = s.set
+    let settings = "{\"light\":${t.light},\"place\":${t.place},\"sync\":${t.sync},\"flare\":${t.flare},\"sound\":${t.sound},\"full\":${t.full},\"gameRays\":${t.game_rays},\"scale\":${t.scale}}"
+    "{\"characters\":[${std.text.join(all, ",")}],\"playing\":$playing,\"settings\":$settings}"
+}
+/// Written beside the old file first, so that nothing is lost if the computer stops in between.
+pub fn Store.write(s: Store) needs { std.sys.Fs } fails { app.pack.Trouble } {
+    let file = "${s.at}/dasp.json"
+    let text = try { std.json.format_pretty(s.to_json())? } catch { std.json.Bad { .. } => fail app.pack.Trouble { why: "$file: what is to be saved is broken" } }
+    try {
+        std.sys.Fs.make_dir_all(s.at)?
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(text))?
+    } catch { std.sys.IoError { .. } => fail app.pack.Trouble { why: "$file could not be written" } }
+}
+/// Keeps a character. One of the same name is replaced.
+pub fn Store.keep(mut s: Store, c: app.character.Character) needs { std.sys.Fs } fails { app.pack.Trouble } {
+    let found = false
+    for i in 0u64..s.saved.len() {
+        if !found && s.saved[i].name == c.name {
+            s.saved[i] = c.clone()
+            found = true
+        }
+    }
+    if !found {
+        s.saved.push(c.clone())
+    }
+    s.write()?
+}
+/// Where the next picture goes: the first name that is not taken yet.
+pub fn Store.picture(s: Store) -> str needs { std.sys.Fs } {
+    let dir = "${s.at}/pictures"
+    // A folder that cannot be made shows when the picture is written into it.
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let i = 1u64
+    loop {
+        let path = "$dir/DASP ${if i < 10u64 { "00" } else if i < 100u64 { "0" } else { "" }}$i.png"
+        if !(std.sys.Fs.exists(path) ?? false) {
+            return path
+        }
+        i += 1u64
+    }
+}
+
+test "characters are kept and replaced by name" {
+    provide { std.sys.MemFs } {
+        let s = open_at("home")
+        assert s.saved.is_empty()
+        let c = app.character.Character.new()
+        c.name = "Ada"
+        c.choose(app.pick.TOP, "hoodie")
+        s.keep(c)?
+        c.undress()
+        s.set.place = 3u64
+        s.last = .Some(c.clone())
+        s.keep(c)?
+        let t = open_at("home")
+        assert t.saved.len() == 1u64 && t.saved[0] == c
+        assert t.set == s.set
+        let .Some(l) = t.last else {
+            assert false
+            return
+        }
+        assert l == c
+        assert s.picture() == "home/pictures/DASP 001.png"
+        std.sys.write_text("home/pictures/DASP 001.png", "x")?
+        assert s.picture() == "home/pictures/DASP 002.png"
+    }
+}
+test "a file of the earlier app loads" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("old")?
+        std.sys.write_text("old/dasp.json", "{\n  \"characters\": [\n    {\n      \"name\": \"Bo\",\n      \"top\": \"suit\",\n      \"height\": 1.04\n    }\n  ],\n  \"playing\": null,\n  \"settings\": {\"light\": 7, \"gameRays\": true}\n}")?
+        let s = open_at("old")
+        assert s.saved.len() == 1u64 && s.saved[0].has(app.pick.TOP, "suit") && s.saved[0].get(app.dial.HEIGHT) == 1.04
+        assert s.last.is_none()
+        assert s.set.light == 2u64 && s.set.game_rays && s.set.sync
+    }
+}

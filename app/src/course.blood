@@ -163,3 +163,23 @@ pub fn Course.view(c: Course, light: app.render.Light, time: f32, still: bool, f
     let f = c.sim.out.slice(16u64, 22u64)
     app.render.View { vp: fix.mul(m), eye: math.Vec3.new(f[0], f[1], f[2]), fov_scale: 1.0 / up, light, place: .None, focus: math.Vec3.new(f[3], f[4] + 0.9, f[5]), time, flare, still, cut: c.hurt, hair: 0.6 }
 }
+/// What is written over the course: the orbs, the time, and the speed while it is played, and what was last said.
+pub fn Course.show(c: Course, mut ui: app.ui.Ui, playing: bool) {
+    let run = c.run()
+    if playing {
+        let r = app.ui.rect(20.0, 20.0, 190.0, 58.0)
+        ui.glass(r, 18.0)
+        let orbs = "${std.f32.round_ties_even(run[1]).to_i64()} / ${std.f32.round_ties_even(run[2]).to_i64()}"
+        let _ = ui.text(r.x + 20.0, r.y + 23.0, 17.0, .Bold, app.ui.ink(0.95), orbs)
+        ui.right(r.x + r.w - 20.0, r.y + 23.0, 17.0, .Medium, app.ui.ink(0.80), clock(run[3]))
+        ui.fill(app.ui.rect(r.x + 20.0, r.y + 41.0, r.w - 40.0, 3.0), 1.5, app.ui.ink(0.15))
+        ui.fill(app.ui.rect(r.x + 20.0, r.y + 41.0, (r.w - 40.0) * std.f32.clamp(run[0] / 10.0, 0.02, 1.0), 3.0), 1.5, app.ui.ink(0.9))
+    }
+    let a = std.f32.clamp(c.note_time * 3.0, 0.0, 1.0)
+    if a > 0.0 {
+        let w = ui.width(c.note, 22.0, .Bold) + 56.0
+        let r = app.ui.rect((ui.w - w) * 0.5, ui.h * 0.22, w, 52.0)
+        ui.fill(r, 26.0, app.ui.shade(0.0, 0.30 * a))
+        ui.centered(ui.w * 0.5, r.y + 26.0, 22.0, .Bold, app.ui.ink(a), c.note)
+    }
+}

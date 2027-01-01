@@ -1,0 +1,44 @@
+/// The program in its window: hands the stage what happened, and does what the stage asks for.
+namespace app.desk
+
+/// The longest a hidden window sleeps between looking for events.
+priv const NAP: i64 = 30i64
+
+pub fn run(assets: str) needs { app.gpu.Card, app.window.Desk, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { app.pack.Trouble, app.gpu.Trouble } {
+    let w = app.window.Window.open("DASP", 1440u32, 860u32)?
+    let gpu = app.gpu.open(app.window.Window.extensions(), false)?
+    let surface = w.surface(mut gpu)?
+    gpu.start(surface, (std.sys.Env.var("DASP_RAYS") ?? "") == "off")?
+    let r = app.render.Renderer.new(move gpu, assets, app.vk.FORMAT_B8G8R8A8_UNORM)?
+    let seed = (std.sys.Clock.now() & 4294967295u64).to_u32() | 1u32
+    let s = app.stage.Stage.new(move r, assets, app.store.Store.open(), seed, true)?
+    let sound = app.sound.Sound.open()
+    let pads = app.pad.Pads.open()
+    app.reader.with(assets) { mut reader =>
+        frames(mut w, mut s, mut sound, mut pads, mut reader)?
+    }
+    s.idle()
+    sound.close()
+    w.close()
+}
+priv fn frames(mut w: app.window.Window, mut s: app.stage.Stage, mut sound: app.sound.Sound, mut pads: app.pad.Pads, mut reader: app.reader.Reader) needs { app.gpu.Card, app.window.Desk, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { app.pack.Trouble } {
+    let state = app.input.State {}
+    let last = std.sys.Clock.now()
+    while !s.quit && !state.closing {
+        w.poll(mut state)
+        let now = std.sys.Clock.now()
+        let dt = (now - last).to_f32() * 1e-9
+        last = now
+        s.read(mut reader)
+        s.frame(state, pads.read(), dt)?
+        for v in s.sounds {
+            sound.play(v)
+        }
+        sound.pump()
+        w.hold(s.want_hold)
+        w.full(s.full)
+        if state.size[0] == 0u32 || state.size[1] == 0u32 {
+            std.tasks.sleep(std.time.millis(NAP)) ?? ()
+        }
+    }
+}
