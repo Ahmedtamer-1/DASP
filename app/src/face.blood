@@ -118,8 +118,11 @@ pub struct Moods {
     /// The points of the body that take part, and where each goes, in the resting body.
     pub points: Vec<u32>
     priv far: Vec<[math.Vec3; 16]>
-    /// The same for every point of brows and lashes.
+    /// The same for every point of the lashes.
     priv hairs: Vec<[math.Vec3; 16]>
+    /// What brows need to know when they are grown.
+    priv mouth: Mouth
+    priv lids: Vec<Lid>
     /// Triangles of the places below.
     priv tris: Vec<[u32; 3]>
     priv place: Vec<u32>
@@ -280,7 +283,7 @@ priv fn moves(o: [math.Vec3; 16]) -> bool {
     false
 }
 
-pub fn Moods.none() -> Moods { Moods { points: [], far: [], hairs: [], tris: [], place: [], apart: [] } }
+pub fn Moods.none() -> Moods { Moods { points: [], far: [], hairs: [], mouth: Mouth { up: 0.0, wide: 0.0, low: 0.0, high: 0.0, line: 0.0 }, lids: [], tris: [], place: [], apart: [] } }
 /// `lids` are the edges of the lids, and on which of them each strand of the face grows.
 pub fn Moods.new(b: app.body.Body, lids: app.body.Lids) -> Moods {
     let left = lid_of(b, lids, 0u64)
@@ -366,7 +369,7 @@ pub fn Moods.new(b: app.body.Body, lids: app.body.Lids) -> Moods {
         }
         apart.push(inside && hi - lo > 0.6)
     }
-    let out = Moods { points: [], far: [], hairs: [], tris: [], place, apart }
+    let out = Moods { points: [], far: [], hairs: [], mouth: m, lids: [], tris: [], place, apart }
     let goes: Vec<bool> = Vec.filled(n, false)
     for h in head {
         let i = h.to_u64()
@@ -386,6 +389,8 @@ pub fn Moods.new(b: app.body.Body, lids: app.body.Lids) -> Moods {
             out.hairs.push(ways_of(Spot { p: b.face.at[g * b.face.points + k], root, jaw: 0.0, inside: false, strand: true, lash: if on == 0u64 { 0u64 } else { 2u64 - (on & 1u64) } }, m, left, right))
         }
     }
+    out.lids.push(left)
+    out.lids.push(right)
     // Only what is near a moving point needs new normals.
     for t in tris {
         if goes[t[0].to_u64()] || goes[t[1].to_u64()] || goes[t[2].to_u64()] {
@@ -396,6 +401,7 @@ pub fn Moods.new(b: app.body.Body, lids: app.body.Lids) -> Moods {
 }
 /// Offsets for the card, for a body of this shape: `WAYS` for each of `points`, and then for each point of a hair.
 pub struct Fitted { body: Vec<Shift>, hairs: Vec<Shift> }
+priv const WHOLE: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
 priv fn Moods.normals(m: Moods, at: Vec<math.Vec3>) -> Vec<math.Vec3> {
     let n: Vec<math.Vec3> = Vec.filled(at.len(), math.Vec3.ZERO)
     for t in m.tris {
@@ -453,16 +459,26 @@ pub fn Moods.fit(m: Moods, b: app.body.Body, shaped: Vec<math.Vec3>, s: app.shap
             out.body.push(pack(moved[j][w], turned[w * n + j]))
         }
     }
-    let whole: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
     for j in 0u64..m.hairs.len() {
-        let p = b.face.at[j]
-        let here = s.bend(p, [5u8, 3u8, 0u8, 0u8], whole)
-        for w in 0u64..WAYS {
-            let d = m.hairs[j][w]
-            out.hairs.push(pack(if d == math.Vec3.ZERO { d } else { s.bend(p.add(d), [5u8, 3u8, 0u8, 0u8], whole).sub(here) }, math.Vec3.ZERO))
-        }
+        shift_hair(mut out.hairs, b.face.at[j], m.hairs[j], s)
     }
     out
+}
+priv fn shift_hair(mut out: Vec<Shift>, p: math.Vec3, ways: [math.Vec3; 16], s: app.shape.Shape) {
+    let here = s.bend(p, [5u8, 3u8, 0u8, 0u8], WHOLE)
+    for w in 0u64..WAYS {
+        let d = ways[w]
+        out.push(pack(if d == math.Vec3.ZERO { d } else { s.bend(p.add(d), [5u8, 3u8, 0u8, 0u8], WHOLE).sub(here) }, math.Vec3.ZERO))
+    }
+}
+/// The same for brows, grown on the resting face with `points` to a hair. Each hair goes along with the skin at its
+/// root, above which the lids end.
+pub fn Moods.fit_brows(m: Moods, mut out: Vec<Shift>, at: Vec<math.Vec3>, points: u64, s: app.shape.Shape) {
+    for j in 0u64..at.len() {
+        let p = at[j]
+        let root = at[j - j % points]
+        shift_hair(mut out, p, ways_of(Spot { p, root, jaw: 0.0, inside: false, strand: true, lash: 0u64 }, m.mouth, m.lids[0], m.lids[1]), s)
+    }
 }
 
 /// What a character goes through during a step.

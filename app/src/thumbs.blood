@@ -9,7 +9,7 @@ priv const SMALL: u64 = 160u64
 priv struct Shot { pick: u64, value: str, sex: str }
 priv fn shots() -> Vec<Shot> {
     let out: Vec<Shot> = []
-    for pick in [app.pick.HAIR, app.pick.TOP, app.pick.BOTTOM, app.pick.SHOES] {
+    for pick in [app.pick.HAIR, app.pick.TOP, app.pick.BOTTOM, app.pick.SHOES, app.pick.BROW] {
         for o in app.character.options(pick) {
             if o.key != "none" && o.key != "bare" {
                 for sex in ["f", "m"] {
@@ -31,13 +31,19 @@ priv fn model(base: app.character.Character, s: Shot) -> app.character.Character
     for d in [app.dye.TOP, app.dye.BOTTOM, app.dye.SHOES, app.dye.ACCENT] {
         c.set_dye(d, [138u8, 138u8, 138u8])
     }
-    c.set_dye(app.dye.HAIR, [74u8, 70u8, 66u8])
+    // Brows have to stand out on the grey skin.
+    c.set_dye(app.dye.HAIR, if s.pick == app.pick.BROW { [30u8, 26u8, 24u8] } else { [74u8, 70u8, 66u8] })
+    if s.pick == app.pick.BROW {
+        c.choose(app.pick.HAIR, "bald")
+    }
     c
 }
 /// What height the camera looks at, from how far, and from where: height, distance, yaw, pitch.
 priv fn framing(s: Shot) -> [f32; 4] {
     if s.pick == app.pick.HAIR {
         [1.60, 1.02, 0.45, 0.05]
+    } else if s.pick == app.pick.BROW {
+        [1.646, 0.232, 0.0, 0.0]
     } else if s.pick == app.pick.TOP {
         [1.20, 2.0, 0.28, 0.04]
     } else if s.pick == app.pick.SHOES {
@@ -51,6 +57,10 @@ priv fn framing(s: Shot) -> [f32; 4] {
 /// The picture in front of a dark wall, and in front of a bright one.
 priv fn behind_walls(mut r: app.render.Renderer, mut hero: Vec<app.hero.Hero>, f: [f32; 4]) -> [Vec<u8>; 2] needs { app.gpu.Card, std.Unsafe } {
     let cam = app.shots.camera(f[0], f[1], f[2], f[3], 1.0, 0.0)
+    // One brow fills a picture of brows, so the view moves over to it. The face is some 7 cm before the middle.
+    if f[1] < 0.5 {
+        cam.vp = math.Mat4.from_translation(math.Vec3.new(0.058 / ((f[1] - 0.07) * cam.half), 0.0, 0.0)).mul(cam.vp)
+    }
     let big = (SMALL * 2u64).to_u32()
     let out: [Vec<u8>; 2] = [[], []]
     let none: Vec<app.mesh.Piece> = []
@@ -68,7 +78,7 @@ priv fn behind_walls(mut r: app.render.Renderer, mut hero: Vec<app.hero.Hero>, f
 }
 priv fn grey(p: Vec<u8>, i: u64) -> f32 { (p[i].to_f32() * 0.3 + p[i + 1u64].to_f32() * 0.59 + p[i + 2u64].to_f32() * 0.11) / 255.0 }
 /// Writes picture number `n` into the sheet, made small: grey, and how little of the wall shows through.
-priv fn lay(mut sheet: Vec<u8>, n: u64, dark_shot: Vec<u8>, bright_shot: Vec<u8>) {
+priv fn lay(mut sheet: Vec<u8>, n: u64, dark_shot: Vec<u8>, bright_shot: Vec<u8>, round: bool) {
     let big = SMALL * 2u64
     let wide = ACROSS * SMALL
     // A corner shows only the wall.
@@ -79,9 +89,18 @@ priv fn lay(mut sheet: Vec<u8>, n: u64, dark_shot: Vec<u8>, bright_shot: Vec<u8>
             for (dx, dy) in [(0u64, 0u64), (1u64, 0u64), (0u64, 1u64), (1u64, 1u64)] {
                 let i = ((y * 2u64 + dy) * big + x * 2u64 + dx) * 4u64
                 let (p, q) = (grey(dark_shot, i), grey(bright_shot, i))
-                let k = std.f32.clamp(1.0 - (q - p) / (bright - dark), 0.0, 1.0)
-                l += std.f32.max(p - dark * (1.0 - k), 0.0) / 4.0
+                // A close look at a face has no wall around it, and covers all of the picture.
+                let k = if round { 1.0 } else { std.f32.clamp(1.0 - (q - p) / (bright - dark), 0.0, 1.0) }
+                l += (if round { p } else { std.f32.max(p - dark * (1.0 - k), 0.0) }) / 4.0
                 a += k / 4.0
+            }
+            // Nor has it an edge of its own, so it fades out in a circle.
+            if round {
+                let h = SMALL.to_f32() * 0.5
+                let far = std.f32.hypot(x.to_f32() + 0.5 - h, y.to_f32() + 0.5 - h) / h
+                let keep = app.shape.smooth(1.0, 0.86, far)
+                l *= keep
+                a *= keep
             }
             let o = ((n / ACROSS * SMALL + y) * wide + n % ACROSS * SMALL + x) * 2u64
             let a = if a < 0.04 { 0.0 } else { a }
@@ -110,7 +129,7 @@ pub fn draw(assets: str, out: str) needs { app.gpu.Card, std.Unsafe, std.sys.Fs,
             let p = hero[0].rig.walk(0.016666668, 0.0, math.Vec3.ZERO)
             hero[0].step(mut r.gpu, lib, move p, math.Vec3.ZERO)
         }
-        if list[n].pick != app.pick.HAIR {
+        if list[n].pick != app.pick.HAIR && list[n].pick != app.pick.BROW {
             hero[0].pieces[0].hidden = true
             if hero[0].hair is .Some(x) {
                 r.gpu.idle()
@@ -120,7 +139,7 @@ pub fn draw(assets: str, out: str) needs { app.gpu.Card, std.Unsafe, std.sys.Fs,
             hero[0].bare = true
         }
         let seen = behind_walls(mut r, mut hero, framing(list[n]))
-        lay(mut sheet, n, seen[0], seen[1])
+        lay(mut sheet, n, seen[0], seen[1], list[n].pick == app.pick.BROW)
         r.gpu.idle()
         hero[0].free(mut r.gpu)
     }

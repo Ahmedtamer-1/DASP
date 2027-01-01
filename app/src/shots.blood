@@ -194,3 +194,17 @@ fn number_of(t: str) -> f32 fails { std.Malformed } {
     let s = if t.starts_with(".") { "0$t" } else if t.starts_with("-.") { "-0${t[1u64..t.len()]}" } else { t.clone() }
     std.num.parse_f64(s)?.to_f32()
 }
+test "every ready made character has eyebrows of its own choosing" {
+    provide { std.sys.Host } {
+        let all = presets("app/data")?
+        let styles: Vec<str> = []
+        for c in all {
+            assert !c.has(app.pick.BROW, "none")
+            let style = c.pick(app.pick.BROW).to_owned()
+            if !styles.contains(style) {
+                styles.push(style)
+            }
+        }
+        assert styles.len() >= 5u64
+    }
+}

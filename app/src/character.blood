@@ -16,10 +16,13 @@ pub const LIPS: u64 = 11u64
 pub const TOP_STUFF: u64 = 12u64
 pub const BOTTOM_STUFF: u64 = 13u64
 pub const MOOD: u64 = 14u64
-pub const COUNT: u64 = 15u64
-pub const KEYS: [str; 15] = ["body", "hair", "top", "print", "tuck", "bottom", "rips", "legs", "shoes", "moles", "scar", "lips", "topStuff", "bottomStuff", "mood"]
+pub const BROW: u64 = 15u64
+/// Whether the brows have the color of the hair.
+pub const BROW_TINT: u64 = 16u64
+pub const COUNT: u64 = 17u64
+pub const KEYS: [str; 17] = ["body", "hair", "top", "print", "tuck", "bottom", "rips", "legs", "shoes", "moles", "scar", "lips", "topStuff", "bottomStuff", "mood", "browStyle", "browTint"]
 /// What can be picked: a key, a colon, and a title each.
-pub const OPTIONS: [str; 15] = [
+pub const OPTIONS: [str; 17] = [
     "f:Woman,m:Man",
     "bob:Bob,curly:Curly,long:Long,ponytail:Ponytail,bun:Bun,shaved:Shaved,bald:Bald",
     "none:None,tank:Tank,tee:T-shirt,crop:Cropped tee,oversized:Oversized,longsleeve:Long sleeve,hoodie:Hoodie,shirt:Shirt,striped:Striped shirt,jacket:Field jacket,suit:Suit and tie",
@@ -35,6 +38,8 @@ pub const OPTIONS: [str; 15] = [
     "auto:As made,denim:Denim,jersey:Jersey,fleece:Fleece,twill:Twill,wool:Wool,poplin:Poplin,nylon:Nylon,leather:Leather,crepe:Crepe",
     "auto:As made,denim:Denim,jersey:Jersey,fleece:Fleece,twill:Twill,wool:Wool,poplin:Poplin,nylon:Nylon,leather:Leather,crepe:Crepe",
     "calm:Calm,happy:Happy,focused:Focused,sad:Sad,angry:Angry,surprised:Surprised,tired:Tired",
+    "natural:Natural,soft:Soft arch,arch:High arch,straight:Straight,round:Rounded,thin:Thin,bold:Bold,bushy:Bushy,none:None",
+    "hair:Like the hair,own:Own color",
 ]
 
 namespace app.dye
@@ -49,10 +54,11 @@ pub const SHOES: u64 = 6u64
 pub const BASE: u64 = 7u64
 pub const SHADE: u64 = 8u64
 pub const LIP: u64 = 9u64
-pub const COUNT: u64 = 10u64
-pub const KEYS: [str; 10] = ["skinTone", "hairColor", "eyeColor", "topColor", "accent", "bottomColor", "shoesColor", "baseColor", "shadeColor", "lipColor"]
+pub const BROW: u64 = 10u64
+pub const COUNT: u64 = 11u64
+pub const KEYS: [str; 11] = ["skinTone", "hairColor", "eyeColor", "topColor", "accent", "bottomColor", "shoesColor", "baseColor", "shadeColor", "lipColor", "browColor"]
 /// Colors to choose from.
-pub const COLORS: [str; 10] = [
+pub const COLORS: [str; 11] = [
     "#f3c6ae,#efb79c,#e1aa90,#c79176,#a6765f,#825d4c,#62473b,#4a342b",
     "#17120f,#2b1c15,#4a2f20,#8a5a33,#c9a25f,#e6d3a8,#9c3b22,#b9bcc2,#5a6fd0,#d06a9c",
     "#2e1c12,#5a3620,#8a6a35,#5d7a4a,#4f7fa6,#83909c",
@@ -63,6 +69,7 @@ pub const COLORS: [str; 10] = [
     "#1b1c20,#f0ede6,#8d9299,#c79a80,#2c4a85,#6b2c39",
     "#3b2a26,#6b3f33,#1d1f2a,#8a4a5f,#3b5fa8,#b98a4a",
     "#a33d42,#c96f6a,#7a2338,#d98a86,#4a1f2c,#e0526a",
+    "#17120f,#2b1c15,#4a2f20,#8a5a33,#c9a25f,#e6d3a8,#9c3b22,#b9bcc2,#5a6fd0,#d06a9c",
 ]
 
 namespace app.dial
@@ -110,11 +117,13 @@ pub const HAIR_LENGTH: u64 = 39u64
 pub const HAIR_BODY: u64 = 40u64
 pub const CURL: u64 = 41u64
 pub const GREY: u64 = 42u64
-pub const COUNT: u64 = 43u64
-pub const KEYS: [str; 43] = ["height", "weight", "muscle", "shoulders", "chest", "waist", "hips", "arms", "legLine", "neck", "headSize", "faceLength", "jaw", "chin", "cheeks", "eyeSize", "eyeGap", "eyeTilt", "browHeight", "noseWidth", "noseLength", "noseTip", "lipFullness", "mouthWidth", "ears", "pores", "oil", "age", "flush", "veins", "freckles", "blush", "down", "bodyHair", "stubble", "brows", "eyeshadow", "eyeliner", "lipGloss", "hairLength", "hairVolume", "hairFrizz", "greyHair"]
-pub const TITLES: [str; 43] = ["Height", "Weight", "Muscle", "Shoulders", "Ribcage", "Waist", "Hips", "Arms", "Legs", "Neck", "Head size", "Face length", "Jaw width", "Chin", "Cheekbones", "Eye size", "Eye distance", "Eye tilt", "Brow height", "Nose width", "Nose depth", "Nose tip", "Lip fullness", "Mouth width", "Ears", "Pores", "Shine", "Age lines", "Redness", "Veins", "Freckles", "Blush", "Peach fuzz", "Body hair", "Stubble", "Brows", "Eyeshadow", "Eyeliner", "Lip gloss", "Length", "Volume", "Frizz", "Grey hairs"]
+pub const BROW_LONG: u64 = 43u64
+pub const BROW_ARCH: u64 = 44u64
+pub const COUNT: u64 = 45u64
+pub const KEYS: [str; 45] = ["height", "weight", "muscle", "shoulders", "chest", "waist", "hips", "arms", "legLine", "neck", "headSize", "faceLength", "jaw", "chin", "cheeks", "eyeSize", "eyeGap", "eyeTilt", "browHeight", "noseWidth", "noseLength", "noseTip", "lipFullness", "mouthWidth", "ears", "pores", "oil", "age", "flush", "veins", "freckles", "blush", "down", "bodyHair", "stubble", "brows", "eyeshadow", "eyeliner", "lipGloss", "hairLength", "hairVolume", "hairFrizz", "greyHair", "browLength", "browArch"]
+pub const TITLES: [str; 45] = ["Height", "Weight", "Muscle", "Shoulders", "Ribcage", "Waist", "Hips", "Arms", "Legs", "Neck", "Head size", "Face length", "Jaw width", "Chin", "Cheekbones", "Eye size", "Eye distance", "Eye tilt", "Height", "Nose width", "Nose depth", "Nose tip", "Lip fullness", "Mouth width", "Ears", "Pores", "Shine", "Age lines", "Redness", "Veins", "Freckles", "Blush", "Peach fuzz", "Body hair", "Stubble", "Thickness", "Eyeshadow", "Eyeliner", "Lip gloss", "Length", "Volume", "Frizz", "Grey hairs", "Length", "Arch"]
 /// Lowest, highest, usual.
-pub const RANGES: [[f32; 3]; 43] = [
+pub const RANGES: [[f32; 3]; 45] = [
     [0.92, 1.08, 1.0],
     [-1.0, 1.0, 0.0],
     [-1.0, 1.0, 0.0],
@@ -158,6 +167,8 @@ pub const RANGES: [[f32; 3]; 43] = [
     [0.5, 2.0, 1.0],
     [0.0, 3.0, 1.0],
     [0.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
 ]
 
 namespace app.character
@@ -386,4 +397,22 @@ test "undressing leaves only the base layer" {
     assert c.worn() == ["tank"]
     c.choose(app.pick.BODY, "m")
     assert c.worn().is_empty()
+}
+test "a character saved before there were eyebrow styles loads with the usual ones" {
+    let c = Character.from_json(std.json.Value.parse("{\"name\":\"Old\",\"brows\":\"thin\",\"hairColor\":\"#c9a25f\"}")?)
+    assert c.has(app.pick.BROW, "natural") && c.has(app.pick.BROW_TINT, "hair")
+    assert c.get(app.dial.BROWS) == 0.55 && c.get(app.dial.BROW_LONG) == 0.0 && c.get(app.dial.BROW_ARCH) == 0.0
+    c.change(std.json.Value.parse("{\"brows\":1.4,\"browStyle\":\"unibrow\",\"browTint\":7,\"browArch\":9}")?)
+    assert c.has(app.pick.BROW, "natural") && c.has(app.pick.BROW_TINT, "hair")
+    assert c.get(app.dial.BROWS) == 1.4 && c.get(app.dial.BROW_ARCH) == 1.0
+}
+test "saving keeps the eyebrows" {
+    let c = Character.new()
+    c.choose(app.pick.BROW, "arch")
+    c.choose(app.pick.BROW_TINT, "own")
+    c.set_dye(app.dye.BROW, [9u8, 80u8, 200u8])
+    c.set(app.dial.BROW_LONG, 0.5)
+    c.set(app.dial.BROW_ARCH, -0.5)
+    let b = Character.from_json(std.json.Value.parse(c.to_json())?)
+    assert b == c
 }

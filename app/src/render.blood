@@ -892,7 +892,8 @@ fn Renderer.about(r: Renderer, view: View, hero: Vec<app.hero.Hero>, w: u32, h: 
     f.freckles = hero[0].c.get(app.dial.FRECKLES)
     f.blush = hero[0].c.get(app.dial.BLUSH)
     f.stubble = hero[0].c.get(app.dial.STUBBLE)
-    f.brow = hero[0].c.get(app.dial.BROWS)
+    // Below zero: the shape of the brows is in the guide before theirs, see skin.glsl.
+    f.brow = -hero[0].c.get(app.dial.BROWS)
     f.pores = hero[0].c.get(app.dial.PORES)
     f.age = hero[0].c.get(app.dial.AGE)
     f.oil = hero[0].c.get(app.dial.OIL)
@@ -961,13 +962,16 @@ fn HairInfo.new(h: app.hero.Hero, view: View, rows: f32) -> HairInfo {
     }
     if size > 40.0 {
         let f = app.hero.FACE_STYLE
-        let full = h.c.get(app.dial.BROWS)
         let thin = std.f32.min(size / 300.0, 1.0)
         let wide = std.f32.pow(thin, 0.7)
         let w = [f.loose, f.ragged, 0.12, f.rough]
-        let lashes = h.brows.count - h.brow_guides
-        out.draws.push(Strands { i: [h.brows.points, 0u32, h.brow_guides, 3u32], v: [0.00006 * (0.8 + 0.2 * full) / wide, 0.0014 * full, f.tip, f.frizz], w, strands: (h.brow_guides.to_f32() * 5.0 * full * std.f32.sqrt(thin)).to_u32(), head: false })
-        out.draws.push(Strands { i: [h.brows.points, h.brow_guides, lashes, 1u32], v: [0.00005 / wide, 0.0003, f.tip, f.frizz], w, strands: (lashes.to_f32() * 1.6 * thin).to_u32(), head: false })
+        let lashes = h.brows.count - 1u32 - h.brow_guides
+        // Each hair of a brow is its own guide, and is drawn once and hardly moved from it. All of them are drawn from
+        // however far: fewer would leave a gap at one end, and the shader already thins what is finer than a pixel.
+        if h.brow_guides > 0u32 {
+            out.draws.push(Strands { i: [h.brows.points, 1u32, h.brow_guides, 3u32], v: [0.000050, 0.00005, f.tip, 0.00004], w: [f.loose, 0.22, 0.12, f.rough], strands: h.brow_guides, head: false })
+        }
+        out.draws.push(Strands { i: [h.brows.points, 1u32 + h.brow_guides, lashes, 1u32], v: [0.00005 / wide, 0.0003, f.tip, f.frizz], w, strands: (lashes.to_f32() * 1.6 * thin).to_u32(), head: false })
     }
     let tan = h.tan()
     let hair = app.character.dyed(h.c.dye(app.dye.HAIR))

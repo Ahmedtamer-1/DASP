@@ -237,8 +237,20 @@ priv fn Creator.shuffle(mut me: Creator) {
             let e = me.dice()
             c.set(d, (a + b + e - 1.5) * 0.75)
         }
-        for p in [app.pick.HAIR, app.pick.MOLES] {
+        for p in [app.pick.HAIR, app.pick.MOLES, app.pick.BROW] {
             me.one(mut c, p)
+        }
+        // A shaved brow is a rare surprise, and brows go with the hair.
+        if c.has(app.pick.BROW, "none") && me.dice() < 0.8 {
+            c.choose(app.pick.BROW, "natural")
+        }
+        c.choose(app.pick.BROW_TINT, "hair")
+        let full = 0.75 + 0.5 * me.dice()
+        c.set(app.dial.BROWS, full)
+        for d in [app.dial.BROW_LONG, app.dial.BROW_ARCH] {
+            let a = me.dice()
+            let b = me.dice()
+            c.set(d, (a + b - 1.0) * 0.6)
         }
         for d in [app.dye.SKIN, app.dye.HAIR, app.dye.EYE] {
             me.any_dye(mut c, d)
@@ -502,13 +514,30 @@ priv fn Creator.page(mut me: Creator, mut ui: app.ui.Ui, mut p: Page, mut store:
             p.title(mut ui, "Head")
             me.dials(mut ui, mut p, [app.dial.HEAD, app.dial.LONG, app.dial.JAW, app.dial.CHIN, app.dial.CHEEKS, app.dial.EARS])
             p.title(mut ui, "Eyes")
-            me.dials(mut ui, mut p, [app.dial.EYE_SIZE, app.dial.EYE_GAP, app.dial.EYE_TILT, app.dial.BROW_HEIGHT])
+            me.dials(mut ui, mut p, [app.dial.EYE_SIZE, app.dial.EYE_GAP, app.dial.EYE_TILT])
             me.dye(mut ui, mut p, "Eye color", app.dye.EYE)
+            me.cards(mut ui, mut p, "Eyebrows", app.pick.BROW, thumbs)
+            me.dials(mut ui, mut p, [app.dial.BROWS, app.dial.BROW_HEIGHT, app.dial.BROW_LONG, app.dial.BROW_ARCH])
+            me.words(mut ui, mut p, "Eyebrow color", app.pick.BROW_TINT)
+            if me.c.has(app.pick.BROW_TINT, "own") {
+                me.dye(mut ui, mut p, "Own color", app.dye.BROW)
+            }
             p.title(mut ui, "Nose")
             me.dials(mut ui, mut p, [app.dial.NOSE_WIDE, app.dial.NOSE_LONG, app.dial.NOSE_TIP])
             p.title(mut ui, "Mouth")
             me.dials(mut ui, mut p, [app.dial.LIP_FULL, app.dial.MOUTH])
-            me.reset(mut ui, mut p, app.dial.HEAD, app.dial.EARS)
+            // The brows' own dials are apart from the others in the table.
+            if ui.key("reset", app.ui.rect(p.x, p.y, p.w, 40.0), "Back to usual", false) {
+                let c = me.c.clone()
+                for d in app.dial.HEAD..(app.dial.EARS + 1u64) {
+                    c.set(d, app.dial.RANGES[d][2])
+                }
+                for d in [app.dial.BROWS, app.dial.BROW_LONG, app.dial.BROW_ARCH] {
+                    c.set(d, app.dial.RANGES[d][2])
+                }
+                me.change(move c)
+            }
+            p.y += 52.0
         }
         .Skin => {
             me.dye(mut ui, mut p, "Tone", app.dye.SKIN)
@@ -527,7 +556,7 @@ priv fn Creator.page(mut me: Creator, mut ui: app.ui.Ui, mut p: Page, mut store:
             p.title(mut ui, "Shape")
             me.dials(mut ui, mut p, [app.dial.HAIR_LENGTH, app.dial.HAIR_BODY, app.dial.CURL, app.dial.GREY])
             p.title(mut ui, "Face")
-            me.dials(mut ui, mut p, [app.dial.BROWS, app.dial.STUBBLE])
+            me.dials(mut ui, mut p, [app.dial.STUBBLE])
         }
         .Makeup => {
             p.title(mut ui, "Eyes")
@@ -901,6 +930,27 @@ test "a surprise is a whole new person who is dressed" {
     assert !me.c.has(app.pick.TOP, "none") && !me.c.has(app.pick.BOTTOM, "none") && !me.c.has(app.pick.SHOES, "bare")
     assert me.c.get(app.dial.HEIGHT) >= 0.95 && me.c.get(app.dial.HEIGHT) <= 1.05
     me.undo()
+    assert me.c == first
+}
+test "a surprise gives eyebrows, and undo takes them back" {
+    let me = some_creator()
+    me.go(.Face)
+    let first = me.c.clone()
+    let shaved = 0u64
+    let styles = 0u64
+    let last = first.pick(app.pick.BROW).to_owned()
+    for _ in 0u64..60u64 {
+        me.shuffle()
+        shaved += if me.c.has(app.pick.BROW, "none") { 1u64 } else { 0u64 }
+        styles += if me.c.has(app.pick.BROW, last) { 0u64 } else { 1u64 }
+        last = me.c.pick(app.pick.BROW).to_owned()
+        assert me.c.has(app.pick.BROW_TINT, "hair")
+        assert me.c.get(app.dial.BROWS) >= 0.7 && me.c.get(app.dial.BROWS) <= 1.3
+    }
+    assert styles > 30u64 && shaved < 10u64
+    for _ in 0u64..60u64 {
+        me.undo()
+    }
     assert me.c == first
 }
 test "the names of the pictures are read from their chunk" {
