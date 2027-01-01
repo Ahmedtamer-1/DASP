@@ -40,7 +40,7 @@ layout(buffer_reference, scalar) readonly buffer Frame {
   ivec2 size; uint count; uint samples; vec2 jitter; int lights; int frameSlot; // lights: 0 fast, 1 ray traced, 2 path traced
   vec3 tan; float freckles; vec3 lipTint; float moles; vec3 iris; float blush; vec3 hairTint; float scar;
   vec4 eyes[2]; vec2 gaze; float scalp, stubble; float brow, pores, age, oil; vec3 shadeTint; float shadeAmount; float liner, gloss, flush, veins;
-  vec3 sway[2]; vec3 swayWas[2]; vec3 skull[2]; float spin, spinWas; float still, grain; int skinTex, shadowTex; float floorY, glare; float mood[16], moodWas[16];
+  vec3 sway[2]; vec3 swayWas[2]; vec3 skull[2]; float spin, spinWas; float still, grain; int skinTex, shadowTex; float floorY, glare; float mood[16], moodWas[16]; vec4 motion[2]; vec4 skinControls;
 };
 layout(push_constant, scalar) uniform Push { Frame F; uint a, b, c, d; vec4 v, w; uint64_t p, q, r; } P;
 #define F P.F
@@ -82,6 +82,19 @@ const float UNDER_TOP = .285;   // Where the plain fitted top ends that she wear
 bool under_top(float y, float kind, int hers) { return hers > 0 && kind > 2. && y > UNDER_TOP && y < .6; }
 float layer_edge(vec3 at, float arm, int hers) { return arm > .5 ? 1. : max(at.y - .125, (hers > 0 ? -.215 : -.168) - at.y); }
 
+// Shared surface parameters for rasterization, screen-space diffusion and secondary rays.
+const vec3 SKIN_DEPTH = vec3(.00175, .00072, .00042);
+float skinZone(vec3 p) {
+  vec2 q = vec2(abs(p.x), p.y - F.eyes[0].y);
+  return smoothstep(-.15, -.10, q.y) * (1. - smoothstep(-.01, .03, p.z));
+}
+vec2 irisCoord(vec3 at, vec4 eye) {
+  vec2 local = (at.xy - eye.xy) / max(eye.w * .84, 1e-5);
+  vec2 gaze = F.gaze / max(eye.w * .84, 1e-5);
+  vec2 axis = gaze / max(length(gaze), 1e-5);
+  vec2 q = local - gaze;
+  return q + axis * dot(axis, q) * min(.18, dot(gaze, gaze) * .22);
+}
 // --- Surroundings ------------------------------------------------------------------------------------
 vec3 evening(vec3 d) {
   float up = clamp(d.y, -1., 1.); vec3 c = mix(vec3(.95,.50,.24), vec3(.17,.16,.46), smoothstep(0., .6, up)); c = mix(c, vec3(.52,.22,.22), smoothstep(0., -.6, up));

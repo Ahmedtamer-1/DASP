@@ -18,8 +18,8 @@ float line(vec4 c, float w) { return 1. - smoothstep(0., w, c.y - c.x); }
 float height(vec2 p, int layer) {
   vec2 warp = vec2(tiled(p, 9, 1.), tiled(p, 9, 2.)) - .5; p += warp * .018; float rough = tiled(p, 160, 3.) * .6 + tiled(p, 420, 4.) * .4;
   if (layer == 0) { // 24 mm wide. Pores about a millimetre apart, of very different size.
-    vec4 pore = cells(p, 30, 5., vec2(1., 1.)), net = cells(p, 58, 6., vec2(1.)), fine = cells(p, 120, 7., vec2(1.)); float big = mix(.10, .34, pore.z * pore.z), deep = mix(.35, 1., pore.w);
-    return -deep * (1. - smoothstep(big * .15, big, pore.x)) + .22 * smoothstep(big * 2.2, big, pore.x) * smoothstep(big * .7, big, pore.x) - .24 * line(net, .22) - .10 * line(fine, .25) + .22 * rough;
+    vec4 pore = cells(p, 36, 5., vec2(1., .91)), net = cells(p, 64, 6., vec2(1.)), fine = cells(p, 125, 7., vec2(1.)); float big = mix(.09, .27, pore.z * pore.z), deep = mix(.30, .85, pore.w);
+    return -deep * (1. - smoothstep(0., big, pore.x)) + .09 * (1. - smoothstep(big, big * 2.2, pore.x)) * smoothstep(big * .7, big, pore.x) - .12 * line(net, .22) - .06 * line(fine, .25) + .16 * rough;
   }
   if (layer == 1) { // Lines in two main directions cut the skin into small rhombs; a pore sits where they cross.
     vec4 wide = cells(p, 34, 11., vec2(1., 1.)), fine = cells(p, 76, 12., vec2(1.)); float a = abs(fract((p.x + p.y) * 26. + 1.2 * tiled(p, 24, 13.)) - .5) * 2., b = abs(fract((p.x - p.y) * 26. + 1.2 * tiled(p, 24, 14.)) - .5) * 2.;

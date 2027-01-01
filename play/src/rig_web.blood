@@ -167,7 +167,8 @@ priv fn put_pose(mut p: Pen, mut out: [f32], body: dasp.anim.Animator, steps: u3
     for side in 0u64..2u64 {
         put(mut p, mut out, if body.held(side) is .Some(k) { k.to_f32() + 1.0 } else { 0.0 })
     }
-    p.at += 4u64
+    for side in 0u64..2u64 { put(mut p, mut out, body.relax(side)) }
+    p.at += 2u64
     let m = body.model(t)
     m.w_axis = m.w_axis.sub(from.extend(0.0))
     put_mat(mut p, mut out, m)

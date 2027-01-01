@@ -231,7 +231,7 @@ priv fn Creator.shuffle(mut me: Creator) {
         }
     }
     if face {
-        for d in app.dial.LONG..(app.dial.EARS + 1u64) {
+        for d in app.dial.LONG..(app.dial.CROWN + 1u64) {
             let a = me.dice()
             let b = me.dice()
             let e = me.dice()
@@ -247,6 +247,12 @@ priv fn Creator.shuffle(mut me: Creator) {
         c.choose(app.pick.BROW_TINT, "hair")
         let full = 0.75 + 0.5 * me.dice()
         c.set(app.dial.BROWS, full)
+        for d in app.dial.FOREHEAD..=app.dial.LIP_CONTOUR {
+            let a = me.dice()
+            let b = me.dice()
+            let e = me.dice()
+            c.set(d, (a + b + e - 1.5) * 0.55)
+        }
         for d in [app.dial.BROW_LONG, app.dial.BROW_ARCH] {
             let a = me.dice()
             let b = me.dice()
@@ -505,16 +511,27 @@ priv fn Creator.page(mut me: Creator, mut ui: app.ui.Ui, mut p: Page, mut store:
             p.title(mut ui, "Build")
             me.dials(mut ui, mut p, [app.dial.HEIGHT, app.dial.WEIGHT, app.dial.MUSCLE])
             p.title(mut ui, "Shape")
-            me.dials(mut ui, mut p, [app.dial.SHOULDERS, app.dial.CHEST, app.dial.WAIST, app.dial.HIPS, app.dial.ARMS, app.dial.LEGS, app.dial.NECK])
-            me.dye(mut ui, mut p, "Base layer", app.dye.BASE)
-            me.reset(mut ui, mut p, app.dial.HEIGHT, app.dial.NECK)
+            me.dials(mut ui, mut p, [app.dial.SHOULDERS, app.dial.CHEST, app.dial.WAIST, app.dial.HIPS, app.dial.ARMS, app.dial.LEGS, app.dial.NECK, app.dial.BACK, app.dial.FOREARM, app.dial.CALF])
+            me.words(mut ui, mut p, "Base layer", app.pick.BASE_STYLE)
+            if !me.c.has(app.pick.BASE_STYLE, "clay") {
+                me.words(mut ui, mut p, "Underwear", app.pick.BASE_BOTTOM)
+                me.dye(mut ui, mut p, "Fabric color", app.dye.BASE)
+            }
+            me.undress(mut ui, mut p)
+            if ui.key("reset", app.ui.rect(p.x, p.y, p.w, 40.0), "Back to usual", false) {
+                let c = me.c.clone()
+                for d in app.dial.HEIGHT..=app.dial.NECK { c.set(d, app.dial.RANGES[d][2]) }
+                for d in app.dial.BACK..=app.dial.CALF { c.set(d, app.dial.RANGES[d][2]) }
+                me.change(move c)
+            }
+            p.y += 52.0
         }
         .Face => {
             me.words(mut ui, mut p, "Expression", app.pick.MOOD)
             p.title(mut ui, "Head")
-            me.dials(mut ui, mut p, [app.dial.HEAD, app.dial.LONG, app.dial.JAW, app.dial.CHIN, app.dial.CHEEKS, app.dial.EARS])
+            me.dials(mut ui, mut p, [app.dial.HEAD, app.dial.TEMPLE, app.dial.CROWN, app.dial.LONG, app.dial.JAW, app.dial.CHIN, app.dial.CHEEKS, app.dial.EARS, app.dial.FOREHEAD, app.dial.CHEEK_FULL, app.dial.JAW_ANGLE])
             p.title(mut ui, "Eyes")
-            me.dials(mut ui, mut p, [app.dial.EYE_SIZE, app.dial.EYE_GAP, app.dial.EYE_TILT])
+            me.dials(mut ui, mut p, [app.dial.EYE_SIZE, app.dial.EYE_GAP, app.dial.EYE_TILT, app.dial.PUPIL])
             me.dye(mut ui, mut p, "Eye color", app.dye.EYE)
             me.cards(mut ui, mut p, "Eyebrows", app.pick.BROW, thumbs)
             me.dials(mut ui, mut p, [app.dial.BROWS, app.dial.BROW_HEIGHT, app.dial.BROW_LONG, app.dial.BROW_ARCH])
@@ -522,17 +539,22 @@ priv fn Creator.page(mut me: Creator, mut ui: app.ui.Ui, mut p: Page, mut store:
             if me.c.has(app.pick.BROW_TINT, "own") {
                 me.dye(mut ui, mut p, "Own color", app.dye.BROW)
             }
+            p.title(mut ui, "Eyelashes")
+            me.dials(mut ui, mut p, [app.dial.LASH_LENGTH, app.dial.LASH_THICK])
             p.title(mut ui, "Nose")
-            me.dials(mut ui, mut p, [app.dial.NOSE_WIDE, app.dial.NOSE_LONG, app.dial.NOSE_TIP])
+            me.dials(mut ui, mut p, [app.dial.NOSE_WIDE, app.dial.NOSE_LONG, app.dial.NOSE_TIP, app.dial.NOSE_BRIDGE, app.dial.NOSTRILS])
             p.title(mut ui, "Mouth")
-            me.dials(mut ui, mut p, [app.dial.LIP_FULL, app.dial.MOUTH])
+            me.dials(mut ui, mut p, [app.dial.LIP_FULL, app.dial.MOUTH, app.dial.LIP_CONTOUR])
             // The brows' own dials are apart from the others in the table.
             if ui.key("reset", app.ui.rect(p.x, p.y, p.w, 40.0), "Back to usual", false) {
                 let c = me.c.clone()
-                for d in app.dial.HEAD..(app.dial.EARS + 1u64) {
+                for d in app.dial.HEAD..(app.dial.CROWN + 1u64) {
                     c.set(d, app.dial.RANGES[d][2])
                 }
-                for d in [app.dial.BROWS, app.dial.BROW_LONG, app.dial.BROW_ARCH] {
+                for d in app.dial.FOREHEAD..=app.dial.LIP_CONTOUR {
+                    c.set(d, app.dial.RANGES[d][2])
+                }
+                for d in [app.dial.BROWS, app.dial.BROW_LONG, app.dial.BROW_ARCH, app.dial.LASH_LENGTH, app.dial.LASH_THICK, app.dial.PUPIL] {
                     c.set(d, app.dial.RANGES[d][2])
                 }
                 me.change(move c)
@@ -542,7 +564,7 @@ priv fn Creator.page(mut me: Creator, mut ui: app.ui.Ui, mut p: Page, mut store:
         .Skin => {
             me.dye(mut ui, mut p, "Tone", app.dye.SKIN)
             p.title(mut ui, "Surface")
-            me.dials(mut ui, mut p, [app.dial.PORES, app.dial.OIL, app.dial.FLUSH, app.dial.VEINS, app.dial.AGE])
+            me.dials(mut ui, mut p, [app.dial.PORES, app.dial.PORE_SCALE, app.dial.SKIN_ROUGH, app.dial.SKIN_DETAIL, app.dial.OIL, app.dial.FLUSH, app.dial.VEINS, app.dial.AGE])
             p.title(mut ui, "Small hairs")
             me.dials(mut ui, mut p, [app.dial.DOWN, app.dial.BODY_HAIR])
             p.title(mut ui, "Marks")
@@ -680,7 +702,7 @@ priv fn listed(mut ui: app.ui.Ui, mut p: Page, head: str, list: Vec<app.characte
 }
 priv fn Creator.undress(mut me: Creator, mut ui: app.ui.Ui, mut p: Page) {
     p.y += 6.0
-    if ui.key("undress", app.ui.rect(p.x, p.y, p.w, 40.0), "Take everything off", false) {
+    if ui.key("undress", app.ui.rect(p.x, p.y, p.w, 40.0), "Remove outer clothes", false) {
         let c = me.c.clone()
         c.undress()
         me.change(move c)

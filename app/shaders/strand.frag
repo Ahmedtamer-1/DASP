@@ -8,8 +8,8 @@ layout(location = 0) out vec4 outBase; layout(location = 1) out vec4 outN; layou
 void main() {
   float dice = facts.y, age = way.x; vec3 tint = P.d == 2 ? P.v.yzw : F.hairTint;
   if (P.d == 3 && F.brow < 0.) tint = Brows(uint64_t(F.brows)).v[4].rgb;   // Brows may have a color of their own.
-  vec3 base = tint * (.70 + .62 * dice) * mix(.80, 1.18, age); if (P.d != 2) base = mix(base, base * vec3(1.25, 1.02, .82), smoothstep(.5, 1., age) * .35); if (P.d == 1) base = tint * .45 + .002;
-  if (P.d != 2 && F.grain > 0. && fract(dice * 53.7) < F.grain) base = vec3(.55, .56, .58) * (.8 + .4 * dice);   // Grey hairs among the others.
+  vec3 base = tint * (.70 + .62 * dice) * mix(.80, 1.18, age); if (P.d != 2) base = mix(base, base * vec3(1.25, 1.02, .82), smoothstep(.5, 1., age) * .35); if (P.d == 1) base = mix(vec3(.008, .006, .005), tint * .40 + .002, .55) * (.85 + .30 * dice);
+  if (P.d == 0 && F.grain > 0. && fract(dice * 53.7) < F.grain) base = vec3(.55, .56, .58) * (.8 + .4 * dice);   // Grey hairs among the others.
   outBase = vec4(base, float(HAIR)); outN = vec4(normalize(T), P.w.w); outMore = vec4(facts.z, dice, facts.x, age); outGeo = vec4(normalize(away), 1.);
   outMove = (now.xy / now.w - old.xy / old.w) * vec2(.5, -.5);
 }

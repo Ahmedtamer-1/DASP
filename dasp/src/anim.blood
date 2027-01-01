@@ -215,6 +215,8 @@ pub struct Animator {
     priv dip: Spring = Spring {}
     priv dip_rate: f32 = 10.0
     priv stagger: Spring = Spring {}
+    priv wrists: [Spring; 2] = [Spring {}, Spring {}]
+    priv walk_wrist: [f32; 2] = [0.0, 0.0]
     priv effort: f32 = 0.0
     priv breath: f32 = 0.0
     priv sway: f32 = 0.0
@@ -632,6 +634,46 @@ priv fn reach(mut b: Bones, r: Rig, root: u64, to: math.Vec3, end: math.Quat) {
     b.turn[root + 2u64] = end
 }
 
+/// A compact, free walk. Preserve segment lengths and the clip’s axial twist.
+/// Foot IK has already run; hand contact IK runs after this and takes priority.
+priv fn relaxed_arms(mut a: Animator, mut b: Bones, m: Motion, dt: f32) {
+    let weight = ramp(0.15, 0.80, a.moving) * (1.0 - ramp(0.05, 0.60, a.running)) * (1.0 - m.crouch) * (1.0 - std.f32.max(a.in_air, std.f32.max(a.sliding, a.climbing)))
+    for s in 0u64..2u64 {
+        let w = weight * (1.0 - a.hands[s].weight)
+        let root = ARMS[s]
+        let elbow = root + 1u64
+        let wrist = root + 2u64
+        let side: f32 = if s == 0u64 { -1.0 } else { 1.0 }
+        let start = b.joint[root]
+        let old_upper = b.joint[elbow].sub(start)
+        let old_lower = b.joint[wrist].sub(b.joint[elbow])
+        if w < 0.001 {
+            a.walk_wrist[s] = ease(a.walk_wrist[s], old_lower.normalize_or_zero().z, 42.0, dt)
+            continue
+        }
+        // The same-side foot behind the hip calls the arm forwards. Compact arc, mild abduction.
+        let foot = b.joint[LEGS[s] + 2u64].sub(b.joint[HIPS])
+        let swing = std.f32.clamp(-0.58 * foot.z, -0.20, 0.20)
+        let u0 = old_upper.normalize_or_zero()
+        let l0 = old_lower.normalize_or_zero()
+        let u = u0.lerp(v3(side * 0.18, -1.0, swing + 0.035).normalize_or_zero(), w).normalize_or_zero()
+        let front = math.Vec3.NEG_Z.sub(u.scale(u.dot(math.Vec3.NEG_Z))).normalize_or_zero()
+        // Fifteen degrees of elbow flexion, gently bending toward the front.
+        let l = l0.lerp(u.scale(0.965926).add(front.scale(0.258819)), w).normalize_or_zero()
+        let upper_turn = math.Quat.from_rotation_arc(u0, u)
+        let lower_turn = math.Quat.from_rotation_arc(l0, l)
+        b.turn[root] = upper_turn.mul(b.turn[root])
+        b.turn[elbow] = lower_turn.mul(b.turn[elbow])
+        let past = a.walk_wrist[s]
+        a.walk_wrist[s] = ease(past, l.z, 42.0, dt)
+        // The measured forearm direction, filtered over about 24 ms, leads the loose wrist.
+        let lag = std.f32.clamp(l.z - a.walk_wrist[s], -0.10, 0.10) * w
+        b.turn[wrist] = rx(lag).mul(lower_turn).mul(b.turn[wrist])
+        b.joint[elbow] = start.add(u.scale(old_upper.length()))
+        b.joint[wrist] = b.joint[elbow].add(l.scale(old_lower.length()))
+    }
+}
+
 /// Ground below a point of the character's space: its height over the floor, and its normal.
 priv fn ground_at(a: Animator, near: dasp.col.ShapeSet, root: Root, x: f32, z: f32) -> Option<(f32, math.Vec3)> {
     let above = out_of_root(a, root, v3(x, FLOOR - a.sole + 0.55, z))
@@ -914,10 +956,11 @@ priv fn look_around(mut a: Animator, mut b: Bones, m: Motion, root: Root, dt: f3
         yaw = std.f32.atan2(-want.x, -want.z)
         pitch = std.f32.atan2(want.y, std.f32.hypot(want.x, want.z))
         // Nobody looks behind through their own back.
-        yaw = if std.f32.abs(yaw) > 2.3 { 0.0 } else { std.f32.clamp(yaw, -1.05, 1.05) }
+        let follow = 1.0 - ramp(1.30, 2.30, std.f32.abs(yaw))
+        yaw = std.f32.clamp(yaw, -0.90, 0.90) * follow
         // A camera behind the shoulder looks a little down. The eyes stay on the horizon until it means more.
         let off = pitch + 0.14
-        pitch = std.f32.clamp(off - std.f32.clamp(off, -0.20, 0.20), -0.45, 0.45)
+        pitch = std.f32.clamp(off - std.f32.clamp(off, -0.20, 0.20), -0.36, 0.36) * follow
     }
     a.look_yaw = ease(a.look_yaw, yaw, 5.0, dt)
     a.look_pitch = ease(a.look_pitch, pitch, 5.0, dt)
@@ -953,6 +996,13 @@ priv fn feel(mut a: Animator, m: Motion, v: math.Vec3, dt: f32) {
     a.dip.pull(0.0, a.dip_rate, 0.75, dt)
     a.dip.x = std.f32.clamp(a.dip.x, -0.04, 0.42)
     a.stagger.pull(0.0, 5.5, 0.55, dt)
+    // The hands trail arm swing and react to abrupt changes of pace.
+    for s in 0u64..2u64 {
+        let side: f32 = if s == 0u64 { -1.0 } else { 1.0 }
+        let swing = side * std.f32.sin(a.phase * std.f32.TAU) * a.moving
+        let flex = swing * mix(0.09, 0.17, a.running) + std.f32.clamp(a.accel.z * 0.008 - a.dip.v * 0.05, -0.14, 0.14)
+        a.wrists[s].pull(flex, 21.0, 0.68, std.f32.min(dt, 0.033))
+    }
     let tired = ramp(3.0, 7.0, a.pace)
     a.effort = ease(a.effort, tired, if tired > a.effort { 0.25 } else { 0.12 }, dt)
     a.breath += dt * mix(0.24, 0.62, a.effort)
@@ -1002,6 +1052,9 @@ priv fn choose(a: Animator, m: Motion, v: math.Vec3) -> Pose {
     p.hips = p.hips.add(v3(shift * 0.022, -0.001 - 0.003 * shift * shift, 0.0))
     p.rot[HIPS] = rz(shift * 0.030).mul(p.rot[HIPS])
     p.rot[SPINE] = rz(-shift * 0.036).mul(p.rot[SPINE])
+    let twist = 0.022 * std.f32.sin(a.sway * turn - 0.6)
+    p.rot[SPINE + 1u64] = ry(twist).mul(p.rot[SPINE + 1u64])
+    p.rot[CHEST] = ry(-twist * 0.55).mul(p.rot[CHEST])
     blend(mut p, stride_pose(a, ramp(4.3, 7.0, a.pace) * a.running), a.moving)
 
     crouch_pose(mut p, m.crouch * (1.0 - a.sliding))
@@ -1027,7 +1080,12 @@ priv fn choose(a: Animator, m: Motion, v: math.Vec3) -> Pose {
         let way: f32 = if s == 0u64 { -1.0 } else { 1.0 }
         let out = std.f32.clamp(0.07 + std.f32.max(a.dip.x, 0.0) * 1.7 + std.f32.abs(a.stagger.x) * 1.8, 0.0, 0.9)
         p.rot[ARMS[s]] = rz(way * (out + breath * deep * 0.5)).mul(rx(out * 0.5 - way * a.stagger.v * 0.12)).mul(p.rot[ARMS[s]])
-        p.rot[ARMS[s] + 1u64] = rx(out * 0.4).mul(p.rot[ARMS[s] + 1u64])
+        let loose = free * (1.0 - a.hands[s].weight)
+        let flex = (a.wrists[s].x * mix(1.0 - 0.75 * a.moving, 1.0, a.running) + rest * (0.026 * breath + 0.018 * way * shift)) * loose
+        let forearm = ARMS[s] + 1u64
+        let wrist = forearm + 1u64
+        p.rot[forearm] = ry(way * flex * 0.38).mul(rx(out * 0.4)).mul(p.rot[forearm])
+        p.rot[wrist] = rz(way * (0.055 * loose + 0.26 * flex)).mul(rx(flex)).mul(p.rot[wrist])
     }
     p.hips = p.hips.add(v3(0.0, -a.dip.x, std.f32.max(a.dip.x, 0.0) * 0.30))
 
@@ -1081,6 +1139,8 @@ pub fn Animator.step(mut a: Animator, m: Motion, near: dasp.col.ShapeSet, dt: f3
         a.feet = [Foot {}, Foot {}]
         a.accel = math.Vec3.ZERO
         a.hands = [Hand {}, Hand {}]
+        a.wrists = [Spring {}, Spring {}]
+        a.walk_wrist = [0.0, 0.0]
     }
     let world_v = m.velocity.add(m.carry)
     let v = ry(root.yaw).mul_vec3(m.velocity).scale(1.0 / a.scale)
@@ -1142,6 +1202,7 @@ pub fn Animator.step(mut a: Animator, m: Motion, near: dasp.col.ShapeSet, dt: f3
         let on_ground = math.Quat.from_rotation_arc(math.Vec3.Y, a.feet[s].tilt).mul(ry(heading(ends[s])))
         b.turn[toe] = ends[s].nlerp(on_ground, a.feet[s].toes)
     }
+    relaxed_arms(mut a, mut b, m, dt)
     find_holds(mut a, b, near, m, root, dt)
     use_hands(a, mut b)
     look_around(mut a, mut b, m, root, dt)
@@ -1199,14 +1260,17 @@ pub fn Animator.bones(a: Animator, t: f32) -> Vec<f32> {
     if !a.started {
         return out
     }
-    // Matrices are blended rather than angles, exactly as the skin below the clothes is.
+    // Cloth follows blended matrices, but the skull needs an orthogonal transform at every fraction.
     let old: Vec<f32> = Vec.with_capacity(BONES * 12u64)
     for i in 0u64..BONES {
         push_bone(mut old, a.rig, i, a.was.turn[i], a.was.joint[i])
         push_bone(mut out, a.rig, i, a.now.turn[i], a.now.joint[i])
     }
+    let head = a.was.turn[HEAD].nlerp(a.now.turn[HEAD], t)
+    let rigid: Vec<f32> = Vec.with_capacity(12u64)
+    push_bone(mut rigid, a.rig, HEAD, head, a.was.joint[HEAD].lerp(a.now.joint[HEAD], t))
     for k in 0u64..out.len() {
-        out[k] = old[k] + (out[k] - old[k]) * t
+        out[k] = if k / 12u64 == HEAD { rigid[k % 12u64] } else { old[k] + (out[k] - old[k]) * t }
     }
     out
 }
@@ -1236,6 +1300,11 @@ pub fn Animator.sole_at(a: Animator, side: u64, part: u64) -> math.Vec3 {
     }
     let bone = LEGS[side] + 2u64
     out_of_root(a, a.now.root, a.now.joint[bone].add(a.now.turn[bone].mul_vec3(sole_point(a, side, part))))
+}
+
+/// Release the finger corrective as a hand takes weight.
+pub fn Animator.relax(a: Animator, side: u64) -> f32 {
+    (1.0 - a.hands[side].weight) * (1.0 - a.climbing) * (1.0 - a.sliding) * (1.0 - a.in_air) * (1.0 - 0.6 * a.running)
 }
 
 /// Which part of a foot is held to the ground: `.None`, or 0 for the heel and 1 for the ball.

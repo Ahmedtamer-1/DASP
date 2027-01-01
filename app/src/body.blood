@@ -313,7 +313,7 @@ priv fn Body.stiffen_skull(mut b: Body) {
     for i in 0u64..b.at.len() {
         // The jaw is part of it in front, and behind it ends above the neck.
         let back = std.f32.clamp((b.at[i].z + 0.03) / 0.07, 0.0, 1.0)
-        let stiff = app.shape.smooth(-0.125 + 0.065 * back, -0.070 + 0.065 * back, b.at[i].y - up)
+        let stiff = app.shape.smooth(-0.147 + 0.075 * back, -0.111 + 0.070 * back, b.at[i].y - up)
         let h = b.holds[i]
         let head: f32 = 0.0
         let first = 9u64
@@ -322,6 +322,10 @@ priv fn Body.stiffen_skull(mut b: Body) {
                 head += h.part[k].to_f32()
                 first = std.num.min(first, k)
             }
+        }
+        if stiff >= 1.0 {
+            b.holds[i] = app.shape.Hold { bone: [5u8, 0u8, 0u8, 0u8], part: [255u8, 0u8, 0u8, 0u8] }
+            continue
         }
         if stiff == 0.0 || first == 9u64 {
             continue
@@ -551,7 +555,7 @@ priv fn Body.grow_lashes(mut b: Body, woman: bool) -> Lids {
                     rim[i] = was[i - 1u64].add(was[i].scale(2.0)).add(was[i + 1u64]).scale(0.25)
                 }
             }
-            let n = if low == 0u64 { 110u64 } else { 60u64 }
+            let n = if low == 0u64 { 118u64 } else { 52u64 }
             for _i in 0u64..n {
                 out.on.push((1u64 + k * 2u64 + (1u64 - low)).to_u8())
             }
@@ -563,12 +567,12 @@ priv fn Body.grow_lashes(mut b: Body, woman: bool) -> Lids {
                 let side = (root.x - (from + to) * 0.5) / ((to - from) * 0.5) // From -1 to 1 across the eye.
                 let outer = side * app.shape.sign(e.x)
                 let edge = side * side * side
-                let long = (if low == 0u64 { 0.0070 } else { 0.0036 }) * (if woman { 1.15 } else { 0.72 }) * (0.75 + 0.3 * outer) * (1.0 - 0.45 * edge * edge) * (0.75 + 0.4 * dice.roll())
-                let fan = side * 0.55 + (dice.roll() - 0.5) * 0.25
+                let long = (if low == 0u64 { 0.0072 } else { 0.0032 }) * (if woman { 1.0 } else { 0.78 }) * (0.85 + 0.20 * outer) * (1.0 - 0.48 * edge * edge) * (0.80 + 0.35 * dice.roll())
+                let fan = side * 0.42 + (dice.roll() - 0.5) * 0.16
                 for j in 0u64..points {
                     let t = j.to_f32() / (points - 1u64).to_f32()
-                    let rise = if low == 0u64 { -0.12 * t + 0.72 * t * t } else { -0.55 * t + 0.12 * t * t }
-                    b.face.at.push(root.add(math.Vec3.new(fan * t, rise, -0.80 * t - 0.02).scale(long)))
+                    let rise = if low == 0u64 { 0.12 * t + 0.73 * t * t } else { -0.60 * t + 0.10 * t * t }
+                    b.face.at.push(root.add(math.Vec3.new(fan * t, rise, -0.84 * t + 0.15 * t * t - 0.015).scale(long)))
                 }
             }
             out.rims[k * 2u64 + low] = rim
@@ -626,9 +630,8 @@ priv fn even(mut at: Vec<math.Vec3>, tris: Vec<u32>, much: Vec<math.Vec2>, round
         }
     }
 }
-/// Her base layer is the fitted tank, see `Character.worn`, or below another top a plain short one, and plain shorts.
-/// The last two are drawn on the body, see `under_top` and `layer_edge` in common.glsl, and take the place of the underwear
-/// that came with it. What they cover is as smooth as fitted cloth would be.
+/// Smooth the fitted layer without shrinking the underlying body.
+/// The original garment triangles remain available for the independent wardrobe selectors.
 priv fn Body.plain_layer(mut b: Body) {
     let keep: Vec<u32> = Vec.with_capacity(b.tris.len())
     for t in 0u64..(b.tris.len() / 3u64) {
@@ -643,10 +646,10 @@ priv fn Body.plain_layer(mut b: Body) {
             }
         }
     }
-    b.tris = keep
+    // Retain the original garment triangles for the wardrobe, but exclude them from smoothing.
     // Points in the same place move together.
     let same = weld(b.at, 20000.0)
-    let tris = b.tris.map { i => same[i.to_u64()] }
+    let tris = keep.map { i => same[i.to_u64()] }
     let much: Vec<math.Vec2> = Vec.with_capacity(b.at.len())
     // Below a top she wears a plain fitted one, which smooths what every top covers.
     let tops = 0u32
@@ -660,7 +663,13 @@ priv fn Body.plain_layer(mut b: Body) {
         let above = if b.hidden[i] & tops == tops { ramp(0.27, 0.31, y) * ramp(0.47, 0.43, y) } else { 0.0 }
         much.push(math.Vec2.splat(if b.arm[i] < 0.3 { 0.6 * std.f32.max(ramp(-0.20, -0.16, y) * ramp(0.125, 0.09, y), above) } else { 0.0 }))
     }
-    even(mut b.at, tris, much, 60u64)
+    // Bound the displacement so smoothing cannot collapse the silhouette.
+    let original = b.at.clone()
+    even(mut b.at, tris, much, 8u64)
+    for i in 0u64..b.at.len() {
+        let delta = b.at[i].sub(original[i])
+        b.at[i] = original[i].add(delta.scale(0.003 / std.f32.max(0.003, delta.length())))
+    }
     let fresh = point_normals(b.at, tris)
     for i in 0u64..b.at.len() {
         let k = same[i].to_u64()

@@ -159,9 +159,6 @@ pub fn run(assets: str, g: Given) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, 
     let tall = c.get(app.dial.HEIGHT)
     let cam = camera(g.number("--height", frame[0] * tall), g.number("--dist", frame[1]), g.number("--yaw", 0.35), g.number("--pitch", 0.04), w.to_f32() / h.to_f32(), 0.0)
     let speed = g.number("--speed", 0.0)
-    if speed == 0.0 {
-        hero[0].watch = .Some(cam.eye.sub(math.Vec3.new(0.0, 1.62 * tall, 0.0)))
-    }
     hero[0].feel.speed = speed
     if g.get("--face") is .Some(list) {
         // For checking: how strong each expression is, as in `1=.5,9=1`.
@@ -174,7 +171,8 @@ pub fn run(assets: str, g: Given) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, 
         }
     }
     for _ in 0u64..g.number("--steps", 90.0).to_u64() {
-        let p = hero[0].rig.walk(TICK, speed, math.Vec3.ZERO)
+        let look = hero[0].camera_target(cam.eye, speed)
+        let p = hero[0].rig.walk(TICK, speed, look)
         hero[0].step(mut r.gpu, lib, move p, math.Vec3.ZERO)
     }
     let things: Vec<app.mesh.Piece> = []

@@ -191,6 +191,22 @@ test "a hard landing bends the knees more than a soft one" {
     assert lowest[0] - lowest[1] > 0.10
 }
 
+test "the skull stays rigid between frames when the target crosses the face" {
+    let set = world([])
+    let a = stand()
+    for side in [-1.0f32, 1.0] {
+        for _ in 0u64..24u64 {
+            a.step(Motion { look: v3(side, 0.3, -1.0) }, set, DT)
+            let m = a.bones(0.5)
+            let x = v3(m[60], m[61], m[62])
+            let y = v3(m[64], m[65], m[66])
+            assert std.f32.abs(x.length_sq() - 1.0) < 0.00001
+            assert std.f32.abs(y.length_sq() - 1.0) < 0.00001
+            assert std.f32.abs(x.dot(y)) < 0.00001
+        }
+        assert a.now.turn[HEAD].mul_vec3(math.Vec3.NEG_Z).x * side > 0.15
+    }
+}
 test "hands come up before a wall and the head follows the eyes" {
     let set = world([block(v3(0.0, 2.0, -4.0), v3(4.0, 2.0, 0.5))])
     let a = stand()

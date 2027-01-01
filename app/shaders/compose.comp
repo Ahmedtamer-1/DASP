@@ -5,10 +5,12 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 // a base, b normals, c depth, d out. v: diffuse, specular, more, out for depth and kind kept for the next frame.
 vec3 under_skin(ivec2 at, vec3 here, float d, vec3 N) {
-  float reach = .0052 / (d * F.pixel) * 2.; if (reach < 1.) return here; const vec3 DEEP = vec3(.0021, .00085, .0005); vec3 sum = here * .0, all = vec3(1e-5); float turn = any1() * 6.283;
+  float reach = .0052 / (d * F.pixel) * 2.; if (reach < 1.) return here; const vec3 DEEP = SKIN_DEPTH; vec3 sum = here, all = vec3(1.); float turn = any1() * 6.283;
   for (int i = 0; i < 20; i++) { float u = (float(i) + .5) / 20., r = .0052 * u * u, a = float(i) * 2.39996 + turn; ivec2 o = at + ivec2(round(vec2(cos(a), sin(a)) * r / (d * F.pixel) * 2.)); if (any(lessThan(o, ivec2(0))) || any(greaterThanEqual(o, F.size))) continue; if (int(texelFetch(tex[P.a], o, 0).a + .5) != SKIN) continue;
-    vec2 uv = (vec2(o) + .5) / vec2(F.size); float gap = abs(distance(place(uv, texelFetch(tex[P.c], o, 0).r), F.eye) - d); vec3 k = (exp(-(r + gap) / DEEP) + exp(-(r + gap) / (3. * DEEP))) / DEEP * u * u * u; sum += texelFetch(tex[int(P.v.x)], o, 0).rgb * k; all += k; }
-  return all.r > 1e-3 ? mix(here, sum / all, .72) : here;
+    vec2 uv = (vec2(o) + .5) / vec2(F.size); float gap = abs(distance(place(uv, texelFetch(tex[P.c], o, 0).r), F.eye) - d); vec3 other = texelFetch(tex[P.b], o, 0).xyz;
+    float gate = smoothstep(.15, .85, dot(N, other)) * (1. - smoothstep(.0015 + r, .004 + r, gap));
+    vec3 k = (exp(-(r + gap) / DEEP) + exp(-(r + gap) / (3. * DEEP))) / DEEP * u * gate; sum += texelFetch(tex[int(P.v.x)], o, 0).rgb * k; all += k; }
+  return mix(here, sum / all, .65 * smoothstep(1., 3., reach));
 }
 void main() {
   ivec2 at = ivec2(gl_GlobalInvocationID.xy); if (any(greaterThanEqual(at, F.size))) return; sow(at, F.count); vec2 uv = (vec2(at) + .5) / vec2(F.size); float z = texelFetch(tex[P.c], at, 0).r; vec4 b = texelFetch(tex[P.a], at, 0), n = texelFetch(tex[P.b], at, 0), more = texelFetch(tex[int(P.v.z)], at, 0); int kind = int(b.a + .5);

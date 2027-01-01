@@ -594,16 +594,11 @@ pub fn Mind.step(mut m: Mind, dt: f32, name: str, f: Feel, ahead: math.Vec3) {
             m.start_blink()
         }
     }
-    let d = if ahead.z < -0.2 { ahead.scale(-1.0 / ahead.z) } else { math.Vec3.NEG_Z }
+    let d = ahead.scale(app.shape.smooth(0.12, 0.55, -ahead.z) / std.f32.max(0.35, -ahead.z))
     let quick = 1.0 - std.f32.exp(-45.0 * dt)
-    m.gaze[0] += (std.f32.clamp(d.x * 0.0105, -0.0040, 0.0040) + m.aside[0] - m.gaze[0]) * quick
-    m.gaze[1] += (std.f32.clamp(d.y * 0.0105, -0.0026, 0.0020) + m.aside[1] - m.gaze[1]) * quick
-    // Lids follow the eyes up and down.
-    let down = std.f32.clamp(-m.gaze[1] / 0.0026, 0.0, 1.0) * 0.28
-    to[BLINK] += down
-    to[BLINK + 1u64] += down
-    to[WIDE] += std.f32.clamp(m.gaze[1] / 0.0020, 0.0, 1.0) * 0.35
-
+    m.gaze[0] += (std.f32.clamp(d.x * 0.0105 + m.aside[0], -0.0040, 0.0040) - m.gaze[0]) * quick
+    m.gaze[1] += (std.f32.clamp(d.y * 0.0105 + m.aside[1], -0.0026, 0.0020) - m.gaze[1]) * quick
+    // Camera tracking affects the iris only. Keep blink and expression weights independent.
     m.next -= dt
     if m.next < 0.0 {
         m.start_blink()
@@ -615,8 +610,14 @@ pub fn Mind.step(mut m: Mind, dt: f32, name: str, f: Feel, ahead: math.Vec3) {
     let shut = if b < 0.07 { app.shape.smooth(0.0, 0.07, b) } else if b < 0.10 { 1.0 } else { 1.0 - app.shape.smooth(0.10, 0.28, b) }
     for i in 0u64..WAYS {
         let rate: f32 = if i == JAW { 13.0 } else { 16.0 }
-        m.speed[i] += (rate * rate * (to[i] - m.base[i]) - 1.7 * rate * m.speed[i]) * dt
-        m.base[i] = std.f32.clamp(m.base[i] + m.speed[i] * dt, -0.15, 1.15)
+        // Semi-implicit integration needs a bounded step even after a slow frame.
+        let remaining = dt
+        while remaining > 0.0 {
+            let tick = std.f32.min(remaining, 1.0 / 60.0)
+            m.speed[i] += (rate * rate * (to[i] - m.base[i]) - 1.7 * rate * m.speed[i]) * tick
+            m.base[i] = std.f32.clamp(m.base[i] + m.speed[i] * tick, -0.15, 1.15)
+            remaining -= tick
+        }
     }
     m.was = m.now
     m.now = if m.held { lids_of(m.pose, 0.0) } else { lids_of(m.base, shut) }
@@ -637,7 +638,26 @@ priv fn lids_of(from: [f32; 16], shut: f32) -> [f32; 16] {
     w[WIDE] *= open
     w
 }
-/// Turns a direction in the world into one seen from the head.
+test "orbiting the camera leaves expression weights alone" {
+    let fixed = Mind.new()
+    let orbit = Mind.new()
+    for i in 0u64..180u64 {
+        let t = i.to_f32() * 0.035
+        fixed.step(0.016666668, "calm", Feel {}, math.Vec3.NEG_Z)
+        orbit.step(0.016666668, "calm", Feel {}, math.Vec3.new(std.f32.sin(t), std.f32.cos(t), -0.4).normalize_or_zero())
+        assert fixed.now == orbit.now
+    }
+}
+test "glances stay inside the eye during large camera moves" {
+    let m = Mind.new()
+    for side in [-1.0f32, 1.0] {
+        for _ in 0u64..240u64 {
+            m.step(0.016666668, "calm", Feel {}, math.Vec3.new(side, side, -0.6).normalize_or_zero())
+            assert std.f32.abs(m.gaze[0]) <= 0.00401
+            assert m.gaze[1] >= -0.00261 && m.gaze[1] <= 0.00201
+        }
+    }
+}
 pub fn from_head(model: math.Mat4, bones: Vec<f32>, dir: math.Vec3) -> math.Vec3 {
     // Out of the model first, and then out of the head's bone, which is stored in rows.
     let d = dir.extend(0.0)

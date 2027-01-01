@@ -43,6 +43,7 @@ pub struct Piece {
 }
 
 pub struct Look {
+    pub motion: Vec<[math.Vec3; 2]> = []
     pub skin: dasp.cloth.Skin
     pub over: dasp.cloth.Skin
     pub pieces: Vec<Piece> = []
@@ -127,11 +128,20 @@ priv fn cloth_of(fabric: Fabric) -> dasp.cloth.ClothConfig {
         stretch_compliance: f[1]
         bend_compliance: f[2]
         damping: f[3]
-        drag: 0.5
+        // Air catches broad, light panels more than dense tailored cloth.
+        drag: match fabric {
+            .Crepe | .Nylon => 0.72
+            .Denim | .Twill => 0.32
+            _ => 0.50
+        }
         thickness: f[4]
         body: f[5]
         calm: f[6]
-        friction: 0.35
+        friction: match fabric {
+            .Nylon | .Crepe => 0.23
+            .Fleece | .Wool => 0.48
+            _ => 0.35
+        }
         substeps: 6u32
         self_collision: false
         // Only `rip` opens these. Some threads are under a millimetre long, so strain says little.
@@ -261,9 +271,25 @@ pub fn Look.take_up(mut l: Look, piece: u64, old: Piece, moved: Vec<math.Vec3>) 
 }
 
 /// One step of the clothes on the pose in `record`, see `dasp.anim.Animator.record`.
-priv fn look_step(mut l: Look, record: Vec<f32>, wind: math.Vec3) {
+priv fn look_step(mut l: Look, record: Vec<f32>, wind: math.Vec3, tick: u64) {
     let under = follow_all(record, l.binds, l.shape)
     let over = follow_all(record, l.binds, l.shape_over)
+    // Move both collision shells together without changing the layer spacing.
+    if tick < l.motion.len() {
+        for i in 0u64..l.shape.len() {
+            let p = l.shape[i]
+            let x = std.f32.abs(p.x)
+            if x > 0.22 || p.z < 0.07 || p.y < -0.20 || p.y > 0.17 { continue }
+            let a = std.f32.clamp((p.z - 0.07) / 0.075, 0.0, 1.0)
+            let b = std.f32.clamp(x / 0.035, 0.0, 1.0)
+            let u = (x - 0.091) / 0.068
+            let v = (p.y + 0.022) / 0.084
+            let weight = std.f32.exp(-u * u - v * v) * a * a * (3.0 - 2.0 * a) * b * b * (3.0 - 2.0 * b)
+            let shift = l.motion[tick][if p.x < 0.0 { 0u64 } else { 1u64 }].scale(weight)
+            under[i] = under[i].add(shift)
+            over[i] = over[i].add(shift)
+        }
+    }
     if !l.posed {
         l.skin.pose(under)
         l.over.pose(over)
@@ -308,9 +334,10 @@ pub fn Look.update(mut l: Look, records: Vec<Vec<f32>>, blend: f32, wind: math.V
     let n = records.len()
     for i in 0u64..n {
         if i + 2u64 >= n {
-            look_step(mut l, records[i], wind)
+            look_step(mut l, records[i], wind, i)
         }
     }
+    l.motion.clear()
     l.blend = std.f32.clamp(blend, 0.0, 1.0)
 }
 
