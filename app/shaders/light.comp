@@ -75,10 +75,10 @@ vec3 half_vector(vec3 N, vec3 V, float a) {
   mat3 b = basis(N); vec3 v = V * b, h = normalize(vec3(a * v.xy, v.z)); vec2 u = any2(); float phi = 2. * PI * u.x, z = (1. - u.y) * (1. + h.z) - h.z, r = sqrt(clamp(1. - z * z, 0., 1.)); vec3 c = vec3(r * cos(phi), r * sin(phi), z) + h; return normalize(b * normalize(vec3(a * c.xy, max(c.z, 1e-6))));
 }
 /* What a ray that bounced once brings back, in the quick way: lamps, and a guess for the rest. */
-bool skin_sees = false;   // Cloth is thin: some of the light outside comes through to the skin below it.
+bool below_cloth = false;   // For skin and the inside of cloth. Cloth is thin: some of the light outside comes through.
 vec3 glimpse(vec3 o, vec3 d, float near, bool lamps, float rough) {
   Spot h; if (!meet(o, d, near, 200., 15u, h)) return F.scene == 1 ? sky(d) * .8 : around(d, lamps, rough); if (h.kind == GLOW) return h.base;
-  vec3 L, c = ambient(h.N) * .7, through = skin_sees && h.kind == FABRIC ? ambient(d) * smoothstep(.20, .06, distance(h.at, o)) * 1.2 * mix(vec3(lum(h.base)), vec3(1.), .5) : vec3(0.); int i = F.scene == 1 ? 0 : int(any1() * 3.) % 3; vec3 e = from_lamp(i, h, L) * (F.scene == 1 ? 1. : 3.); c += e * (h.kind == HAIR ? .5 : max(dot(h.N, L), 0.)); return h.base * c + through;
+  vec3 L, c = ambient(h.N) * .7, through = below_cloth && h.kind == FABRIC ? ambient(d) * smoothstep(.20, .06, distance(h.at, o)) * 1.2 * mix(vec3(lum(h.base)), vec3(1.), .5) : vec3(0.); int i = F.scene == 1 ? 0 : int(any1() * 3.) % 3; vec3 e = from_lamp(i, h, L) * (F.scene == 1 ? 1. : 3.); c += e * (h.kind == HAIR ? .5 : max(dot(h.N, L), 0.)); return h.base * c + through;
 }
 // How far red, green, and blue light travels under skin, in metres.
 const vec3 DEEP = vec3(.00175, .00072, .00042);
@@ -119,7 +119,7 @@ void main() {
         shiny += e * (s.kind == SKIN ? gloss(s.N, V, L, s.rough * .85, s.f0, .02) * .33 + gloss(s.N, V, L, min(s.rough * 1.5, 1.), s.f0, .02) * .67 : gloss(s.N, V, L, s.rough, s.f0, .01)); } }
     if (s.kind == HAIR) { vec3 d = ball(); if (dot(d, s.G) < 0.) d = reflect(d, s.G); float tl = dot(d, s.N), open = 1. - s.extra * .88; diffuse += s.base * glimpse(s.at + s.G * .006, d, .006, true, .5) * sqrt(max(1. - tl * tl, 0.)) * 1.2 * mix(.3, 1., open); }
     else {
-      skin_sees = s.kind == SKIN; vec3 d = cosine(s.N); if (dot(d, s.G) < 0.) d = reflect(d, s.G); vec3 e = glimpse(away(s, d), d, least(s), false, 1.); diffuse += e * (1. + s.sheen * pow(1. - nv, 3.) * .7);
+      below_cloth = s.kind == SKIN || s.kind == FABRIC && s.extra > .5; vec3 d = cosine(s.N); if (dot(d, s.G) < 0.) d = reflect(d, s.G); vec3 e = glimpse(away(s, d), d, least(s), false, 1.); diffuse += e * (1. + s.sheen * pow(1. - nv, 3.) * .7);
       if (s.rough < .72 || s.kind == SKIN) { vec3 H = half_vector(s.N, V, s.rough * s.rough); d = reflect(-V, H); if (dot(d, s.G) > 0.) { float a = s.rough * s.rough, nl = max(dot(s.N, d), 0.), k = a * .5; shiny += min(glimpse(away(s, d), d, least(s), false, s.rough), 6.) * schlick(s.f0, dot(V, H)) * (nl / (nl * (1. - k) + k)); } }
       else shiny += e * schlick(s.f0, nv) * (1. - s.rough);
       if (s.kind == EYE || s.rough < .3) { vec3 r = reflect(-V, s.N); if (dot(r, s.G) > 0. && F.scene == 0) shiny += max(around(r, true, s.rough) - around(r, false, 1.), 0.) * schlick(s.f0, nv); }

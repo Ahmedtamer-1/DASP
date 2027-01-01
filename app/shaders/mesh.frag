@@ -24,7 +24,7 @@ void main() {
   } else if (m.sheer > 0.) { // Tights. What shows through is decided by chance, pixel by pixel, and evens out over frames.
     if (home.y > m.tuck || back) discard; float ndv = clamp(dot(N, V), .06, 1.), panel = smoothstep(-.0012, .0012, max(home.y + .10, home.y < -.78 ? -.088 - home.z : -1.)), alpha = 1. - pow(1. - mix(m.sheer, .95, panel), 1. / mix(1., ndv, .9));
     sow(ivec2(gl_FragCoord.xy), F.count); if (any1() > alpha) discard; l = Look(m.tint, N, .55, .04, .5, 0., FABRIC);
-  } else if (m.mode < 3) { vec2 uv = vec2(info.x, 1. - info.y); l = fabric_look(m, home, info.xyz, info, uv, wear, N, world, back); }
+  } else if (m.mode < 3) { vec2 uv = vec2(info.x, 1. - info.y); l = fabric_look(m, home, info.xyz, info, uv, wear, N, world, back); l.extra = back ? 1. : 0.; }
   else if (m.mode == 4) { // Flags and curtains, which light shines through.
     vec3 base = m.tint; vec2 e = min(info.xy, 1. - info.xy); base *= mix(.55, 1., smoothstep(.025, .035, min(e.x, e.y))); base *= .94 + .06 * sin(info.x * 260.) * sin(info.y * 260.); l = Look(base, N, .8, .04, .2, 0., FLAG);
   } else if (m.mode == 5) l = Look(m.tint, N, m.rough, .04, 0., 0., FLOOR);
