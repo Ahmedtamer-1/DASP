@@ -26,7 +26,7 @@ The creator can use all three. The game can use the first two (Settings, "Ray tr
 
 ## Skin
 
-Skin is drawn by `shaders/skin.glsl`: a height field of pores, creases, and lines in several sizes, chosen by the part of the body, from which the normals, roughness, and small shadows follow. Fine hairs are real strands that grow wherever skin is bare. Freckles, moles, scars, redness, age, and makeup are separate layers.
+Skin is drawn by `../app/shaders/skin.glsl`: a height field of pores, creases, and lines in several sizes, chosen by the part of the body, from which the normals, roughness, and small shadows follow. Fine hairs are real strands that grow wherever skin is bare. Freckles, moles, scars, redness, age, and makeup are separate layers.
 
 ## Clothes
 
@@ -43,7 +43,7 @@ cd native && cargo test --release
 DASP_CHECK=1 target/release/dasp                 # with Vulkan's validation layers
 target/release/dasp --shot out.png --preset 2 --light path --view face --samples 64
 target/release/dasp --size 760x480 --frames 30 out.png --do "5 click 49 530"
-target/release/dasp --thumbs assets/thumbs.png   # the small pictures in the creator; build again afterwards
+target/release/dasp --thumbs ../app/data/thumbs.png   # the small pictures in the creator; build again afterwards
 ```
 
 `DASP_RAYS=off` behaves like a card without ray tracing. The interface uses [Inter](https://rsms.me/inter/) (SIL Open Font License). Where bodies, clothes, hair, and movement come from is in [`tools/characters`](../tools/characters/README.md).
