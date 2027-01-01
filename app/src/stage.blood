@@ -359,7 +359,9 @@ pub fn Stage.frame(mut s: Stage, state: app.input.State, pad: app.input.Pad, pas
     }
     s.ui.end()
     s.r.atlas = s.ui.sheet(mut s.r.gpu)
-    if !s.unseen {
+    if s.unseen {
+        s.r.skip()
+    } else {
         s.draw(view, unit, pw, ph)
     }
     if !s.store.set.sound {

@@ -383,6 +383,7 @@ pub fn Renderer.window(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>
     r.gpu.wait(r.turns[k].fence)
     let i = r.gpu.acquire(raw, r.turns[k].acquired) ?? std.u64.MAX
     if i == std.u64.MAX {
+        r.skip()
         return false
     }
     let c = r.record(view, mut hero, mut things, quads, unit, w, h, images[i], faces[i])
@@ -392,6 +393,12 @@ pub fn Renderer.window(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>
     let good = r.gpu.present(raw, i, r.done[i])
     r.after()
     good
+}
+/// For a frame that is not drawn: what was let go of is freed all the same, or it would pile up without end.
+pub fn Renderer.skip(mut r: Renderer) needs { app.gpu.Card, std.Unsafe } {
+    r.gpu.idle()
+    r.gpu.sweep(true)
+    r.gpu.pad.clear()
 }
 /// Draws a frame into a picture, and gives its pixels when asked to.
 pub fn Renderer.picture(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mut things: Vec<app.mesh.Piece>, quads: Vec<Quad>, unit: f32, w: u32, h: u32, read: bool) -> Vec<u8> needs { app.gpu.Card, std.Unsafe } {
