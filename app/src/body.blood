@@ -405,6 +405,7 @@ pub struct Lids {
     pub on: Vec<u8>
 }
 priv struct Seen { z: f32, skin: bool, any: bool }
+@derive(Copy)
 priv struct Near { p: [math.Vec3; 3], skin: bool }
 /// The first thing seen from the front at a place: how deep it is, and whether it is skin.
 priv fn first_at(near: Vec<Near>, x: f32, y: f32) -> Seen {
@@ -429,6 +430,18 @@ priv fn first_at(near: Vec<Near>, x: f32, y: f32) -> Seen {
         }
     }
     best
+}
+/// The triangles that a look straight back at `x` can meet, with room for rounding. Only they need testing.
+priv fn at_column(near: Vec<Near>, x: f32) -> Vec<Near> {
+    let out: Vec<Near> = []
+    for n in near {
+        let low = std.f32.min(n.p[0].x, std.f32.min(n.p[1].x, n.p[2].x))
+        let high = std.f32.max(n.p[0].x, std.f32.max(n.p[1].x, n.p[2].x))
+        if x >= low - 0.00001 && x <= high + 0.00001 {
+            out.push(n)
+        }
+    }
+    out
 }
 /// Lashes along the edges of the lids, in place of the few in the model, which stood off the skin. The edge is where
 /// the eye stops being what is seen first from the front.
@@ -455,11 +468,12 @@ priv fn Body.grow_lashes(mut b: Body, woman: bool) -> Lids {
             let rim: Vec<math.Vec3> = []
             for i in 0u64..61u64 {
                 let x = e.x + (i.to_f32() / 60.0 - 0.5) * 0.040
+                let column = at_column(near, x)
                 let found = false
                 let y: f32 = 0.0
                 for j in 0u64..30u64 {
                     let at = e.y + up * (j.to_f32() * 0.0005 - 0.005)
-                    let s = first_at(near, x, at)
+                    let s = first_at(column, x, at)
                     if s.any && !s.skin {
                         found = true
                         y = at
@@ -467,12 +481,12 @@ priv fn Body.grow_lashes(mut b: Body, woman: bool) -> Lids {
                 }
                 if found {
                     for _j in 0u64..12u64 {
-                        if first_at(near, x, y).skin {
+                        if first_at(column, x, y).skin {
                             break
                         }
                         y += up * 0.0001
                     }
-                    let s = first_at(near, x, y)
+                    let s = first_at(column, x, y)
                     if s.any {
                         rim.push(math.Vec3.new(x, y, s.z))
                     }

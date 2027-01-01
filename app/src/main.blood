@@ -64,6 +64,8 @@ pub fn main() -> u8 {
                     app.demo.run()?
                 } else if given.list.contains("--script") {
                     app.stage.check(assets(), given)?
+                } else if given.get("--thumbs") is .Some(out) {
+                    app.thumbs.draw(assets(), out)?
                 } else if given.list.contains("--shot") || given.list.contains("--film") {
                     app.shots.run(assets(), given)?
                 } else {
