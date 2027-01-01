@@ -1,6 +1,6 @@
 # DASP, the app in Blood
 
-The character creator and parkour course of [the Rust app](../native/README.md), written in Blood. The picture is drawn with Vulkan 1.3; the movement, skeleton, cloth, and course are the same Blood code (`dasp` and `play`) as everywhere else in this repository, built into the one program.
+The character creator and parkour course as one program, written in Blood. The picture is drawn with Vulkan 1.3; the movement, skeleton, cloth, and course are the same Blood code (`dasp` and `play`) as everywhere else in this repository, built into the one program.
 
 Started without options it opens its window, with the character creator and the course. It can also draw pictures and films from the command line.
 
@@ -27,7 +27,7 @@ app/out/dasp --thumbs thumbs.png
 
 In the course: W A S D or the left stick moves, Space jumps or climbs, Shift sprints, X changes between walk and jog, Ctrl crouches or slides, R starts over, L switches the lens flare, F2 keeps a picture, F11 fills the screen, and Esc pauses. In the creator: drag to turn, the wheel for nearer and farther, Ctrl+Z and Ctrl+Y, and H hides the panels.
 
-Saved characters, settings and pictures are kept where the Rust app keeps them, in the same files; `DASP_HOME` names another folder. `DASP_RAYS=off` makes the window behave as on a card without ray tracing.
+Saved characters, settings and pictures are kept in `%APPDATA%\DASP` on Windows and `~/.local/share/dasp` on Linux; `DASP_HOME` names another folder. `DASP_RAYS=off` makes the window behave as on a card without ray tracing.
 
 | Option | Meaning | If left out |
 | --- | --- | --- |
@@ -70,7 +70,21 @@ Two more are for checks. `--script steps.txt` plays written-down clicks and keys
 
 The shaders are in `shaders`; `build.py` compiles them into `data/shaders`. `tools/vk_abi.py` writes `src/vk_abi.blood`. For Windows, `windows/crt.c` supplies the few startup symbols that Microsoft's runtime would, and MinGW's import libraries are used under Microsoft's names.
 
-Skin, clothes and hair are drawn as in the Rust app, whose shaders these are. Where bodies, clothes, hair, and movement come from is in [`tools/characters`](../tools/characters/README.md).
+Skin is drawn by `shaders/skin.glsl`: a height field of pores, creases, and lines in several sizes, chosen by the part of the body, from which the normals, roughness, and small shadows follow. Fine hairs are real strands that grow wherever skin is bare. Freckles, moles, scars, redness, age, and makeup are separate layers.
+
+Each garment can be taken off and combined with any other. A plain base layer always stays. Trousers, skirts, tees, and hoodies are simulated; the tank, shirts, jackets, and the suit move with the body.
+
+The interface uses [Inter](https://rsms.me/inter/) (SIL Open Font License). Where bodies, clothes, hair, and movement come from is in [`tools/characters`](../tools/characters/README.md).
+
+## Light
+
+| | |
+| --- | --- |
+| Fast | Soft shadow maps, and a simple estimate of the light from all around |
+| Ray traced | Shadows, reflections, and one bounce of light are traced, then smoothed over time |
+| Path traced | Light is followed through up to six bounces and a little way under the skin. The picture gets cleaner for as long as nothing moves |
+
+The creator can use all three. The course can use the first two.
 
 ## When it fails
 
@@ -91,11 +105,11 @@ One test puts clothes on the card, so the tests need a Vulkan device too; one in
 
 ## Speed
 
-Measured on a machine without a graphics card, where Mesa's llvmpipe draws on four processor cores, three runs each, beside the Rust app's release build. Times on a real card will be quite different.
+Measured on a machine without a graphics card, where Mesa's llvmpipe draws on four processor cores, three runs each. Times on a real card will be quite different.
 
-| | Blood | Rust |
-| --- | --- | --- |
-| A film of 120 steps at 320x180, from start to end | 10.7 to 11.2 s | 10.9 to 11.3 s |
-| Reading and dressing the first character | 263 to 299 ms | 489 to 520 ms |
+| | |
+| --- | --- |
+| A film of 120 steps at 320x180, from start to end | 10.7 to 11.2 s |
+| Reading and dressing the first character | 263 to 299 ms |
 
-Nearly all of the film's time is the drawing, which the shaders do and both apps share.
+Nearly all of the film's time is the drawing, which the shaders do.

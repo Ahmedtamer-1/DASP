@@ -12,7 +12,7 @@ void carve(inout Relief r, vec3 at, vec3 n, float tile, float deep, int layer, f
     r.slope += k * (i == 0 ? vec3(0, s.z, s.y) : i == 1 ? vec3(s.y, 0, s.z) : vec3(s.y, s.z, 0)); r.fuzz += much * w[i] * max(s.w - dot(s.yz, s.yz), 0.) * deep * deep / (tile * tile); }
 }
 /* The brows of the app in Blood, which tells their shape in the guide before theirs; see brows.blood, whose `Cut.middle` and
-   `Cut.tall` this follows. `F.brow` is then below zero. The app in Rust paints them from a mark on the skin. */
+   `Cut.tall` this follows. `F.brow` is then below zero. */
 layout(buffer_reference, scalar) readonly buffer Brows { vec4 v[]; };
 vec3 brow_shade(vec3 base, vec2 p, float px) {
   Brows b = Brows(uint64_t(F.brows)); vec4 span = b.v[0], line = b.v[1], tall = b.v[2]; float shade = b.v[3].x;

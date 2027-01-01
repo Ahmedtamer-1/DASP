@@ -2,10 +2,6 @@ out/
 play/web/dist/
 __pycache__/
 
-# The native app
-native/target/
-native/lib/
-
 # Made by app/tools on this machine
 app/lib/
 app/data/shaders/

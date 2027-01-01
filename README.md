@@ -34,7 +34,7 @@ python3 app/build.py --windows --package   # out/DASP-windows/DASP.exe
   </tr>
 </table>
 
-Body and face have dials, every garment comes off and combines with any other, and a plain base layer always stays. More in [`app/README.md`](app/README.md). The earlier version in Rust is still in [`native/`](native/README.md).
+Body and face have dials, every garment comes off and combines with any other, and a plain base layer always stays. More in [`app/README.md`](app/README.md).
 
 ---
 
