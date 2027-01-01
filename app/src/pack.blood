@@ -1,0 +1,112 @@
+/// Reads the packed characters, `play/web/pack`, which tools/characters/scripts/pack.py writes.
+namespace app.pack
+
+/// Something that is missing or broken, in words for whoever reads it.
+pub struct Trouble { why: str }
+
+pub struct Pack {
+    pub head: std.json.Value
+    priv bytes: Vec<u8>
+}
+
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Trouble { why: "$path could not be read" } }
+}
+/// Opens the pack `name` in the folder `assets`.
+pub fn Pack.open(assets: str, name: str) -> Pack needs { std.sys.Fs } fails { Trouble } {
+    let raw = read_file("$assets/pack/$name.bin.gz")?
+    let all = std.compress.gzip.decompress(raw, 268435456u64) ?? []
+    if all.len() < 4u64 {
+        fail Trouble { why: "$name is broken" }
+    }
+    let n = all[0].to_u64() | (all[1].to_u64() << 8u64) | (all[2].to_u64() << 16u64) | (all[3].to_u64() << 24u64)
+    let head = try { std.json.Value.parse_bytes(all.view_range(4u64, 4u64 + n))? } catch { _ => fail Trouble { why: "$name is broken" } }
+    all.drop_front(4u64 + n)
+    Pack { head, bytes: all }
+}
+pub fn text(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+pub fn number(v: std.json.Value, key: str) -> f32 {
+    let .Some(x) = v.get_view(key) else { return 0.0 }
+    (x.as_f64() ?? 0.0).to_f32()
+}
+pub fn numbers(v: std.json.Value, key: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if v.get_view(key) is .Some(a) {
+        for i in 0u64..a.len() {
+            if a.at_view(i) is .Some(x) {
+                out.push((x.as_f64() ?? 0.0).to_f32())
+            }
+        }
+    }
+    out
+}
+priv fn whole_at(v: std.json.Value, i: u64) -> u64 {
+    let .Some(x) = v.at_view(i) else { return 0u64 }
+    x.as_u64() ?? 0u64
+}
+/// Columns of differences, low bytes first: `[where, how many rows, kind, how many columns]`.
+@overflow(wrap)
+pub fn Pack.ints(p: Pack, v: std.json.Value) -> Vec<i32> {
+    let at = whole_at(v, 0u64)
+    let n = whole_at(v, 1u64)
+    let cols = whole_at(v, 3u64)
+    let kind = ""
+    if v.at_view(2u64) is .Some(k) {
+        kind = k.as_str() ?? ""
+    }
+    let size = (kind.byte(1u64) - 48u8).to_u64()
+    let signed = kind.byte(0u64) == 105u8
+    let all = n * cols
+    let out: Vec<i32> = Vec.filled(all, 0)
+    let bytes = p.bytes.view_of()
+    let bits = (32u64 - size * 8u64).to_i32()
+    for c in 0u64..cols {
+        let run = 0u32
+        for i in 0u64..n {
+            let from = at + c * n + i
+            let z = 0u32
+            for k in 0u64..size {
+                z |= bytes[from + k * all].to_u32() << (8u64 * k).to_u32()
+            }
+            run += (z >> 1u32) ^ (0u32 - (z & 1u32))
+            out[i * cols + c] = if signed { (run.to_i32() << bits) >> bits } else { ((run << bits.to_u32()) >> bits.to_u32()).to_i32() }
+        }
+    }
+    out
+}
+/// The same, found by its name in the head. Nothing when it is not there.
+pub fn Pack.list(p: Pack, key: str) -> Vec<i32> {
+    let .Some(v) = p.head.get_view(key) else { return [] }
+    p.ints(v)
+}
+pub fn Pack.whole(p: Pack, key: str) -> Vec<u32> { p.list(key).map { x => x.to_u32() } }
+pub fn Pack.has(p: Pack, key: str) -> bool {
+    let .Some(v) = p.head.get_view(key) else { return false }
+    v.is_array()
+}
+/// Numbers packed between a lowest and a highest one in each column.
+pub fn Pack.floats(p: Pack, v: std.json.Value) -> Vec<f32> {
+    let lo = numbers(v, "lo")
+    let span = numbers(v, "span")
+    let .Some(q) = v.get_view("q") else { return [] }
+    let n = p.ints(q)
+    let out: Vec<f32> = Vec.with_capacity(n.len())
+    let k = 0u64
+    for x in n {
+        out.push(x.to_f32() / 65535.0 * span[k] + lo[k])
+        k = if k + 1u64 == lo.len() { 0u64 } else { k + 1u64 }
+    }
+    out
+}
+pub fn Pack.points(p: Pack, key: str) -> Vec<f32> {
+    let .Some(v) = p.head.get_view(key) else { return [] }
+    p.floats(v)
+}
+/// A picture as red, green, blue, and alpha.
+pub fn picture(assets: str, name: str) -> image.Image needs { std.sys.Fs } fails { Trouble } {
+    let raw = read_file("$assets/tex/$name.webp")?
+    try { image.decode(raw, image.Caps { max_pixels: 67000000u64 })? } catch { _ => fail Trouble { why: "the picture $name is broken" } }
+}

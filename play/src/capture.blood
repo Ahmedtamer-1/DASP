@@ -37,7 +37,8 @@ priv fn frame_path(n: u32) -> str {
     name
 }
 
-priv fn run_capture() needs { std.sys.Fs, std.sys.Stdio } fails { dasp.DaspError, image.Error, std.sys.IoError } {
+/// Used by `dasp --course`.
+pub fn capture() needs { std.sys.Fs, std.sys.Stdio } fails { dasp.DaspError, image.Error, std.sys.IoError } {
     let g = Game.new(640u32, 360u32)?
     let fb = dasp.raster.Framebuffer.new(640u32, 360u32)?
     std.sys.Fs.make_dir_all("out")?
@@ -54,18 +55,4 @@ priv fn run_capture() needs { std.sys.Fs, std.sys.Stdio } fails { dasp.DaspError
     }
     let m = g.eng.characters[g.player].mover
     std.sys.Stdio.eprintln("orbs ${g.collected}/${g.orb_count()} feet ${m.feet.x} ${m.feet.y} ${m.feet.z}")
-}
-
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        try {
-            run_capture()?
-            0u8
-        } catch {
-            _ => {
-                std.sys.Stdio.eprintln("capture failed")
-                1u8
-            }
-        }
-    }
 }

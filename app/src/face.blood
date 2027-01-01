@@ -1,0 +1,629 @@
+/// Expressions. Each of them is how far every point of the resting face goes at its strongest. The card adds them up
+/// before the head turns, see `mood_at` in common.glsl. `Mind` decides how strong each one is from moment to moment.
+namespace app.face
+
+pub const WAYS: u64 = 16u64
+// How teeth and gums are marked among the colors of the body.
+pub const TOOTH: u32 = 0x03a2_b8c6u32
+pub const GUM: u32 = 0x032c_3468u32
+// The expressions, in the order the card knows them. The right eye comes after the left one.
+pub const BLINK: u64 = 0u64
+/// Lids slide over the ball in an arc. These hold what a straight line misses halfway.
+pub const ARC: u64 = 2u64
+pub const SQUINT: u64 = 4u64
+pub const WIDE: u64 = 5u64
+pub const BROWS_WORRY: u64 = 6u64
+pub const BROWS_DOWN: u64 = 7u64
+pub const BROWS_UP: u64 = 8u64
+pub const SMILE: u64 = 9u64
+pub const SAD: u64 = 10u64
+pub const JAW: u64 = 11u64
+pub const PRESS: u64 = 12u64
+pub const PUCKER: u64 = 13u64
+pub const GRIT: u64 = 14u64
+pub const FLARE: u64 = 15u64
+
+/// Where a point goes for each expression: nowhere.
+priv const STILL: [math.Vec3; 16] = [math.Vec3.ZERO; 16]
+
+/// An eye: the middle of the ball, and the edges of the lids as angles around it, from one corner to the other.
+priv struct Lid {
+    mid: math.Vec3
+    ball: f32
+    from: f32
+    to: f32
+    upper: Vec<f32>
+    lower: Vec<f32>
+}
+priv fn Lid.angle(l: Lid, p: math.Vec3) -> f32 { std.f32.atan2(p.y - l.mid.y, l.mid.z - p.z) }
+/// How far a point moves when it turns around the ball.
+priv fn Lid.turn(l: Lid, p: math.Vec3, a: f32) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(a)
+    let y = p.y - l.mid.y
+    let z = p.z - l.mid.z
+    math.Vec3.new(0.0, l.mid.y + y * c - z * s - p.y, l.mid.z + y * s + z * c - p.z)
+}
+/// How far a point of the skin turns around the ball for the upper and the lower lid to move by a share of the
+/// opening between them. `on` says which lid it is on: 0 unknown, 1 lower, 2 upper.
+priv fn Lid.share(l: Lid, p: math.Vec3, on: u64) -> math.Vec2 {
+    if p.x < l.from - 0.004 || p.x > l.to + 0.004 {
+        return math.Vec2.ZERO
+    }
+    let t = std.f32.clamp((p.x - l.from) / (l.to - l.from), 0.0, 1.0) * 32.0
+    let i = std.num.min(t.to_u64(), 31u64)
+    let f = t - i.to_f32()
+    let up = l.upper[i] + (l.upper[i + 1u64] - l.upper[i]) * f
+    let low = l.lower[i] + (l.lower[i + 1u64] - l.lower[i]) * f
+    let a = l.angle(p)
+    let on_upper = if on == 0u64 { a > (up + low) * 0.5 } else { on == 2u64 }
+    let past = if on_upper { a - up } else { low - a }
+    // The lid is stiff near its edge, and folds away under the brow or into the cheek.
+    let w: f32 = 1.0
+    if on == 0u64 {
+        let far = std.f32.hypot(p.y - l.mid.y, p.z - l.mid.z) / l.ball
+        w = app.shape.smooth(if on_upper { 1.05 } else { 0.95 }, 0.22, past) * app.shape.smooth(2.3, 1.45, far) * app.shape.smooth(0.55, 0.75, far)
+        if on_upper {
+            w *= app.shape.smooth(0.0165, 0.0095, p.y - l.mid.y)
+        }
+    }
+    w *= std.f32.max(up - low, 0.0) * app.shape.smooth(l.from - 0.004, l.from + 0.0015, p.x) * app.shape.smooth(l.to + 0.004, l.to - 0.0015, p.x)
+    if on_upper { math.Vec2.new(w, 0.0) } else { math.Vec2.new(0.0, w) }
+}
+/// The height of a line above `x`, as an angle around the ball.
+priv fn Lid.along(l: Lid, rim: Vec<math.Vec3>, x: f32) -> f32 {
+    let j = 0u64
+    while j + 2u64 < rim.len() && x > rim[j + 1u64].x {
+        j += 1u64
+    }
+    let t = (x - rim[j].x) / std.f32.max(rim[j + 1u64].x - rim[j].x, 0.000001)
+    l.angle(rim[j].lerp(rim[j + 1u64], std.f32.clamp(t, 0.0, 1.0)))
+}
+priv fn lid_of(b: app.body.Body, lids: app.body.Lids, k: u64) -> Lid {
+    let lo = math.Vec3.splat(std.f32.MAX)
+    let hi = math.Vec3.splat(std.f32.MIN)
+    for i in 0u64..b.at.len() {
+        let p = b.at[i]
+        if app.body.kind(b.color[i]) == 2u32 && p.y > 0.6 && (p.x < 0.0) == (b.eyes[k].at.x < 0.0) {
+            lo = lo.min(p)
+            hi = hi.max(p)
+        }
+    }
+    let r = std.f32.max(hi.x - lo.x, hi.y - lo.y) * 0.5
+    let a = lids.rims[k * 2u64].view_of()
+    let c = lids.rims[k * 2u64 + 1u64].view_of()
+    let l = Lid {
+        mid: math.Vec3.new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, lo.z + r)
+        ball: r
+        from: std.f32.min(a[0].x, c[0].x)
+        to: std.f32.max(a[a.len - 1u64].x, c[c.len - 1u64].x)
+        upper: []
+        lower: []
+    }
+    for i in 0u64..33u64 {
+        let x = l.from + (l.to - l.from) * i.to_f32() / 32.0
+        let up = l.along(lids.rims[k * 2u64], std.f32.clamp(x, a[0].x, a[a.len - 1u64].x))
+        let low = l.along(lids.rims[k * 2u64 + 1u64], std.f32.clamp(x, c[0].x, c[c.len - 1u64].x))
+        if up < low {
+            // Where one lid ends before the other, the eye is closed already.
+            up = (up + low) * 0.5
+            low = up
+        }
+        l.upper.push(up)
+        l.lower.push(low)
+    }
+    l
+}
+
+pub struct Moods {
+    /// The points of the body that take part, and where each goes, in the resting body.
+    pub points: Vec<u32>
+    priv far: Vec<[math.Vec3; 16]>
+    /// The same for every point of brows and lashes.
+    priv hairs: Vec<[math.Vec3; 16]>
+    /// Triangles of the places below.
+    priv tris: Vec<[u32; 3]>
+    priv place: Vec<u32>
+    /// Triangles that an open mouth would tear.
+    pub apart: Vec<bool>
+}
+/// What the card reads: an offset and a change of the normal.
+@repr(C)
+@derive(Copy)
+pub struct Shift { v: [u32; 3] }
+priv fn half(x: f32) -> u32 {
+    // Small numbers only: nothing here is above 2 or needs to be exact below a hundredth of a millimetre.
+    let b = x.to_bits()
+    let s = (b >> 16u32) & 0x8000u32
+    let e = ((b >> 23u32) & 255u32).to_i32() - 112
+    if e <= 0 { 0u32 } else { s | (e.to_u32() << 10u32) | ((b >> 13u32) & 0x3ffu32) }
+}
+priv fn pack(d: math.Vec3, n: math.Vec3) -> Shift {
+    Shift { v: [half(d.x) | (half(d.y) << 16u32), half(d.z) | (half(n.x) << 16u32), half(n.y) | (half(n.z) << 16u32)] }
+}
+
+/// The mouth: how far the corners are out, the edges of the red of the lips, and the line where they meet.
+@derive(Copy)
+priv struct Mouth { up: f32, wide: f32, low: f32, high: f32, line: f32 }
+priv fn mouth_of(b: app.body.Body) -> Mouth {
+    let m = Mouth { up: b.eyes[0].at.y, wide: 0.0, low: 0.0, high: -1.0, line: 0.0 }
+    let n: f32 = 0.0
+    for t in 0u64..(b.tris.len() / 3u64) {
+        let skin = false
+        let inside = false
+        for k in 0u64..3u64 {
+            let c = app.body.kind(b.color[b.tris[t * 3u64 + k].to_u64()])
+            skin = skin || c == 0u32
+            inside = inside || c == 3u32
+        }
+        if !skin {
+            continue
+        }
+        for k in 0u64..3u64 {
+            let i = b.tris[t * 3u64 + k].to_u64()
+            if app.body.kind(b.color[i]) != 0u32 {
+                continue
+            }
+            let p = b.at[i]
+            if app.body.part(b.marks[i], 0u32) > 128u32 && p.y > m.up - 0.1 {
+                m.wide = std.f32.max(m.wide, std.f32.abs(p.x))
+                m.low = std.f32.min(m.low, p.y - m.up)
+                m.high = std.f32.max(m.high, p.y - m.up)
+            }
+            if inside {
+                m.line += p.y - m.up
+                n += 1.0
+            }
+        }
+    }
+    m.line = m.line / std.f32.max(n, 1.0)
+    m
+}
+/// Distances along the skin from the edge of the mouth, where the jaw takes part less or more than half.
+/// `near` is the more the smaller the distance is, so that the nearest comes first.
+@derive(Copy, Eq, Ord)
+priv struct Step { near: u32, at: u32 }
+priv fn ways_from(lower: bool, edge: Vec<bool>, fixed: Vec<bool>, jaw: Vec<f32>, next: Vec<Vec<u32>>, spots: Vec<math.Vec3>) -> Vec<f32> {
+    let d: Vec<f32> = Vec.filled(edge.len(), std.f32.MAX)
+    let list: std.BinaryHeap<Step> = std.BinaryHeap.new()
+    for i in 0u64..edge.len() {
+        if edge[i] && (jaw[i] >= 0.5) == lower {
+            d[i] = 0.0
+            list.push(Step { near: ~0u32, at: i.to_u32() })
+        }
+    }
+    while list.pop() is .Some(s) {
+        let far = std.f32.from_bits(~s.near)
+        let i = s.at.to_u64()
+        if far > d[i] {
+            continue
+        }
+        for n in next[i] {
+            let j = n.to_u64()
+            let to = far + spots[i].distance(spots[j])
+            if to < d[j] && !fixed[j] {
+                d[j] = to
+                list.push(Step { near: ~to.to_bits(), at: n })
+            }
+        }
+    }
+    d
+}
+
+/// Where one point goes for each expression. `lash` is 0 for what is no lash, and 1 or 2 for one of the lower or the
+/// upper lid. Strands go along with their root.
+priv struct Spot { p: math.Vec3, root: math.Vec3, jaw: f32, inside: bool, strand: bool, lash: u64 }
+priv fn ways_of(s: Spot, m: Mouth, left: Lid, right: Lid) -> [math.Vec3; 16] {
+    let o = STILL
+    let side = app.shape.sign(s.root.x)
+    let rx = std.f32.abs(s.root.x)
+    let ry = s.root.y - m.up
+    let rz = s.root.z
+    let front = app.shape.smooth(0.005, -0.035, rz)
+    let k = if s.root.x > 0.0 { 1u64 } else { 0u64 }
+    if !s.inside {
+        let w = if k == 1u64 { right.share(s.root, s.lash) } else { left.share(s.root, s.lash) }
+        if w.x > 0.0 || w.y > 0.0 {
+            for (way, up, low) in [(BLINK + k, -0.90f32, 0.13f32), (ARC + k, -0.45, 0.065), (SQUINT, -0.14, 0.20), (WIDE, 0.20, -0.03)] {
+                let a = if w.x > 0.0 { w.x * up } else { w.y * low }
+                o[way] = if k == 1u64 { right.turn(s.p, a) } else { left.turn(s.p, a) }
+            }
+            o[ARC + k] = o[ARC + k].sub(o[BLINK + k].scale(0.5))
+        }
+    }
+    // The lids hang on below the brows and do not go along.
+    let skin: f32 = if s.inside || s.lash != 0u64 { 0.0 } else { 1.0 }
+    let clear = std.f32.max(app.shape.smooth(0.006, 0.014, ry), app.shape.smooth(0.030, 0.045, std.f32.abs(rx - 0.034) + 0.03)) * skin * front
+    let inner = app.shape.spot(rx, ry, 0.012, 0.024, 0.013, 0.017) * clear
+    let outer = app.shape.spot(rx, ry, 0.046, 0.022, 0.017, 0.018) * clear
+    let knit = app.shape.spot(rx, ry, 0.017, 0.020, 0.016, 0.014) * clear
+    let f = math.Vec3.new(side, 1.0, 1.0)
+    o[BROWS_WORRY] = math.Vec3.new(-0.0012 * inner, 0.0062 * inner - 0.0012 * outer, 0.0).mul(f)
+    o[BROWS_DOWN] = math.Vec3.new(-0.0036 * knit, -0.0058 * knit - 0.0022 * outer, -0.0010 * knit).mul(f)
+    let lift = std.f32.min(app.shape.spot(rx, ry, 0.046, 0.022, 0.017, 0.018) + 0.55 * app.shape.spot(rx, ry, 0.026, 0.026, 0.016, 0.016), 1.0) * clear
+    o[BROWS_UP] = math.Vec3.new(0.0004 * lift, 0.0062 * lift, 0.0).mul(f)
+    // Around the mouth, the teeth and the throat stay where they are, and the inside of the lips goes along.
+    let lips = front * (if s.inside { app.shape.smooth(-0.064, -0.070, rz) } else { skin })
+    let my = ry - m.line // Measured from the middle of the mouth.
+    let corner = app.shape.spot(rx, my, m.wide + 0.001, 0.0, 0.0105, 0.0095)
+    let around = std.f32.exp(-(my / 0.0135) * (my / 0.0135)) * app.shape.smooth(m.wide + 0.022, m.wide - 0.002, rx)
+    let pull = std.f32.min(rx / m.wide, 1.0)
+    let cheek = app.shape.spot(rx, ry, 0.040, -0.033, 0.017, 0.017)
+    let thin = -0.24 * my * app.shape.spot(rx, my, 0.0, 0.0, m.wide * 1.1, 0.011) // Stretched lips are thinner.
+    let flat = around * (1.0 - pull)
+    o[SMILE] = math.Vec3.new(0.0062 * around * pull + 0.0006 * corner + 0.0006 * cheek, 0.0066 * corner + 0.0042 * cheek + 0.0008 * flat + thin, 0.0036 * corner - 0.0028 * cheek + 0.0016 * flat).scale(lips).mul(f)
+    o[SQUINT] = o[SQUINT].add(math.Vec3.new(0.0, 0.0018, -0.0006).scale(cheek * lips))
+    let pout = app.shape.spot(rx, my, 0.0, m.low - m.line - 0.008, 0.016, 0.010)
+    o[SAD] = math.Vec3.new(-0.0006 * corner, -0.0048 * corner + 0.0022 * pout + 0.0010 * flat, 0.0006 * corner - 0.0012 * pout - 0.0004 * flat).scale(lips).mul(f)
+    let lip: f32 = if s.jaw > 0.5 { 1.0 } else { -1.0 }
+    o[PRESS] = math.Vec3.new(0.0010 * corner, thin * 1.5, 0.0020 * app.shape.spot(rx, my, 0.0, 0.0, m.wide, 0.006) + 0.0012 * corner).scale(lips).mul(f)
+    o[PUCKER] = math.Vec3.new(-0.32 * rx * around, 0.0, -0.0046 * app.shape.spot(rx, my, 0.0, 0.0, 0.019, 0.012)).scale(lips).mul(f)
+    let bare = app.shape.spot(rx, my, 0.008, 0.0, 0.015, 0.010)
+    o[GRIT] = math.Vec3.new(0.0040 * corner + 0.0026 * around * pull, -0.0030 * lip * bare + thin + 0.0016 * app.shape.spot(rx, ry, 0.015, -0.038, 0.010, 0.011), 0.0026 * corner + 0.0004 * bare).scale(lips).mul(f)
+    o[FLARE] = math.Vec3.new(0.0021, 0.0005, 0.0).scale(app.shape.spot(rx, ry, 0.0145, -0.0440, 0.0065, 0.0075) * skin * front).mul(f)
+    // The jaw turns in front of the ears.
+    if s.jaw > 0.0 {
+        let hy = m.up - 0.030
+        let hz: f32 = 0.004
+        let (sin, cos) = std.f32.sin_cos(0.19 * s.jaw)
+        let y = s.p.y - hy
+        let z = s.p.z - hz
+        o[JAW] = math.Vec3.new(0.0, hy + y * cos + z * sin - s.p.y, hz - y * sin + z * cos - s.p.z)
+    }
+    o
+}
+priv fn moves(o: [math.Vec3; 16]) -> bool {
+    for v in o {
+        if v.length_sq() > 0.000000000001 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Moods.none() -> Moods { Moods { points: [], far: [], hairs: [], tris: [], place: [], apart: [] } }
+/// `lids` are the edges of the lids, and on which of them each strand of the face grows.
+pub fn Moods.new(b: app.body.Body, lids: app.body.Lids) -> Moods {
+    let left = lid_of(b, lids, 0u64)
+    let right = lid_of(b, lids, 1u64)
+    let m = mouth_of(b)
+    let n = b.at.len()
+    // How much each point follows the jaw: all of the lower lip, nothing of the upper one, and evenly in between.
+    let head: Vec<u32> = []
+    for i in 0u64..n {
+        let c = app.body.kind(b.color[i])
+        if b.at[i].y > m.up - 0.19 && c != 2u32 && c != 4u32 {
+            head.push(i.to_u32())
+        }
+    }
+    let place = app.body.weld(b.at, 20000.0)
+    let tris: Vec<[u32; 3]> = []
+    let next: Vec<Vec<u32>> = Vec.filled(n, [])
+    for t in 0u64..(b.tris.len() / 3u64) {
+        let near = true
+        let v = [0u32, 0u32, 0u32]
+        for k in 0u64..3u64 {
+            let i = b.tris[t * 3u64 + k].to_u64()
+            near = near && b.at[i].y > m.up - 0.19 && app.body.kind(b.color[i]) != 2u32
+            v[k] = place[i]
+        }
+        if near {
+            tris.push(v)
+            for k in 0u64..3u64 {
+                let a = v[k]
+                let c = v[(k + 1u64) % 3u64]
+                next[a.to_u64()].push(c)
+                next[c.to_u64()].push(a)
+            }
+        }
+    }
+    let jaw: Vec<f32> = Vec.filled(n, 0.0)
+    let fixed: Vec<bool> = Vec.filled(n, true)
+    let edge: Vec<bool> = Vec.filled(n, false)
+    let spots: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ZERO)
+    let above = m.line + 0.45 * (m.high - m.line)
+    let below = m.line + 0.45 * (m.low - m.line)
+    for h in head {
+        let i = h.to_u64()
+        let k = place[i].to_u64()
+        let p = b.at[i]
+        let x = std.f32.abs(p.x)
+        let y = p.y - m.up
+        let free = app.body.kind(b.color[i]) == 3u32 || x < m.wide + 0.006 && y > below && y < above && p.z < -0.03
+        // Cheeks stretch. The throat and what is behind the ears stay.
+        let cheek = app.shape.smooth(-0.040, -0.088, y) * app.shape.smooth(0.030, -0.020, p.z)
+        let chin = app.shape.smooth(-0.140, -0.108, y + 0.25 * std.f32.max(p.z + 0.065, 0.0))
+        let lower = app.shape.smooth(above, below, y)
+        let mix = app.shape.smooth(m.wide + 0.018, m.wide + 0.002, x) * app.shape.smooth(-0.02, -0.05, p.z)
+        jaw[k] = (cheek + (lower - cheek) * mix) * chin
+        fixed[k] = !free
+        edge[k] = !free && x < m.wide + 0.006 && p.z < -0.03 && y > m.low && y < m.high + 0.004
+        spots[k] = p
+    }
+    // In between, what counts is which side is nearer along the skin, and through the mouth. Lips that touch part this way.
+    let up_there = ways_from(false, edge, fixed, jaw, next, spots)
+    let down_there = ways_from(true, edge, fixed, jaw, next, spots)
+    for h in head {
+        let k = place[h.to_u64()].to_u64()
+        if !fixed[k] && (up_there[k] < 1.0 || down_there[k] < 1.0) {
+            let high = std.f32.min(up_there[k], 1.0)
+            let low = std.f32.min(down_there[k], 1.0)
+            let t = high / std.f32.max(high + low, 0.000001)
+            // Teeth are either upper or lower ones.
+            jaw[k] = if b.color[h.to_u64()] == TOOTH { if t > 0.5 { 1.0 } else { 0.0 } } else { app.shape.smooth(0.18, 0.82, t) }
+        }
+    }
+    // Molars are made in one piece, above and below.
+    let apart: Vec<bool> = Vec.with_capacity(b.tris.len() / 3u64)
+    for t in 0u64..(b.tris.len() / 3u64) {
+        let inside = true
+        let lo: f32 = 9.0
+        let hi: f32 = -9.0
+        for k in 0u64..3u64 {
+            let i = b.tris[t * 3u64 + k].to_u64()
+            inside = inside && app.body.kind(b.color[i]) == 3u32
+            lo = std.f32.min(lo, jaw[place[i].to_u64()])
+            hi = std.f32.max(hi, jaw[place[i].to_u64()])
+        }
+        apart.push(inside && hi - lo > 0.6)
+    }
+    let out = Moods { points: [], far: [], hairs: [], tris: [], place, apart }
+    let goes: Vec<bool> = Vec.filled(n, false)
+    for h in head {
+        let i = h.to_u64()
+        let p = b.at[i]
+        let k = out.place[i].to_u64()
+        let w = ways_of(Spot { p, root: p, jaw: jaw[k], inside: app.body.kind(b.color[i]) == 3u32, strand: false, lash: 0u64 }, m, left, right)
+        if moves(w) {
+            out.points.push(h)
+            out.far.push(w)
+            goes[k] = true
+        }
+    }
+    for g in 0u64..b.face.guides {
+        let on = lids.on[g].to_u64()
+        let root = b.face.at[g * b.face.points]
+        for k in 0u64..b.face.points {
+            out.hairs.push(ways_of(Spot { p: b.face.at[g * b.face.points + k], root, jaw: 0.0, inside: false, strand: true, lash: if on == 0u64 { 0u64 } else { 2u64 - (on & 1u64) } }, m, left, right))
+        }
+    }
+    // Only what is near a moving point needs new normals.
+    for t in tris {
+        if goes[t[0].to_u64()] || goes[t[1].to_u64()] || goes[t[2].to_u64()] {
+            out.tris.push(t)
+        }
+    }
+    out
+}
+/// Offsets for the card, for a body of this shape: `WAYS` for each of `points`, and then for each point of a hair.
+pub struct Fitted { body: Vec<Shift>, hairs: Vec<Shift> }
+priv fn Moods.normals(m: Moods, at: Vec<math.Vec3>) -> Vec<math.Vec3> {
+    let n: Vec<math.Vec3> = Vec.filled(at.len(), math.Vec3.ZERO)
+    for t in m.tris {
+        let a = at[t[0].to_u64()]
+        let f = at[t[1].to_u64()].sub(a).cross(at[t[2].to_u64()].sub(a))
+        for i in t {
+            n[i.to_u64()] = n[i.to_u64()].add(f)
+        }
+    }
+    for i in 0u64..n.len() {
+        n[i] = n[i].normalize_or_zero()
+    }
+    n
+}
+/// `shaped` is where each point of the body is once sculpted.
+pub fn Moods.fit(m: Moods, b: app.body.Body, shaped: Vec<math.Vec3>, s: app.shape.Shape) -> Fitted needs { std.tasks.Tasks } {
+    let moved: Vec<[math.Vec3; 16]> = Vec.filled(m.points.len(), STILL)
+    std.tasks.par_for_chunks_mut(mut moved.view_of_mut(), 512u64) { c, mut part =>
+        for j in 0u64..part.len {
+            let i = m.points[c * 512u64 + j].to_u64()
+            let far = m.far[c * 512u64 + j]
+            if !s.plain {
+                for w in 0u64..WAYS {
+                    if far[w] != math.Vec3.ZERO {
+                        far[w] = s.follow(b.at[i].add(far[w]), b.holds[i]).sub(shaped[i])
+                    }
+                }
+            }
+            part[j] = far
+        }
+    }
+    let base: Vec<math.Vec3> = Vec.filled(shaped.len(), math.Vec3.ZERO)
+    for i in 0u64..shaped.len() {
+        base[m.place[i].to_u64()] = shaped[i]
+    }
+    let still = m.normals(base)
+    // Every expression on its own, side by side in one list.
+    let n = m.points.len()
+    let turned: Vec<math.Vec3> = Vec.filled(n * WAYS, math.Vec3.ZERO)
+    std.tasks.par_for_chunks_mut(mut turned.view_of_mut(), std.num.max(n, 1u64)) { w, mut part =>
+        let at = base.clone()
+        for j in 0u64..n {
+            let k = m.place[m.points[j].to_u64()].to_u64()
+            at[k] = base[k].add(moved[j][w])
+        }
+        let now = m.normals(at)
+        for j in 0u64..n {
+            let k = m.place[m.points[j].to_u64()].to_u64()
+            part[j] = now[k].sub(still[k])
+        }
+    }
+    let out = Fitted { body: Vec.with_capacity(n * WAYS), hairs: Vec.with_capacity(m.hairs.len() * WAYS) }
+    for j in 0u64..n {
+        for w in 0u64..WAYS {
+            out.body.push(pack(moved[j][w], turned[w * n + j]))
+        }
+    }
+    let whole: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    for j in 0u64..m.hairs.len() {
+        let p = b.face.at[j]
+        let here = s.bend(p, [5u8, 3u8, 0u8, 0u8], whole)
+        for w in 0u64..WAYS {
+            let d = m.hairs[j][w]
+            out.hairs.push(pack(if d == math.Vec3.ZERO { d } else { s.bend(p.add(d), [5u8, 3u8, 0u8, 0u8], whole).sub(here) }, math.Vec3.ZERO))
+        }
+    }
+    out
+}
+
+/// What a character goes through during a step.
+@derive(Copy)
+pub struct Feel {
+    speed: f32 = 0.0
+    air: bool = false
+    slide: bool = false
+    jumped: bool = false
+    landed: f32 = 0.0
+    joy: bool = false
+    shock: bool = false
+}
+/// Decides what the face does: a lasting mood, and over it breath, effort, blinks, and glances.
+@derive(Copy)
+pub struct Mind {
+    pub now: [f32; 16] = [0.0; 16]
+    pub was: [f32; 16] = [0.0; 16]
+    pub gaze: [f32; 2] = [0.0, 0.0]
+    /// The face is set from outside, to `pose`, in place of everything else.
+    pub held: bool = false
+    pub pose: [f32; 16] = [0.0; 16]
+    priv base: [f32; 16] = [0.0; 16]
+    priv speed: [f32; 16] = [0.0; 16]
+    /// Seconds since the lids began to close.
+    priv blink: f32 = 9.0
+    priv next: f32 = 2.2
+    priv again: bool = false
+    priv glance: f32 = 0.0
+    priv aside: [f32; 2] = [0.0, 0.0]
+    priv tired: f32 = 0.0
+    priv breath: f32 = 0.0
+    priv time: f32 = 0.0
+    priv air: f32 = 0.0
+    priv jump: f32 = 0.0
+    priv hit: f32 = 0.0
+    priv joy: f32 = 0.0
+    priv shock: f32 = 0.0
+    priv luck: u32 = 7u32
+}
+/// The moods that can be chosen, as they lie on the face all the time.
+pub fn mood(name: str) -> [f32; 16] {
+    let list: Vec<(u64, f32)> = match name {
+        "happy" => [(SMILE, 0.80), (SQUINT, 0.40), (BROWS_UP, 0.15)]
+        "focused" => [(BROWS_DOWN, 0.45), (SQUINT, 0.40), (PRESS, 0.45)]
+        "sad" => [(BROWS_WORRY, 0.90), (SAD, 0.80), (SQUINT, 0.10)]
+        "angry" => [(BROWS_DOWN, 1.0), (SQUINT, 0.35), (PRESS, 0.55), (FLARE, 0.7), (SAD, 0.25)]
+        "surprised" => [(WIDE, 0.90), (BROWS_WORRY, 0.75), (BROWS_UP, 0.90), (JAW, 0.30)]
+        "tired" => [(BLINK, 0.34), (BLINK + 1u64, 0.34), (BROWS_WORRY, 0.20), (SAD, 0.30), (JAW, 0.05)]
+        _ => []
+    }
+    let o: [f32; 16] = [0.0; 16]
+    for (w, v) in list {
+        o[w] = v
+    }
+    o
+}
+@overflow(wrap)
+priv fn Mind.dice(mut m: Mind) -> f32 {
+    m.luck = m.luck * 747796405u32 + 2891336453u32
+    (m.luck >> 16u32).to_f32() / 65535.0
+}
+priv fn Mind.start_blink(mut m: Mind) {
+    if m.blink > 0.35 {
+        m.blink = 0.0
+    }
+}
+/// One step of `dt` seconds. `ahead` is where the eyes want to look, seen from the head, which looks along -z.
+pub fn Mind.step(mut m: Mind, dt: f32, name: str, f: Feel, ahead: math.Vec3) {
+    m.time += dt
+    // Running hard makes breathless, and it takes a while to pass.
+    let toil = app.shape.smooth(4.0, 7.0, f.speed)
+    m.tired += (toil - m.tired) * (1.0 - std.f32.exp(-dt * (if toil > m.tired { 0.28 } else { 0.14 })))
+    m.breath = std.f32.fract(m.breath + dt * (0.24 + 0.50 * m.tired))
+    m.air = if f.air { m.air + dt } else { 0.0 }
+    m.jump = if f.jumped { 1.0 } else { m.jump * std.f32.exp(-5.0 * dt) }
+    m.hit = m.hit * std.f32.exp(-3.2 * dt)
+    m.joy = if f.joy { 1.0 } else { m.joy * std.f32.exp(-0.9 * dt) }
+    m.shock = if f.shock { 1.0 } else { m.shock * std.f32.exp(-1.4 * dt) }
+    if f.landed > 4.5 {
+        m.hit = std.f32.max(m.hit, app.shape.smooth(4.0, 11.0, f.landed))
+        m.start_blink()
+    }
+    let to = mood(name)
+    let puff = 0.5 - 0.5 * std.f32.cos(m.breath * std.f32.TAU)
+    let air = app.shape.smooth(0.35, 0.95, m.air)
+    let slide: f32 = if f.slide { 1.0 } else { 0.0 }
+    let t = m.time
+    to[JAW] += m.tired * (0.10 + 0.26 * puff) + 0.16 * air + 0.20 * m.hit + 0.28 * m.shock
+    to[FLARE] += m.tired * (1.0 - puff) * 0.8 + m.jump * 0.4
+    to[PUCKER] += m.tired * puff * 0.18
+    to[BROWS_DOWN] += 0.30 * toil + 0.22 * m.tired + 0.40 * m.jump + 0.45 * m.hit + 0.35 * slide
+    to[PRESS] += 0.55 * m.jump
+    to[SQUINT] += 0.18 * toil + 0.55 * m.hit + 0.35 * slide + 0.35 * m.joy
+    to[GRIT] += 0.75 * m.hit + 0.50 * slide + 0.12 * toil
+    to[WIDE] += 0.55 * air + 0.90 * m.shock
+    to[BROWS_UP] += 0.45 * air + 0.80 * m.shock
+    to[BROWS_WORRY] += 0.30 * air + 0.55 * m.shock
+    to[SMILE] += 0.80 * m.joy
+    // Nobody keeps their face perfectly still.
+    to[BROWS_UP] += 0.05 * std.f32.sin(t * 0.43) * std.f32.sin(t * 0.31 + 1.0)
+    to[SMILE] += 0.05 * std.f32.sin(t * 0.27 + 2.0) * std.f32.sin(t * 0.19)
+    to[PRESS] += 0.06 * std.f32.max(std.f32.sin(t * 0.37 + 4.0), 0.0)
+    // Eyes jump from spot to spot, and lids often close with a large jump.
+    m.glance -= dt
+    if m.glance < 0.0 {
+        m.glance = 0.5 + m.dice() * 2.2
+        let wide: f32 = if m.dice() < 0.28 { 0.0022 } else { 0.0005 }
+        m.aside[0] = (m.dice() - 0.5) * 2.0 * wide
+        m.aside[1] = (m.dice() - 0.5) * wide
+        if wide > 0.001 && m.dice() < 0.4 {
+            m.start_blink()
+        }
+    }
+    let d = if ahead.z < -0.2 { ahead.scale(-1.0 / ahead.z) } else { math.Vec3.NEG_Z }
+    let quick = 1.0 - std.f32.exp(-45.0 * dt)
+    m.gaze[0] += (std.f32.clamp(d.x * 0.0105, -0.0040, 0.0040) + m.aside[0] - m.gaze[0]) * quick
+    m.gaze[1] += (std.f32.clamp(d.y * 0.0105, -0.0026, 0.0020) + m.aside[1] - m.gaze[1]) * quick
+    // Lids follow the eyes up and down.
+    let down = std.f32.clamp(-m.gaze[1] / 0.0026, 0.0, 1.0) * 0.28
+    to[BLINK] += down
+    to[BLINK + 1u64] += down
+    to[WIDE] += std.f32.clamp(m.gaze[1] / 0.0020, 0.0, 1.0) * 0.35
+
+    m.next -= dt
+    if m.next < 0.0 {
+        m.start_blink()
+        m.next = if !m.again && m.dice() < 0.16 { 0.30 } else { 1.8 + 3.8 * m.dice() * std.f32.max(m.dice(), 0.35) }
+        m.again = m.next < 0.5
+    }
+    m.blink += dt
+    let b = m.blink
+    let shut = if b < 0.07 { app.shape.smooth(0.0, 0.07, b) } else if b < 0.10 { 1.0 } else { 1.0 - app.shape.smooth(0.10, 0.28, b) }
+    for i in 0u64..WAYS {
+        let rate: f32 = if i == JAW { 13.0 } else { 16.0 }
+        m.speed[i] += (rate * rate * (to[i] - m.base[i]) - 1.7 * rate * m.speed[i]) * dt
+        m.base[i] = std.f32.clamp(m.base[i] + m.speed[i] * dt, -0.15, 1.15)
+    }
+    m.was = m.now
+    m.now = if m.held { lids_of(m.pose, 0.0) } else { lids_of(m.base, shut) }
+}
+/// Has been drawn. Until the next step, nothing moves.
+pub fn Mind.rest(mut m: Mind) { m.was = m.now }
+/// Closes the lids a share of the way that is left, along their arc.
+priv fn lids_of(from: [f32; 16], shut: f32) -> [f32; 16] {
+    let w = from
+    for k in 0u64..2u64 {
+        let v = std.f32.clamp(w[BLINK + k], 0.0, 1.0)
+        v = v + (1.0 - v) * shut
+        w[BLINK + k] = v
+        w[ARC + k] = 4.0 * v * (1.0 - v)
+    }
+    let open = 1.0 - std.f32.max(w[BLINK], w[BLINK + 1u64])
+    w[SQUINT] *= std.f32.min(open, 0.5) * 2.0
+    w[WIDE] *= open
+    w
+}
+/// Turns a direction in the world into one seen from the head.
+pub fn from_head(model: [f32; 16], bones: Vec<f32>, dir: math.Vec3) -> math.Vec3 {
+    // Out of the model first, and then out of the head's bone, which is stored in rows.
+    let a = math.Vec3.new(model[0] * dir.x + model[1] * dir.y + model[2] * dir.z, model[4] * dir.x + model[5] * dir.y + model[6] * dir.z, model[8] * dir.x + model[9] * dir.y + model[10] * dir.z)
+    let b = bones.view_of()[60u64..72u64]
+    math.Vec3.new(b[0] * a.x + b[4] * a.y + b[8] * a.z, b[1] * a.x + b[5] * a.y + b[9] * a.z, b[2] * a.x + b[6] * a.y + b[10] * a.z).try_normalize() ?? math.Vec3.NEG_Z
+}

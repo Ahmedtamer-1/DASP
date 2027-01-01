@@ -1,18 +1,6 @@
-/// DASP: a character creator and a parkour course. See app/README.md.
 namespace app
-
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.Unsafe, app.gpu.Card } {
-        try {
-            let g = app.gpu.open([], std.sys.Env.var("DASP_CHECK").is_some())?
-            g.start(0u64, false)?
-            std.sys.Stdio.eprintln("${g.name} rays ${g.rays}")
-            let b = g.fixed<f32>([1.0, 2.0, 3.0])
-            g.free(b)
-            g.sweep(true)
-            0u8
-        } catch {
-            app.gpu.Trouble { why } => { std.sys.Stdio.eprintln(why); 1u8 }
-        }
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { app.compare.run("play/web")? } catch { app.pack.Trouble { why } => std.sys.Stdio.eprintln(why) }
     }
 }

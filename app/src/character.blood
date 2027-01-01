@@ -1,0 +1,385 @@
+/// What a character is: choices, colors, and dials, and the tables the creator shows them from.
+namespace app.pick
+
+pub const BODY: u64 = 0u64
+pub const HAIR: u64 = 1u64
+pub const TOP: u64 = 2u64
+pub const PRINT: u64 = 3u64
+pub const TUCK: u64 = 4u64
+pub const BOTTOM: u64 = 5u64
+pub const RIPS: u64 = 6u64
+pub const LEGS: u64 = 7u64
+pub const SHOES: u64 = 8u64
+pub const MOLES: u64 = 9u64
+pub const SCAR: u64 = 10u64
+pub const LIPS: u64 = 11u64
+pub const TOP_STUFF: u64 = 12u64
+pub const BOTTOM_STUFF: u64 = 13u64
+pub const MOOD: u64 = 14u64
+pub const COUNT: u64 = 15u64
+pub const KEYS: [str; 15] = ["body", "hair", "top", "print", "tuck", "bottom", "rips", "legs", "shoes", "moles", "scar", "lips", "topStuff", "bottomStuff", "mood"]
+/// What can be picked: a key, a colon, and a title each.
+pub const OPTIONS: [str; 15] = [
+    "f:Woman,m:Man",
+    "bob:Bob,curly:Curly,long:Long,ponytail:Ponytail,bun:Bun,shaved:Shaved,bald:Bald",
+    "none:None,tank:Tank,tee:T-shirt,crop:Cropped tee,oversized:Oversized,longsleeve:Long sleeve,hoodie:Hoodie,shirt:Shirt,striped:Striped shirt,jacket:Field jacket,suit:Suit and tie",
+    "plain:Plain,stripes:Stripes,band:Band,sun:Sun,check:Check,dots:Dots",
+    "out:Out,in:Tucked in",
+    "none:None,baggy:Baggy jeans,jeans:Straight jeans,slim:Slim jeans,cargo:Cargos,wide:Wide leg,trousers:Suit trousers,joggers:Joggers,track:Track pants,shorts:Shorts,skirt:Skirt,midi:Midi skirt",
+    "none:Whole,knees:Ripped knees",
+    "bare:None,sheer:Sheer tights,opaque:Opaque tights",
+    "bare:None,sneakers:Sneakers,boots:Boots,leather:Leather shoes",
+    "none:None,one:Beauty mark,some:Several",
+    "none:None,brow:Brow,cheek:Cheek,lip:Lip",
+    "bare:Bare,rose:Rose,nude:Nude,red:Red,plum:Plum,own:Own color",
+    "auto:As made,denim:Denim,jersey:Jersey,fleece:Fleece,twill:Twill,wool:Wool,poplin:Poplin,nylon:Nylon,leather:Leather,crepe:Crepe",
+    "auto:As made,denim:Denim,jersey:Jersey,fleece:Fleece,twill:Twill,wool:Wool,poplin:Poplin,nylon:Nylon,leather:Leather,crepe:Crepe",
+    "calm:Calm,happy:Happy,focused:Focused,sad:Sad,angry:Angry,surprised:Surprised,tired:Tired",
+]
+
+namespace app.dye
+
+pub const SKIN: u64 = 0u64
+pub const HAIR: u64 = 1u64
+pub const EYE: u64 = 2u64
+pub const TOP: u64 = 3u64
+pub const ACCENT: u64 = 4u64
+pub const BOTTOM: u64 = 5u64
+pub const SHOES: u64 = 6u64
+pub const BASE: u64 = 7u64
+pub const SHADE: u64 = 8u64
+pub const LIP: u64 = 9u64
+pub const COUNT: u64 = 10u64
+pub const KEYS: [str; 10] = ["skinTone", "hairColor", "eyeColor", "topColor", "accent", "bottomColor", "shoesColor", "baseColor", "shadeColor", "lipColor"]
+/// Colors to choose from.
+pub const COLORS: [str; 10] = [
+    "#f3c6ae,#efb79c,#e1aa90,#c79176,#a6765f,#825d4c,#62473b,#4a342b",
+    "#17120f,#2b1c15,#4a2f20,#8a5a33,#c9a25f,#e6d3a8,#9c3b22,#b9bcc2,#5a6fd0,#d06a9c",
+    "#2e1c12,#5a3620,#8a6a35,#5d7a4a,#4f7fa6,#83909c",
+    "#f0ede6,#1b1c20,#8d9299,#b3372f,#2f5d50,#2c4a85,#e0a53a,#c9a7c7",
+    "#f0ede6,#1b1c20,#d8432f,#f0ab2e,#3fa796,#4a74d6",
+    "#33507d,#7f9fc4,#1d1f26,#c7b795,#5d6545,#8b8d92,#6b2c39,#e7e2d6",
+    "#f2f0ea,#1c1c1f,#b3372f,#7a4d2c,#3b5fa8,#d8b04a",
+    "#1b1c20,#f0ede6,#8d9299,#c79a80,#2c4a85,#6b2c39",
+    "#3b2a26,#6b3f33,#1d1f2a,#8a4a5f,#3b5fa8,#b98a4a",
+    "#a33d42,#c96f6a,#7a2338,#d98a86,#4a1f2c,#e0526a",
+]
+
+namespace app.dial
+
+pub const HEIGHT: u64 = 0u64
+pub const WEIGHT: u64 = 1u64
+pub const MUSCLE: u64 = 2u64
+pub const SHOULDERS: u64 = 3u64
+pub const CHEST: u64 = 4u64
+pub const WAIST: u64 = 5u64
+pub const HIPS: u64 = 6u64
+pub const ARMS: u64 = 7u64
+pub const LEGS: u64 = 8u64
+pub const NECK: u64 = 9u64
+pub const HEAD: u64 = 10u64
+pub const LONG: u64 = 11u64
+pub const JAW: u64 = 12u64
+pub const CHIN: u64 = 13u64
+pub const CHEEKS: u64 = 14u64
+pub const EYE_SIZE: u64 = 15u64
+pub const EYE_GAP: u64 = 16u64
+pub const EYE_TILT: u64 = 17u64
+pub const BROW_HEIGHT: u64 = 18u64
+pub const NOSE_WIDE: u64 = 19u64
+pub const NOSE_LONG: u64 = 20u64
+pub const NOSE_TIP: u64 = 21u64
+pub const LIP_FULL: u64 = 22u64
+pub const MOUTH: u64 = 23u64
+pub const EARS: u64 = 24u64
+pub const PORES: u64 = 25u64
+pub const OIL: u64 = 26u64
+pub const AGE: u64 = 27u64
+pub const FLUSH: u64 = 28u64
+pub const VEINS: u64 = 29u64
+pub const FRECKLES: u64 = 30u64
+pub const BLUSH: u64 = 31u64
+pub const DOWN: u64 = 32u64
+pub const BODY_HAIR: u64 = 33u64
+pub const STUBBLE: u64 = 34u64
+pub const BROWS: u64 = 35u64
+pub const SHADOW: u64 = 36u64
+pub const LINER: u64 = 37u64
+pub const GLOSS: u64 = 38u64
+pub const HAIR_LENGTH: u64 = 39u64
+pub const HAIR_BODY: u64 = 40u64
+pub const CURL: u64 = 41u64
+pub const GREY: u64 = 42u64
+pub const COUNT: u64 = 43u64
+pub const KEYS: [str; 43] = ["height", "weight", "muscle", "shoulders", "chest", "waist", "hips", "arms", "legLine", "neck", "headSize", "faceLength", "jaw", "chin", "cheeks", "eyeSize", "eyeGap", "eyeTilt", "browHeight", "noseWidth", "noseLength", "noseTip", "lipFullness", "mouthWidth", "ears", "pores", "oil", "age", "flush", "veins", "freckles", "blush", "down", "bodyHair", "stubble", "brows", "eyeshadow", "eyeliner", "lipGloss", "hairLength", "hairVolume", "hairFrizz", "greyHair"]
+pub const TITLES: [str; 43] = ["Height", "Weight", "Muscle", "Shoulders", "Ribcage", "Waist", "Hips", "Arms", "Legs", "Neck", "Head size", "Face length", "Jaw width", "Chin", "Cheekbones", "Eye size", "Eye distance", "Eye tilt", "Brow height", "Nose width", "Nose depth", "Nose tip", "Lip fullness", "Mouth width", "Ears", "Pores", "Shine", "Age lines", "Redness", "Veins", "Freckles", "Blush", "Peach fuzz", "Body hair", "Stubble", "Brows", "Eyeshadow", "Eyeliner", "Lip gloss", "Length", "Volume", "Frizz", "Grey hairs"]
+/// Lowest, highest, usual.
+pub const RANGES: [[f32; 3]; 43] = [
+    [0.92, 1.08, 1.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, 2.0, 1.0],
+    [0.0, 1.0, 0.2],
+    [0.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, 1.0, 0.15],
+    [0.0, 1.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 1.0, 0.5],
+    [0.0, 1.0, 0.15],
+    [0.0, 1.0, 0.0],
+    [0.3, 2.0, 1.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 1.0, 0.15],
+    [0.35, 1.0, 1.0],
+    [0.5, 2.0, 1.0],
+    [0.0, 3.0, 1.0],
+    [0.0, 1.0, 0.0],
+]
+
+namespace app.character
+
+pub struct Choice { key: str, title: str }
+
+/// What can be picked, as keys and titles.
+pub fn options(p: u64) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for e in app.pick.OPTIONS[p].split(",") {
+        let at = e.find(":") ?? 0u64
+        out.push(Choice { key: e[0u64..at].clone(), title: e[at + 1u64..e.len()].clone() })
+    }
+    out
+}
+pub fn colors(d: u64) -> Vec<str> { app.dye.COLORS[d].split(",") }
+
+@derive(Eq)
+pub struct Character {
+    name: str
+    priv picks: Vec<str>
+    priv dyes: Vec<[u8; 3]>
+    priv dials: Vec<f32>
+}
+
+priv fn digit(c: u8) -> i32 {
+    let x = c.to_i32()
+    if x >= 48 && x <= 57 { x - 48 } else if x >= 97 && x <= 102 { x - 87 } else if x >= 65 && x <= 70 { x - 55 } else { -1 }
+}
+/// Reads a color such as `#e1aa90`.
+pub fn hex(s: str) -> std.Option<[u8; 3]> {
+    if s.len() != 7u64 || s.byte(0u64) != 35u8 {
+        return .None
+    }
+    let out: [u8; 3] = [0u8, 0u8, 0u8]
+    for i in 0u64..3u64 {
+        let a = digit(s.byte(1u64 + i * 2u64))
+        let b = digit(s.byte(2u64 + i * 2u64))
+        if a < 0 || b < 0 {
+            return .None
+        }
+        out[i] = (a * 16 + b).to_u8()
+    }
+    .Some(out)
+}
+pub fn hex_of(c: [u8; 3]) -> str {
+    let b: Vec<u8> = []
+    b.push_byte(35u8)
+    for i in 0u64..3u64 {
+        b.push_hex(c[i].to_u64(), 2u64, .Lower)
+    }
+    b.into_str_lossy()
+}
+
+pub fn Character.new() -> Character {
+    let c = Character { name: "New character", picks: [], dyes: [], dials: [] }
+    for p in 0u64..app.pick.COUNT {
+        c.picks.push(options(p)[0].key.clone())
+    }
+    for d in 0u64..app.dye.COUNT {
+        c.dyes.push(hex(colors(d)[if d == app.dye.SKIN { 2u64 } else { 0u64 }]) ?? [0u8, 0u8, 0u8])
+    }
+    for d in 0u64..app.dial.COUNT {
+        c.dials.push(app.dial.RANGES[d][2])
+    }
+    c
+}
+pub fn Character.pick(c: Character, p: u64) -> view str { c.picks[p] }
+pub fn Character.choose(mut c: Character, p: u64, value: str) {
+    for o in options(p) {
+        if o.key == value {
+            c.picks[p] = value.clone()
+        }
+    }
+}
+pub fn Character.dye(c: Character, d: u64) -> [u8; 3] { c.dyes[d] }
+pub fn Character.set_dye(mut c: Character, d: u64, v: [u8; 3]) { c.dyes[d] = v }
+pub fn Character.get(c: Character, d: u64) -> f32 { c.dials[d] }
+pub fn Character.set(mut c: Character, d: u64, v: f32) {
+    let r = app.dial.RANGES[d]
+    c.dials[d] = if std.f32.is_finite(v) { std.f32.clamp(v, r[0], r[1]) } else { r[2] }
+}
+/// Whether two characters have the same choices, colors, and dials.
+pub fn Character.has(c: Character, p: u64, value: str) -> bool { c.picks[p] == value }
+pub fn Character.female(c: Character) -> bool { c.has(app.pick.BODY, "f") }
+pub fn Character.is_skirt(c: Character) -> bool { c.has(app.pick.BOTTOM, "skirt") || c.has(app.pick.BOTTOM, "midi") }
+pub fn Character.can_rip(c: Character) -> bool { !c.can_tights() }
+pub fn Character.can_print(c: Character) -> bool { !c.has(app.pick.TOP, "none") && !c.has(app.pick.TOP, "striped") }
+pub fn Character.can_tuck(c: Character) -> bool {
+    (c.has(app.pick.TOP, "tee") || c.has(app.pick.TOP, "oversized") || c.has(app.pick.TOP, "longsleeve")) && !c.has(app.pick.BOTTOM, "none")
+}
+pub fn Character.can_tights(c: Character) -> bool { c.is_skirt() || c.has(app.pick.BOTTOM, "shorts") || c.has(app.pick.BOTTOM, "none") }
+pub fn Character.tucked(c: Character) -> bool { c.can_tuck() && c.has(app.pick.TUCK, "in") }
+pub fn Character.bald(c: Character) -> bool { c.has(app.pick.HAIR, "shaved") || c.has(app.pick.HAIR, "bald") }
+
+/// Names of everything worn over the underwear.
+pub fn Character.worn(c: Character) -> Vec<str> {
+    let out: Vec<str> = []
+    if !c.has(app.pick.BOTTOM, "none") {
+        out.push(c.picks[app.pick.BOTTOM].clone())
+    }
+    if !c.has(app.pick.TOP, "none") {
+        out.push(c.picks[app.pick.TOP].clone())
+    } else if c.female() {
+        out.push("tank") // Her base layer, in the color of the base layer.
+    }
+    if !c.has(app.pick.LEGS, "bare") && c.can_tights() {
+        out.push("tights")
+    }
+    if !c.has(app.pick.SHOES, "bare") {
+        out.push(c.picks[app.pick.SHOES].clone())
+    }
+    out
+}
+/// Takes everything off except the base layer, which always stays.
+pub fn Character.undress(mut c: Character) {
+    c.choose(app.pick.TOP, "none")
+    c.choose(app.pick.BOTTOM, "none")
+    c.choose(app.pick.LEGS, "bare")
+    c.choose(app.pick.SHOES, "bare")
+}
+
+pub fn Character.to_json(c: Character) -> str {
+    let out = "{\"name\":${std.json.encode(c.name)}"
+    for p in 0u64..app.pick.COUNT {
+        out.push(",\"${app.pick.KEYS[p]}\":\"${c.picks[p]}\"")
+    }
+    for d in 0u64..app.dye.COUNT {
+        out.push(",\"${app.dye.KEYS[d]}\":\"${hex_of(c.dyes[d])}\"")
+    }
+    for d in 0u64..app.dial.COUNT {
+        out.push(",\"${app.dial.KEYS[d]}\":${std.f64.round(c.dials[d].to_f64() * 1000.0) / 1000.0}")
+    }
+    out.push("}")
+    out
+}
+/// The web creator had steps where there are dials here.
+priv fn step_of(d: u64, s: str) -> std.Option<f32> {
+    match "${app.dial.KEYS[d]} $s" {
+        "freckles light" => .Some(0.38)
+        "freckles many" => .Some(0.85)
+        "blush soft" => .Some(0.45)
+        "blush strong" => .Some(0.9)
+        "stubble light" => .Some(0.45)
+        "stubble heavy" => .Some(0.95)
+        "brows thin" => .Some(0.55)
+        "brows full" => .Some(1.7)
+        _ => .None
+    }
+}
+/// Fills in what is missing or unknown, so that saved characters always load, those of the web creator included.
+pub fn Character.from_json(v: std.json.Value) -> Character {
+    let c = Character.new()
+    if app.pack.text(v, "name") is .Some(n) {
+        // Cut between letters, each of which begins with a byte that is not a later one of a longer letter.
+        let count = 0u64
+        let end = 0u64
+        while end < n.len() && (count < 24u64 || (n.byte(end) & 192u8) == 128u8) {
+            count += if (n.byte(end) & 192u8) == 128u8 { 0u64 } else { 1u64 }
+            end += 1u64
+        }
+        c.name = n[0u64..end].clone()
+    }
+    for p in 0u64..app.pick.COUNT {
+        if app.pack.text(v, app.pick.KEYS[p]) is .Some(s) {
+            c.choose(p, s)
+        }
+    }
+    for d in 0u64..app.dye.COUNT {
+        if app.pack.text(v, app.dye.KEYS[d]) is .Some(s) {
+            if hex(s) is .Some(h) {
+                c.dyes[d] = h
+            }
+        }
+    }
+    for d in 0u64..app.dial.COUNT {
+        if v.get_view(app.dial.KEYS[d]) is .Some(x) {
+            if x.as_f64() is .Some(n) {
+                c.set(d, n.to_f32())
+            } else if x.as_str() is .Some(s) {
+                c.set(d, step_of(d, s) ?? app.dial.RANGES[d][2])
+            }
+        }
+    }
+    c
+}
+/// Colors as light.
+pub fn light(c: [u8; 3]) -> [f32; 3] {
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..3u64 {
+        out[i] = std.f32.pow(c[i].to_f32() / 255.0, 2.2)
+    }
+    out
+}
+/// The same for fabric, which is a little darker than its color is written.
+pub fn dyed(c: [u8; 3]) -> [f32; 3] {
+    let l = light(c)
+    [l[0] * 0.86, l[1] * 0.86, l[2] * 0.86]
+}
+
+test "saving and loading keeps everything" {
+    let c = Character.new()
+    c.name = "Ada \"B\""
+    c.choose(app.pick.HAIR, "long")
+    c.set_dye(app.dye.TOP, [1u8, 2u8, 250u8])
+    c.set(app.dial.JAW, -0.25)
+    let b = Character.from_json(std.json.Value.parse(c.to_json())?)
+    assert b == c
+}
+test "nonsense still makes a character" {
+    let c = Character.from_json(std.json.Value.parse("{\"top\": 7, \"height\": 1e99, \"skinTone\": \"#zzzzzz\", \"hair\": \"antlers\", \"name\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}")?)
+    assert c.has(app.pick.TOP, "none")
+    assert c.get(app.dial.HEIGHT) <= 1.08
+    assert c.name.len() == 24u64
+    assert c.dye(app.dye.SKIN) == [0xe1u8, 0xaau8, 0x90u8]
+}
+test "undressing leaves only the base layer" {
+    let c = Character.new()
+    c.choose(app.pick.TOP, "hoodie")
+    c.choose(app.pick.SHOES, "boots")
+    c.undress()
+    assert c.worn() == ["tank"]
+    c.choose(app.pick.BODY, "m")
+    assert c.worn().is_empty()
+}
