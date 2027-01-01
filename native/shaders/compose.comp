@@ -1,0 +1,24 @@
+#version 460
+// Puts colors and light together. Light spreads under skin here, in the fast and the ray traced picture.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+// a base, b normals, c depth, d out. v: diffuse, specular, more, out for depth and kind kept for the next frame.
+vec3 under_skin(ivec2 at, vec3 here, float d, vec3 N) {
+  float reach = .0052 / (d * F.pixel) * 2.; if (reach < 1.) return here; const vec3 DEEP = vec3(.0021, .00085, .0005); vec3 sum = here * .0, all = vec3(1e-5); float turn = any1() * 6.283;
+  for (int i = 0; i < 20; i++) { float u = (float(i) + .5) / 20., r = .0052 * u * u, a = float(i) * 2.39996 + turn; ivec2 o = at + ivec2(round(vec2(cos(a), sin(a)) * r / (d * F.pixel) * 2.)); if (any(lessThan(o, ivec2(0))) || any(greaterThanEqual(o, F.size))) continue; if (int(texelFetch(tex[P.a], o, 0).a + .5) != SKIN) continue;
+    vec2 uv = (vec2(o) + .5) / vec2(F.size); float gap = abs(distance(place(uv, texelFetch(tex[P.c], o, 0).r), F.eye) - d); vec3 k = (exp(-(r + gap) / DEEP) + exp(-(r + gap) / (3. * DEEP))) / DEEP * u * u * u; sum += texelFetch(tex[int(P.v.x)], o, 0).rgb * k; all += k; }
+  return all.r > 1e-3 ? mix(here, sum / all, .72) : here;
+}
+void main() {
+  ivec2 at = ivec2(gl_GlobalInvocationID.xy); if (any(greaterThanEqual(at, F.size))) return; sow(at, F.count); vec2 uv = (vec2(at) + .5) / vec2(F.size); float z = texelFetch(tex[P.c], at, 0).r; vec4 b = texelFetch(tex[P.a], at, 0), n = texelFetch(tex[P.b], at, 0), more = texelFetch(tex[int(P.v.z)], at, 0); int kind = int(b.a + .5);
+  vec3 p = place(uv, z), c; float d = distance(p, F.eye); vec3 V = (p - F.eye) / d;
+  if (kind == NOTHING) { c = backdrop(normalize(place(uv, 1.) - F.eye), uv); d = 1e4; }
+  else if (kind == GLOW) c = b.rgb;
+  else { vec3 D = texelFetch(tex[int(P.v.x)], at, 0).rgb, S = texelFetch(tex[int(P.v.y)], at, 0).rgb;
+    if (kind == SKIN) D = under_skin(at, D, d, n.xyz);
+    if (kind == HAIR) c = D; else if (kind == SOLID && more.y > .5) c = S * b.rgb / max(lum(b.rgb), .02) + b.rgb * D * .06; else c = b.rgb * D + S;
+    if (kind == FLOOR) c = mix(backdrop(V, uv), c, smoothstep(2.9, .5, length(p.xz)) * .85); }
+  if (F.scene == 1 && kind != NOTHING) c = mix(c, evening(V), 1. - exp(-pow(d * F.fog, 1.8)));
+  imageStore(img[P.d], at, vec4(c, 1.)); imageStore(img[int(P.v.w)], at, vec4(d, float(kind), 0., 0.));
+}

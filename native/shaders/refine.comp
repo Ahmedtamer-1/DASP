@@ -1,0 +1,16 @@
+#version 460
+// Splits every triangle of a garment in four and rounds it: new points on open edges follow the curve through their
+// neighbours, the others bulge along the normals.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+struct Link { uint a, b, c, d; };
+layout(buffer_reference, scalar) readonly buffer Links { Link v[]; };
+void main() {
+  uint i = gl_GlobalInvocationID.x; if (i >= P.b) return; Lives from = Lives(P.p), to = Lives(P.q); Link l = Links(P.r).v[i];
+  if (i < P.a) { Live o = from.v[i]; if (l.c != ~0u) o.pos = o.pos * .5 + (from.v[l.c].pos + from.v[l.d].pos) * .25; to.v[i] = o; return; }   // Open edges are evened out a little.
+  Live x = from.v[l.a], y = from.v[l.b], o; vec3 m = (x.pos + y.pos) * .5; o.nrm = normalize(x.nrm + y.nrm + 1e-9); o.strain = (x.strain + y.strain) * .5; o.damage = (x.damage + y.damage) * .5;
+  if (l.c != ~0u) m = (x.pos + y.pos) * .5625 - (from.v[l.c].pos + from.v[l.d].pos) * .0625;
+  else { vec3 p = m - x.nrm * dot(m - x.pos, x.nrm), q = m - y.nrm * dot(m - y.pos, y.nrm); m = mix(m, (p + q) * .5, .75); }
+  o.pos = m; to.v[i] = o;
+}

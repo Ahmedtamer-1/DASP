@@ -1,0 +1,28 @@
+#version 460
+// Takes the grain out of the few rays per pixel. Constant 0: 0 carries light over from the last frame, 1 blends neighbours that
+// lie on the same surface.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(constant_id = 0) const int HOW = 0;
+layout(local_size_x = 8, local_size_y = 8) in;
+// a depth, b normals, c movement, d base. v: in diffuse, in specular, out diffuse, out specular. w: last frame's diffuse, specular, depth; step.
+float deep(float z, vec2 uv) { return z >= 1. ? 1e4 : distance(place(uv, z), F.eye); }
+void main() {
+  ivec2 at = ivec2(gl_GlobalInvocationID.xy); if (any(greaterThanEqual(at, F.size))) return; vec2 px = 1. / vec2(F.size), uv = (vec2(at) + .5) * px; ivec2 most = F.size - 1;
+  float z = texelFetch(tex[P.a], at, 0).r, d = deep(z, uv); vec3 N = texelFetch(tex[P.b], at, 0).xyz; int kind = int(texelFetch(tex[P.d], at, 0).a + .5); vec4 D = texelFetch(tex[int(P.v.x)], at, 0), S = texelFetch(tex[int(P.v.y)], at, 0);
+  if (kind == NOTHING) { imageStore(img[int(P.v.z)], at, vec4(0.)); imageStore(img[int(P.v.w)], at, vec4(0.)); return; }
+  if (HOW == 0) {
+    vec2 was = uv - texelFetch(tex[P.c], at, 0).xy; float held = 0.; vec4 oD = vec4(0.), oS = vec4(0.);
+    if (F.still >= 0. && all(greaterThan(was, vec2(0.))) && all(lessThan(was, vec2(1.)))) { vec2 q = was * vec2(F.size) - .5; ivec2 c = ivec2(floor(q)); vec2 f = fract(q); float w = 0.;
+      for (int i = 0; i < 4; i++) { ivec2 o = clamp(c + ivec2(i & 1, i >> 1), ivec2(0), most); vec4 g = texelFetch(tex[int(P.w.z)], o, 0); if (abs(g.x - d) > d * (kind == HAIR ? .05 : .012) + .002 || int(g.y + .5) != kind) continue; float k = ((i & 1) == 0 ? 1. - f.x : f.x) * ((i >> 1) == 0 ? 1. - f.y : f.y); oD += texelFetch(tex[int(P.w.x)], o, 0) * k; oS += texelFetch(tex[int(P.w.y)], o, 0) * k; w += k; }
+      if (w > .05) { oD /= w; oS /= w; held = oD.a; } }
+    // Old light may not stray far from what the neighbours show now.
+    vec3 m = vec3(0.), m2 = vec3(0.); for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec3 c = texelFetch(tex[int(P.v.x)], clamp(at + ivec2(x, y), ivec2(0), most), 0).rgb; m += c; m2 += c * c; } m /= 25.; vec3 dev = sqrt(max(m2 / 25. - m * m, 0.)) * 1.6 + .03; if (held > 0.) oD.rgb = clamp(oD.rgb, m - dev, m + dev);
+    float age = min(held + 1., F.still > .5 ? 48. : 14.); vec3 nD = mix(oD.rgb, D.rgb, 1. / age), nS = mix(oS.rgb, S.rgb, 1. / min(age, F.still > .5 ? 32. : 8.)); imageStore(img[int(P.v.z)], at, vec4(nD, age)); imageStore(img[int(P.v.w)], at, vec4(nS, age)); return;
+  }
+  int step_ = int(P.w.w); vec3 c = D.rgb, s = S.rgb; float w = 1., ws = 1., rough = texelFetch(tex[P.b], at, 0).w, l = lum(D.rgb), wide = mix(1.2, .35, clamp(D.a / 14., 0., 1.)); const float K[3] = float[3](.375, .25, .0625);
+  if (kind != HAIR) for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { if (x == 0 && y == 0) continue; ivec2 o = at + ivec2(x, y) * step_; if (any(lessThan(o, ivec2(0))) || any(greaterThan(o, most))) continue; if (int(texelFetch(tex[P.d], o, 0).a + .5) != kind) continue;
+    vec2 ouv = (vec2(o) + .5) * px; vec3 n = texelFetch(tex[P.b], o, 0).xyz, a = place(uv, z), b = place(ouv, texelFetch(tex[P.a], o, 0).r); float plane = abs(dot(b - a, N)) / (d * .004 * float(step_) + .0006), k = K[abs(x)] * K[abs(y)] * exp(-plane * plane) * pow(max(dot(n, N), 0.), 24.); vec4 q = texelFetch(tex[int(P.v.x)], o, 0);
+    float kd = k * exp(-abs(lum(q.rgb) - l) / (wide * (l + .12))); c += q.rgb * kd; w += kd; float kr = k * smoothstep(.15, .5, rough); s += texelFetch(tex[int(P.v.y)], o, 0).rgb * kr; ws += kr; }
+  imageStore(img[int(P.v.z)], at, vec4(c / w, D.a)); imageStore(img[int(P.v.w)], at, vec4(s / ws, S.a));
+}

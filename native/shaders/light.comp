@@ -1,0 +1,151 @@
+#version 460
+// Lights what was drawn. Constant 0: 0 fast, with a shadow map; 1 ray traced, a few rays per pixel that later
+// passes smooth; 2 path traced, light followed until it dies out, averaged over many frames.
+#extension GL_GOOGLE_include_directive : require
+#ifdef RAYS
+#extension GL_EXT_ray_query : require
+#endif
+#include "common.glsl"
+#ifdef RAYS
+layout(set = 0, binding = 2) uniform accelerationStructureEXT scenes[2];
+#endif
+layout(constant_id = 0) const int HOW = 0;
+layout(local_size_x = 8, local_size_y = 8) in;
+// Pictures: a base, b normal, c more, d depth. P.v: geometry normals, then where diffuse, specular, and sum go.
+struct Spot { vec3 base, N, G, at; float rough, f0, sheen, extra, age, seen, buried; int kind; };
+float ggx(float nh, float a) { float q = nh * nh * (a * a - 1.) + 1.; return a * a / (PI * q * q); }
+float smith(float nv, float nl, float a) { float k = a * .5 + .001; return .25 / ((nv * (1. - k) + k) * (nl * (1. - k) + k)); }
+float schlick(float f0, float vh) { return f0 + (1. - f0) * pow(1. - clamp(vh, 0., 1.), 5.); }
+/* Specular light for lamps given as `color`, with the cosine in it. Lamps with a size widen the highlight. */
+float gloss(vec3 N, vec3 V, vec3 L, float rough, float f0, float size) {
+  float a = clamp(rough * rough + size * .28, .003, 1.), nl = max(dot(N, L), 0.), nv = max(dot(N, V), 1e-3); vec3 H = normalize(L + V); float shrink = rough * rough / a; return ggx(max(dot(N, H), 0.), a) * shrink * shrink * PI * schlick(f0, dot(V, H)) * smith(nv, nl, a) * nl;
+}
+vec3 wrapped(vec3 N, vec3 L, vec3 w) { vec3 d = max((dot(N, L) + w) / (1. + w), 0.); return d; }
+/* A strand, after Kajiya and Kay, with the two highlights of Marschner: a white one shifted to the root and one that
+   passed through the strand, tinted and shifted to the tip. */
+vec3 hair(Spot s, vec3 V, vec3 L, vec3 light, bool lamp) {
+  vec3 t = s.N, N = normalize(s.G + normalize(cross(cross(t, V) + 1e-6, t)) * .35), H = normalize(L + V); float shift = (s.sheen - .5) * .16, tl = dot(t, L), wrap = clamp(dot(N, L) * .6 + .4, 0., 1.), open = 1. - s.extra * .88;
+  vec3 a = normalize(t + N * (.10 + shift)), b = normalize(t - N * (.16 - shift)); float ha = dot(a, H), hb = dot(b, H), one = pow(sqrt(max(1. - ha * ha, 0.)), mix(260., 60., s.rough)), two = pow(sqrt(max(1. - hb * hb, 0.)), mix(46., 16., s.rough)), through = pow(max(dot(-V, L), 0.), 6.) * (1. - s.extra);
+  vec3 c = s.base * light * sqrt(max(1. - tl * tl, 0.)) * wrap * open * .95;
+  if (lamp) c += s.f0 * min(1., dot(L + V, L + V) * .5) * light * open * smoothstep(-.15, .45, dot(N, L)) * (vec3(.085) * one * (.5 + s.sheen) + (s.base * 1.5 + .012) * two * .62) + light * s.base * min(through, .6) * .45;
+  return c;
+}
+vec3 near_lamp(Lamp l, out float solid) { // A point on a lamp, chosen by chance.
+  vec3 r = normalize(cross(vec3(0,1,0), l.dir) + 1e-5), u = cross(l.dir, r); vec2 q = any2() * 2. - 1.; solid = 1.; return normalize(l.dir + r * q.x * l.size + u * q.y * l.tall);
+}
+#ifdef RAYS
+const uint BODY = 1u, CLOTH = 2u, MANE = 4u, THINGS = 8u;
+bool blocked(vec3 o, vec3 d, float near, uint who) {
+  rayQueryEXT q; rayQueryInitializeEXT(q, scenes[F.frameSlot], gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, who, o, near, d, 200.); rayQueryProceedEXT(q); return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+bool meet(vec3 o, vec3 d, float near, float far, uint who, out Spot s) {
+  rayQueryEXT q; rayQueryInitializeEXT(q, scenes[F.frameSlot], gl_RayFlagsOpaqueEXT, who, o, near, d, far); rayQueryProceedEXT(q); if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+  Mesh m = F.meshes.v[rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)]; int p = rayQueryGetIntersectionPrimitiveIndexEXT(q, true); vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true); vec3 w = vec3(1. - b.x - b.y, b);
+  uvec3 i = uvec3(m.index.v[p * 3], m.index.v[p * 3 + 1], m.index.v[p * 3 + 2]); Live x = m.live.v[i.x], y = m.live.v[i.y], z = m.live.v[i.z]; vec3 n = x.nrm * w.x + y.nrm * w.y + z.nrm * w.z, e1 = y.pos - x.pos, e2 = z.pos - x.pos, g = cross(e1, e2);
+  if (m.mode >= 3 && m.mode != 6) { n = transpose(inverse(mat3(m.model))) * n; g = mat3(m.model) * g; } n = normalize(n + 1e-9); g = normalize(g); if (dot(g, d) > 0.) g = -g; if (dot(n, g) < 0.) n = -n;
+  s.at = o + d * rayQueryGetIntersectionTEXT(q, true); s.N = n; s.G = g; s.rough = .8; s.f0 = .04; s.sheen = 0.; s.extra = 0.; s.age = 0.; s.buried = 0.; s.kind = FABRIC; s.base = m.tint;
+  if (m.mode == 0) { Rest a = m.rest.v[i.x]; vec4 dye = four(a.dye) * w.x + four(m.rest.v[i.y].dye) * w.y + four(m.rest.v[i.z].dye) * w.z; float kind = floor(dye.a * 255. + .5); if (kind > 3.5 || layer_edge(a.at, a.arm, m.flags) < 0.) s.base = m.tint; else if (kind < 1.5) { s.base = dye.rgb * dye.rgb * F.tan; s.kind = SKIN; s.rough = .5; if (four(a.marks).z > .4 && F.scalp > 1.5) s.base = F.hairTint * .5; } else if (kind < 3.5) s.base = dye.rgb * dye.rgb; }
+  else if (m.mode < 3 && m.cut >= 30) { vec4 a = m.rest.v[i.x].info * w.x + m.rest.v[i.y].info * w.y + m.rest.v[i.z].info * w.z; vec2 uv = vec2(a.x, 1. - a.y); vec3 t = textureLod(tex[nonuniformEXT(m.tex)], uv, 3.).rgb; float k = textureLod(tex[nonuniformEXT(m.creases)], uv, 3.).b, shade = t.r / .86; s.base = mix(t * t, m.tint * shade * shade, k); }
+  else if (m.mode == 6) { s.base = F.hairTint * .9; s.kind = HAIR; s.rough = .5; s.N = normalize(e1 + 1e-9); s.sheen = .5; s.extra = x.strain; s.f0 = 1.; }
+  else if (m.mode == 5) s.kind = FLOOR; else if (lum(m.glow) > .05) { s.kind = GLOW; s.base = m.glow; } else if (m.mode == 3) { s.kind = SOLID; s.rough = m.rough; s.f0 = mix(.04, lum(m.tint), m.metal); }
+  return true;
+}
+vec3 away(Spot s, vec3 d) { return s.at + s.G * sign(dot(d, s.G) + 1e-6) * (.0004 + .00002 * length(s.at - F.eye)); }
+float least(Spot s) { return s.kind == HAIR ? .010 : s.kind == FABRIC ? .004 : s.kind == SKIN || s.kind == EYE ? .0012 : .001; }
+uint others(Spot s) { return s.kind == HAIR ? 15u : 15u; }
+/* Light of one lamp that reaches a spot, 0 when something stands between. */
+vec3 from_lamp(int i, Spot s, out vec3 L) {
+  float solid; L = near_lamp(F.lamps[i], solid); if (lum(F.lamps[i].color) < .002) return vec3(0.); if (s.kind != HAIR && s.kind != SKIN && s.kind != FLAG && dot(L, s.G) <= 0.) return vec3(0.); if (s.kind == SKIN && dot(L, s.G) < 0.) return vec3(0.);
+  vec3 o = s.kind == HAIR ? s.at + s.G * .004 + L * .004 : away(s, L); return blocked(o, L, least(s), others(s)) ? vec3(0.) : F.lamps[i].color;
+}
+vec3 cosine(vec3 n) { vec2 u = any2(); float r = sqrt(u.x), a = 2. * PI * u.y; return normalize(basis(n) * vec3(r * cos(a), r * sin(a), sqrt(max(1. - u.x, 0.)))); }
+vec3 ball() { vec2 u = any2(); float z = 1. - 2. * u.x, r = sqrt(max(1. - z * z, 0.)), a = 2. * PI * u.y; return vec3(r * cos(a), r * sin(a), z); }
+/* A mirror direction spread by roughness: half vectors seen from V, after Heitz. */
+vec3 half_vector(vec3 N, vec3 V, float a) {
+  mat3 b = basis(N); vec3 v = V * b, h = normalize(vec3(a * v.xy, v.z)); vec2 u = any2(); float phi = 2. * PI * u.x, z = (1. - u.y) * (1. + h.z) - h.z, r = sqrt(clamp(1. - z * z, 0., 1.)); vec3 c = vec3(r * cos(phi), r * sin(phi), z) + h; return normalize(b * normalize(vec3(a * c.xy, max(c.z, 1e-6))));
+}
+/* What a ray that bounced once brings back, in the quick way: lamps, and a guess for the rest. */
+vec3 glimpse(vec3 o, vec3 d, float near, bool lamps, float rough) {
+  Spot h; if (!meet(o, d, near, 200., 15u, h)) return F.scene == 1 ? sky(d) * .8 : around(d, lamps, rough); if (h.kind == GLOW) return h.base;
+  vec3 L, c = ambient(h.N) * .7; int i = F.scene == 1 ? 0 : int(any1() * 3.) % 3; vec3 e = from_lamp(i, h, L) * (F.scene == 1 ? 1. : 3.); c += e * (h.kind == HAIR ? .5 : max(dot(h.N, L), 0.)); return h.base * c;
+}
+// How far red, green, and blue light travels under skin, in metres.
+const vec3 DEEP = vec3(.00175, .00072, .00042);
+vec3 burley(float r) { return (exp(-r / DEEP) + exp(-r / (3. * DEEP))) / (8. * PI * DEEP * max(r, 1e-6)); }
+#endif
+float map_shadow(vec3 at) {
+  vec4 l = F.lightVp * vec4(at, 1.); vec2 uv = l.xy * vec2(.5, -.5) + .5; if (any(greaterThan(abs(uv - .5), vec2(.5)))) return 1.; float s = 0., turn = any1() * 6.283; vec2 px = 1. / vec2(textureSize(tex[F.shadowTex], 0));
+  for (int i = 0; i < 12; i++) { float r = sqrt((float(i) + .5) / 12.) * 3.2, a = float(i) * 2.39996 + turn; s += step(l.z - (F.scene == 1 ? .0010 : .0030), texture(tex[F.shadowTex], uv + vec2(cos(a), sin(a)) * r * px).r); } return s / 12.;
+}
+Spot read(ivec2 at, vec2 uv) {
+  Spot s; vec4 a = texelFetch(tex[P.a], at, 0), b = texelFetch(tex[P.b], at, 0), c = texelFetch(tex[P.c], at, 0), g = texelFetch(tex[int(P.v.x)], at, 0); float d = texelFetch(tex[P.d], at, 0).r;
+  s.base = a.rgb; s.kind = int(a.a + .5); s.N = normalize(b.xyz + 1e-9); s.rough = max(b.w, .05); s.f0 = c.x; s.sheen = c.y; s.extra = c.z; s.age = c.w; s.buried = c.z; s.G = normalize(g.xyz + 1e-9); s.seen = 1.; s.at = place(uv, d); if (s.kind != HAIR) s.at -= normalize(s.at - F.eye) * g.w; return s;
+}
+void main() {
+  ivec2 at = ivec2(gl_GlobalInvocationID.xy); if (any(greaterThanEqual(at, F.size))) return; sow(at, F.count); vec2 uv = (vec2(at) + .5) / vec2(F.size); Spot s = read(at, uv);
+  vec3 V = normalize(F.eye - s.at), diffuse = vec3(0.), shiny = vec3(0.); int outD = int(P.v.y), outS = int(P.v.z);
+  if (s.kind == NOTHING || s.kind == GLOW) { imageStore(img[outD], at, vec4(0.)); imageStore(img[outS], at, vec4(0.)); if (HOW < 2) return; }
+  float nv = max(dot(s.N, V), 0.); vec3 w = s.kind == SKIN ? vec3(.22, .09, .05) : s.kind == EYE ? vec3(.3) : vec3(.08);
+  if (HOW == 0) {
+    float sun = map_shadow(s.at + s.G * (s.kind == HAIR ? .007 : .004)); if (s.kind == HAIR) sun = mix(.22, 1., sun); if (s.kind == EYE) sun = mix(.35, 1., sun);
+    for (int i = 0; i < 3; i++) { Lamp l = F.lamps[i]; float see = i == 0 ? sun : .75; if (lum(l.color) < .002) continue;
+      if (s.kind == HAIR) { Spot q = s; q.f0 *= .5; diffuse += hair(q, V, l.dir, l.color * see * (i == 0 ? 1. : .5), true); continue; }
+      vec3 k = wrapped(s.N, l.dir, w) * (s.kind == SKIN ? pow(vec3(see), vec3(.7, 1., 1.08)) : vec3(see)); if (s.kind == FLAG) k += max(-dot(s.N, l.dir), 0.) * .5 * mix(.35, 1., see); diffuse += l.color * k; float size = max(l.size, l.tall);
+      if (s.kind == SKIN) shiny += l.color * (gloss(s.N, V, l.dir, s.rough * .85, s.f0, size) * .33 + gloss(s.N, V, l.dir, min(s.rough * 1.5, 1.), s.f0, size) * .67) * see; else shiny += l.color * gloss(s.N, V, l.dir, s.rough, s.f0, size) * see;
+      if (s.sheen > 0. && s.kind == FABRIC) diffuse += s.sheen * pow(1. - nv, 3.) * .7 * l.color * max((dot(s.N, l.dir) + .5) / 1.5, 0.) * mix(.3, 1., see); }
+    vec3 R = reflect(-V, s.N);
+    if (s.kind == HAIR) { float open = 1. - s.extra * .88; vec3 N = normalize(s.G + normalize(cross(cross(s.N, V) + 1e-6, s.N)) * .35); diffuse += s.base * ambient(N) * mix(.22, 1., open * open) + s.f0 * around(normalize(N + s.N * (s.sheen - .5) * .7), true, .5) * (.018 + .05 * pow(1. - abs(dot(s.N, V)), 2.) * (.4 + s.sheen)) * open; }
+    else { diffuse += ambient(s.N) + s.sheen * pow(1. - nv, 3.) * .7 * ambient(s.N); float f = s.f0 + (1. - s.f0) * pow(1. - nv, 5.); shiny += around(R, s.kind == EYE || s.rough < .35, s.rough) * f * (1. - s.rough) * (s.kind == SKIN ? .55 : 1. - s.rough * .5); if (s.kind == EYE) shiny += around(R, true, .05) * .02; }
+    imageStore(img[outD], at, vec4(diffuse, 1.)); imageStore(img[outS], at, vec4(shiny, 1.)); return;
+  }
+#ifdef RAYS
+  if (HOW == 1) {
+    vec3 L;
+    // The main lamp, one of the others, one ray for the light all around, and one for what shines.
+    for (int k = 0; k < (F.scene == 1 ? 1 : 2); k++) { int i = k == 0 ? 0 : 1 + int(any1() * 2.) % 2; float times = k == 0 ? 1. : 2.; vec3 e = from_lamp(i, s, L) * times;
+      if (s.kind == HAIR) { diffuse += hair(s, V, L, e, true); continue; }
+      if (lum(e) > 0.) { diffuse += e * (s.kind == FLAG ? vec3(abs(dot(s.N, L)) * (dot(s.N, L) < 0. ? .5 : 1.)) : wrapped(s.N, L, w * .5)); if (s.sheen > 0. && s.kind == FABRIC) diffuse += s.sheen * pow(1. - nv, 3.) * .7 * e * max((dot(s.N, L) + .5) / 1.5, 0.);
+        shiny += e * (s.kind == SKIN ? gloss(s.N, V, L, s.rough * .85, s.f0, .02) * .33 + gloss(s.N, V, L, min(s.rough * 1.5, 1.), s.f0, .02) * .67 : gloss(s.N, V, L, s.rough, s.f0, .01)); } }
+    if (s.kind == HAIR) { vec3 d = ball(); if (dot(d, s.G) < 0.) d = reflect(d, s.G); float tl = dot(d, s.N), open = 1. - s.extra * .88; diffuse += s.base * glimpse(s.at + s.G * .006, d, .006, true, .5) * sqrt(max(1. - tl * tl, 0.)) * 1.2 * mix(.3, 1., open); }
+    else {
+      vec3 d = cosine(s.N); if (dot(d, s.G) < 0.) d = reflect(d, s.G); vec3 e = glimpse(away(s, d), d, least(s), false, 1.); diffuse += e * (1. + s.sheen * pow(1. - nv, 3.) * .7);
+      if (s.rough < .72 || s.kind == SKIN) { vec3 H = half_vector(s.N, V, s.rough * s.rough); d = reflect(-V, H); if (dot(d, s.G) > 0.) { float a = s.rough * s.rough, nl = max(dot(s.N, d), 0.), k = a * .5; shiny += min(glimpse(away(s, d), d, least(s), false, s.rough), 6.) * schlick(s.f0, dot(V, H)) * (nl / (nl * (1. - k) + k)); } }
+      else shiny += e * schlick(s.f0, nv) * (1. - s.rough);
+      if (s.kind == EYE || s.rough < .3) { vec3 r = reflect(-V, s.N); if (dot(r, s.G) > 0. && F.scene == 0) shiny += max(around(r, true, s.rough) - around(r, false, 1.), 0.) * schlick(s.f0, nv); }
+    }
+    imageStore(img[outD], at, vec4(min(diffuse, 40.), 1.)); imageStore(img[outS], at, vec4(min(shiny, 12.), 1.)); return;
+  }
+  // --- Paths ---
+  int first = s.kind; float fade = smoothstep(2.9, .5, length(s.at.xz)) * .85; vec3 sum = vec3(0.), carry = vec3(1.); vec3 d = -V; bool sharp = true;
+  if (s.kind == NOTHING) sum = backdrop(normalize(place(uv, 1.) - F.eye), uv); else if (s.kind == GLOW) sum = s.base;
+  else for (int hop = 0; hop < 6; hop++) {
+    V = -d; vec3 L; nv = max(dot(s.N, V), 1e-3);
+    if (s.kind == HAIR) {
+      for (int i = 0; i < (F.scene == 1 ? 1 : 3); i++) { vec3 e = from_lamp(i, s, L); if (lum(e) > 0.) sum += carry * hair(s, V, L, e, true); }
+      d = ball(); float tl = dot(d, s.N); carry *= mix(s.base, sqrt(s.base), .35) * sqrt(max(1. - tl * tl, 0.)) * 1.27 * (dot(d, s.G) < 0. ? .45 : 1.35); s.at += s.G * .004;
+    } else {
+      float f = schlick(s.f0, nv), chance = clamp(f * (1.3 - s.rough) * 1.6, .06, .9); if (s.kind == SKIN || s.kind == EYE) chance = clamp(f * 3., .12, .8);
+      // Light that bounces straight off.
+      for (int i = 0; i < (F.scene == 1 ? 1 : 3); i++) { vec3 e = from_lamp(i, s, L); if (lum(e) <= 0.) continue; float g = s.kind == SKIN ? gloss(s.N, V, L, s.rough * .85, s.f0, 0.) * .33 + gloss(s.N, V, L, min(s.rough * 1.5, 1.), s.f0, 0.) * .67 : gloss(s.N, V, L, s.rough, s.f0, 0.); sum += carry * e * (min(g, 30.)); }
+      if (any1() < chance) { vec3 H = half_vector(s.N, V, s.rough * s.rough); d = reflect(-V, H); if (dot(d, s.G) <= 0.) break; float a = s.rough * s.rough, nl = max(dot(s.N, d), 0.), k = a * .5; carry *= (s.kind == SOLID && s.sheen > .5 ? s.base / max(lum(s.base), .01) : vec3(1.)) * schlick(s.f0, dot(V, H)) * (nl / (nl * (1. - k) + k)) / chance; }
+      else {
+        carry *= (1. - f) / (1. - chance); if (s.kind == SOLID && s.sheen > .5) break;
+        // Light that went into skin comes out somewhere else close by.
+        if (s.kind == SKIN && hop < 2) {
+          int c = int(any1() * 3.) % 3; float u = any1(), r = DEEP[c] * (any1() < .25 ? 1. : 3.) * -log(max(1. - u, 1e-4)), a = any1() * 2. * PI; mat3 b = basis(s.G); vec3 o = s.at + (b[0] * cos(a) + b[1] * sin(a)) * r + s.G * .004; Spot t; vec3 R = burley(r), pdf = R;
+          carry *= R / max(dot(R, vec3(1. / 3.)), 1e-9); if (meet(o, -s.G, 0., .012, BODY, t) && t.kind == SKIN && dot(t.N, s.G) > .2) { s.at = t.at; s.N = normalize(mix(t.N, s.N, exp(-r * 1800.))); s.G = t.G; }
+        }
+        carry *= s.base; if (s.kind == FABRIC) carry *= 1. + s.sheen * pow(1. - nv, 3.) * .7;
+        for (int i = 0; i < (F.scene == 1 ? 1 : 3); i++) { vec3 e = from_lamp(i, s, L); sum += carry * e * (s.kind == FLAG ? abs(dot(s.N, L)) * (dot(s.N, L) < 0. ? .5 : 1.) : max(dot(s.N, L), 0.)); }
+        d = cosine(s.N); if (dot(d, s.G) < 0.) d = reflect(d, s.G); sharp = false;
+      }
+    }
+    if (hop > 1) { float live = clamp(max(carry.r, max(carry.g, carry.b)), .05, .95); if (any1() > live) break; carry /= live; }
+    vec3 o = s.kind == HAIR ? s.at : away(s, d); float near = least(s); Spot n; if (!meet(o, d, near, 200., 15u, n)) { sum += carry * (F.scene == 1 ? sky(d) * .8 : around(d, false, 1.)); break; }
+    if (n.kind == GLOW) { sum += carry * n.base; break; } s = n; s.seen = 1.;
+  }
+  if (first == FLOOR) sum = mix(backdrop(normalize(place(uv, 1.) - F.eye), uv), sum, fade);
+  if (any(isnan(sum)) || any(isinf(sum))) sum = vec3(0.); sum = min(sum, 30.);
+  float n = float(F.samples); vec4 old = F.samples == 0u ? vec4(0.) : imageLoad(img[int(P.v.w)], at); imageStore(img[int(P.v.w)], at, vec4(mix(old.rgb, sum, 1. / (n + 1.)), 1.));
+#endif
+}
