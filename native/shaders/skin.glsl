@@ -77,7 +77,7 @@ Look eye_look(vec3 at, vec3 N) {
   color *= 1. + .35 * smoothstep(.1, .9, -q.y) * smoothstep(1., .5, r);   // Light gathered by the lens lands on the far side of the iris.
   color *= 1. - .82 * smoothstep(.78, 1.0, r); color = mix(vec3(.004), color, smoothstep(pupil - .03 - px, pupil + .03 + px, r));
   vec2 o = at.xy - e.xy; float corner = smoothstep(.007, .0135, abs(o.x)); float vein = smoothstep(.70, .95, noise(vec2(o.x * 900. + 3. * noise(o * 700.), o.y * 2600.))) * corner;
-  vec3 white = mix(vec3(.47, .45, .43), vec3(.44, .27, .23), corner * .55 + vein * .28), base = mix(color, white, smoothstep(.96 - px, 1.07 + px, r));
+  vec3 white = mix(vec3(.33, .31, .295), vec3(.33, .20, .17), corner * .55 + vein * .28), base = mix(color, white, smoothstep(.96 - px, 1.07 + px, r));
   float lid = smoothstep(.0078, .0022, o.y) * smoothstep(-.0095, -.0035, o.y);   // The lids and lashes shade the ball.
   return Look(base * mix(.38, 1., lid), N, .09, .04 * mix(.3, 1., lid), 0., 0., EYE);
 }

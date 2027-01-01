@@ -193,6 +193,7 @@ impl Library {
                     body.hidden[i] &= !short;
                 }
             }
+            grow_lashes(&mut body, sex == "f");
             if sex == "f" {
                 plain_layer(&mut body);
             }
@@ -1004,6 +1005,88 @@ fn untangle(name: &str, at: &mut [f32], sewn: &[Vec3], tris: &[u32], bones: &[[u
         }
     }
     even(at, 3, tris, &much, if name == "midi" { 80 } else { 4 });
+}
+/// Lashes along the edges of the lids, in place of the few in the model, which stood off the skin. The edge is where
+/// the eye stops being what is seen first from the front.
+fn grow_lashes(b: &mut Body, woman: bool) {
+    let h = &mut b.face;
+    let mut dice = 7u32;
+    let mut any = || {
+        dice ^= dice << 13;
+        dice ^= dice >> 17;
+        dice ^= dice << 5;
+        dice as f32 / u32::MAX as f32
+    };
+    let mut new: Vec<f32> = vec![];
+    for e in b.eyes {
+        let near: Vec<([Vec3; 3], bool)> = b
+            .tris
+            .chunks_exact(3)
+            .map(|t| (t, [0, 1, 2].map(|k| Vec3::from_slice(&b.at[t[k] as usize * 4..]))))
+            .filter(|(_, p)| p.iter().any(|p| (p.x - e[0]).abs() < 0.026 && (p.y - e[1]).abs() < 0.022 && p.z < e[2] + 0.004))
+            .map(|(t, p)| (p, b.color[t[0] as usize] >> 24 == 0))
+            .collect();
+        // The first thing seen from the front at a place: how deep it is, and whether it is skin.
+        let first = |x: f32, y: f32| {
+            let mut best: Option<(f32, bool)> = None;
+            for (p, skin) in &near {
+                let (a, c, d) = (p[1].truncate() - p[0].truncate(), p[2].truncate() - p[0].truncate(), glam::vec2(x, y) - p[0].truncate());
+                let k = a.perp_dot(c);
+                let (u, v) = (d.perp_dot(c) / k, a.perp_dot(d) / k);
+                if k.abs() > 1e-12 && u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                    let z = p[0].z + u * (p[1].z - p[0].z) + v * (p[2].z - p[0].z);
+                    if best.is_none_or(|b| z < b.0) {
+                        best = Some((z, *skin));
+                    }
+                }
+            }
+            best
+        };
+        for up in [1.0f32, -1.0] {
+            let mut rim: Vec<Vec3> = vec![];
+            for i in 0..61 {
+                let x = e[0] + (i as f32 / 60.0 - 0.5) * 0.040;
+                let eye = (0..30).map(|k| e[1] + up * (k as f32 * 0.0005 - 0.005)).filter(|y| first(x, *y).is_some_and(|f| !f.1)).last();
+                if let Some(mut y) = eye {
+                    for _ in 0..12 {
+                        if first(x, y).is_some_and(|f| f.1) {
+                            break;
+                        }
+                        y += up * 0.0001;
+                    }
+                    if let Some((z, _)) = first(x, y) {
+                        rim.push(vec3(x, y, z));
+                    }
+                }
+            }
+            if rim.len() < 8 {
+                continue;
+            }
+            for _ in 0..3 {
+                let was = rim.clone();
+                (1..rim.len() - 1).for_each(|i| rim[i] = (was[i - 1] + was[i] * 2.0 + was[i + 1]) / 4.0);
+            }
+            let n = if up > 0.0 { 110 } else { 60 };
+            let (from, to) = (rim[0].x, rim[rim.len() - 1].x);
+            for i in 0..n {
+                let f = ((i as f32 + any()) / n as f32).clamp(0.0, 0.999) * (rim.len() - 1) as f32;
+                let root = rim[f as usize].lerp(rim[f as usize + 1], f.fract());
+                let side = (root.x - (from + to) * 0.5) / ((to - from) * 0.5); // From -1 to 1 across the eye.
+                let outer = side * e[0].signum();
+                let long = (if up > 0.0 { 0.0070 } else { 0.0036 }) * if woman { 1.15 } else { 0.9 } * (0.75 + 0.3 * outer) * (1.0 - 0.45 * side.abs().powi(6)) * (0.75 + 0.4 * any());
+                let fan = side * 0.55 + (any() - 0.5) * 0.25;
+                for k in 0..h.points {
+                    let t = k as f32 / (h.points - 1) as f32;
+                    let rise = if up > 0.0 { -0.12 * t + 0.72 * t * t } else { -0.55 * t + 0.12 * t * t };
+                    new.extend((root + vec3(fan * t, rise, -0.80 * t - 0.02) * long).to_array());
+                }
+            }
+        }
+    }
+    h.at.truncate(b.brows * h.points * 3);
+    h.at.extend(new);
+    h.guides = h.at.len() / 3 / h.points;
+    h.bury.resize(h.at.len() / 3, 0.0);
 }
 /// Her base layer is the fitted tank, see `Character::worn`, and plain shorts, which are drawn on the body, see
 /// `layer_edge` in common.glsl. What they cover is as smooth as fitted cloth would be.
