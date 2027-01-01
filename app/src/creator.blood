@@ -79,6 +79,16 @@ pub fn load_thumbs(mut g: app.gpu.Gpu, assets: str) -> Option<Thumbs> needs { ap
     .Some(Thumbs { tex: t.tex, names, across: ACROSS })
 }
 
+/// From how far the whole figure is seen: the tallest one stays below the name.
+const WHOLE: f32 = 5.75
+/// The height the camera looks at, for a character of a height of `tall` times the usual one. The whole figure and
+/// the feet are seen from a camera that stays, so that a taller person grows upwards from the floor. Closer views
+/// of the upper body follow it up and down.
+pub fn looked_at(height: f32, tall: f32) -> f32 { height * (1.0 + (tall - 1.0) * app.shape.smooth(0.9, 1.2, height)) }
+priv fn framing(view: str) -> [f32; 2] {
+    let f = app.shots.framing(view)
+    if view == "full" { [f[0], WHOLE] } else { f }
+}
 pub struct Creator {
     pub c: app.character.Character
     /// The ready made characters.
@@ -120,7 +130,7 @@ priv fn Page.title(mut p: Page, mut ui: app.ui.Ui, s: str) {
 priv struct Picked { chosen: Option<u64> = .None, gone: Option<u64> = .None }
 
 pub fn Creator.new(move c: app.character.Character, move presets: Vec<app.character.Character>, seed: u32) -> Creator {
-    let frame = app.shots.framing("full")
+    let frame = framing("full")
     Creator { c: move c, presets: move presets, height: frame[0], dist: frame[1] * 1.5, goal: frame, luck: seed | 1u32 }
 }
 pub fn Creator.say(mut me: Creator, s: str) {
@@ -293,7 +303,7 @@ pub fn Creator.aim(mut me: Creator, ui: app.ui.Ui, dt: f32, pixels: [f32; 2], co
     me.touched += dt
     me.note_time -= dt
 }
-pub fn Creator.look_at(mut me: Creator, view: str) { me.goal = app.shots.framing(view) }
+pub fn Creator.look_at(mut me: Creator, view: str) { me.goal = framing(view) }
 pub fn Creator.go(mut me: Creator, tab: Tab) {
     me.tab = tab
     me.open = 0u64
@@ -904,4 +914,12 @@ test "the names of the pictures are read from their chunk" {
     }
     assert words_of(png, "names") == ["a", "bc"]
     assert words_of(png, "other").is_empty()
+}
+test "the camera follows a head up and down, and keeps the floor where it is" {
+    for view in ["full", "legs", "feet"] {
+        let at = framing(view)[0]
+        assert looked_at(at, 0.92) == at && looked_at(at, 1.08) == at
+    }
+    let face = framing("face")[0]
+    assert std.f32.abs(looked_at(face, 1.08) - face * 1.08) < 0.001 && std.f32.abs(looked_at(face, 0.92) - face * 0.92) < 0.001
 }

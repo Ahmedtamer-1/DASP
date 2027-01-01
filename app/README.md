@@ -79,6 +79,8 @@ blood check app
 blood test app
 ```
 
+One test puts clothes on the card, so the tests need a Vulkan device too; one in software will do.
+
 `gait.blood` walks and jogs both bodies in the course and holds the measurements within limits: planted feet slide less than 0.5 mm; the feet run 4 to 12 cm apart; the hips turn 6 to 10 degrees towards the leading leg and the free hip drops 2.5 to 6 degrees; chest, head and gaze stay nearly still; the chest and then the arms trail the hips; and the character keeps its place on the screen. A second test runs, strafes, backs, sprints and stops, and checks that the chest and head still face ahead.
 
 ## Speed

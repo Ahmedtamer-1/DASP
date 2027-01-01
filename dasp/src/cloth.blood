@@ -1774,6 +1774,38 @@ pub fn Cloth.settle_onto(mut c: Cloth, skin: Skin) {
     c.homing = false
 }
 
+/// Goes on as `old` is going, which is the same sheet sewn to other measures: every particle where that one's
+/// is, shifted by `moved`, as fast, and lying on the same part of the skin. Nothing starts to fall anew. False when
+/// the two do not have the same particles.
+pub fn Cloth.carry_on(mut c: Cloth, old: Cloth, moved: Vec<math.Vec3>) -> bool {
+    let n = c.pos.len()
+    if old.pos.len() != n || moved.len() != n {
+        return false
+    }
+    for i in 0u64..n {
+        let to = old.pos[i].add(moved[i])
+        if !to.is_finite() {
+            return false
+        }
+    }
+    for i in 0u64..n {
+        c.pos[i] = old.pos[i].add(moved[i])
+        c.prev[i] = old.prev[i].add(moved[i])
+        c.vel[i] = old.vel[i]
+        c.air[i] = old.air[i]
+        c.normals[i] = old.normals[i]
+    }
+    for k in 0u64..c.pins.len() {
+        let at = c.pos[c.pins[k].particle.to_u64()]
+        c.pins[k].from = at
+        c.pins[k].to = at
+    }
+    c.under = old.under.clone()
+    c.ride = old.ride.clone()
+    c.time = old.time
+    true
+}
+
 /// Puts every particle at the given point, at rest, and moves the pins along. Threads keep their own
 /// length, so a drape recorded from an earlier simulation can be worn at once instead of settling again.
 pub fn Cloth.place(mut c: Cloth, points: Vec<math.Vec3>) {

@@ -240,6 +240,16 @@ pub fn Walker.resize(mut w: Walker, scale: f32, sole: f32) {
     }
 }
 
+/// Changes proportions, size, and soles while it moves. See `Animator.reshape` and `Walker.new`.
+pub fn Walker.reshape(mut w: Walker, joints: [f32], soles: [f32], scale: f32, sole: f32) {
+    let size = std.f32.clamp(scale, 0.5, 2.0)
+    w.rig.joints = read_points(joints)
+    w.rig.soles = read_points(soles)
+    for i in 0u64..w.body.len() {
+        w.body[i].reshape(w.rig.joints, w.rig.soles, size, sole)
+    }
+}
+
 /// Walks on the spot for a display frame, looking along `look`. The layout is that of `put_pose`.
 pub fn Walker.pose(mut w: Walker, dt: f32, speed: f32, look: math.Vec3, mut out: [f32]) -> u64 {
     w.update(speed, look, dt)

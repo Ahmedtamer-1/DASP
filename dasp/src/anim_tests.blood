@@ -231,3 +231,20 @@ test "a heel that brushes the floor does not count as a step" {
     assert t.len() == 4u64
     assert c.down[8u64 * 4u64] && c.down[24u64 * 4u64 + 2u64]
 }
+
+test "someone at ease stands on nearly straight legs, with the feet below the hips" {
+    let set = world([])
+    let a = stand()
+    let m = dasp.loco.Mover.new(math.Vec3.ZERO, dasp.loco.MoveConfig {})
+    for _ in 0u32..6u32 {
+        let _ = worst_slide(mut a, mut m, set, dasp.InputState {}, 90u32)
+        for s in 0u64..2u64 {
+            let hip = a.joint(LEGS[s])
+            let knee = a.joint(LEGS[s] + 1u64)
+            let ankle = a.joint(LEGS[s] + 2u64)
+            let (thigh, shin) = (knee.sub(hip).normalize_or_zero(), ankle.sub(knee).normalize_or_zero())
+            assert thigh.dot(shin) > 0.94
+            assert std.f32.abs(ankle.z - hip.z) < 0.05
+        }
+    }
+}

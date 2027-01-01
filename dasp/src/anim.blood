@@ -249,6 +249,25 @@ pub fn Animator.new(move rig: Rig, scale: f32, sole: f32) -> Option<Animator> {
     .Some(Animator { rig, scale, sole, middle, touches, feet: [Foot {}, Foot {}], hands: [Hand {}, Hand {}] })
 }
 
+/// Gives a living body other proportions, size, and soles, without starting it anew: it goes on breathing or
+/// walking where it was. `joints` and `soles` are as in `Rig`.
+pub fn Animator.reshape(mut a: Animator, joints: Vec<math.Vec3>, soles: Vec<math.Vec3>, scale: f32, sole: f32) {
+    if joints.len() != a.rig.joints.len() || soles.len() != a.rig.soles.len() || !(scale > 0.1) {
+        return
+    }
+    // Feet that stand on something are remembered in the world. They move in or out with the body, or its legs
+    // would be left spread, or crossed.
+    let grown = scale / a.scale
+    let root = a.now.root.at
+    for side in 0u64..a.feet.len() {
+        a.feet[side].at = root.add(a.feet[side].at.sub(root).scale(grown))
+    }
+    a.rig.joints = joints.clone()
+    a.rig.soles = soles.clone()
+    a.scale = scale
+    a.sole = sole
+}
+
 // --- Small helpers ---------------------------------------------------------------------------------
 
 priv fn v3(x: f32, y: f32, z: f32) -> math.Vec3 {
@@ -942,14 +961,45 @@ priv fn feel(mut a: Animator, m: Motion, v: math.Vec3, dt: f32) {
     a.sway -= std.f32.floor(a.sway)
 }
 
+/// How far behind the hips the ankles are of someone at ease, and how much of a straight leg's length is used.
+priv const AT_EASE: f32 = 0.015
+priv const TALL: f32 = 0.9982
+/// The recorded stance is that of someone ready to jump: knees bent, feet behind the hips. At ease the legs are nearly
+/// straight and below the body. The feet keep their turn and the distance between them.
+priv fn stand_tall(r: Rig, mut p: Pose) {
+    let b = place(r, p)
+    let goals = [b.joint[LEGS[0] + 2u64], b.joint[LEGS[1] + 2u64]]
+    let rise: f32 = 9.0
+    for s in 0u64..2u64 {
+        let i = LEGS[s]
+        // A foot that is flat on the ground has its ankle where the resting body has it.
+        goals[s] = v3(goals[s].x, r.joints[i + 2u64].y, b.joint[i].z + AT_EASE)
+        let whole = (r.joints[i].distance(r.joints[i + 1u64]) + r.joints[i + 1u64].distance(r.joints[i + 2u64])) * TALL
+        let out = std.f32.hypot(b.joint[i].x - goals[s].x, AT_EASE)
+        rise = std.f32.min(rise, goals[s].y + std.f32.sqrt(std.f32.max(whole * whole - out * out, 0.0)) - b.joint[i].y)
+    }
+    p.hips.y += rise
+    let up = v3(0.0, rise, 0.0)
+    for s in 0u64..2u64 {
+        let i = LEGS[s]
+        for k in 0u64..4u64 {
+            b.joint[i + k] = b.joint[i + k].add(up)
+        }
+        reach(mut b, r, i, goals[s], b.turn[i + 2u64])
+        for k in 0u64..3u64 {
+            p.rot[i + k] = b.turn[PARENT[i + k]].conjugate().mul(b.turn[i + k])
+        }
+    }
+}
 /// Blends the clips and the unrecorded moves for this step.
 priv fn choose(a: Animator, m: Motion, v: math.Vec3) -> Pose {
     let p = sample(a.rig.idle, 0.0)
+    stand_tall(a.rig, mut p)
     // Standing: weight shifts slowly from one leg to the other.
     let rest = 1.0 - a.moving
     let turn = std.f32.TAU
     let shift = std.f32.sin(a.sway * turn)
-    p.hips = p.hips.add(v3(shift * 0.022, -0.012 - 0.006 * shift * shift, 0.0))
+    p.hips = p.hips.add(v3(shift * 0.022, -0.001 - 0.003 * shift * shift, 0.0))
     p.rot[HIPS] = rz(shift * 0.030).mul(p.rot[HIPS])
     p.rot[SPINE] = rz(-shift * 0.036).mul(p.rot[SPINE])
     blend(mut p, stride_pose(a, ramp(4.3, 7.0, a.pace) * a.running), a.moving)

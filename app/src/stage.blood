@@ -46,6 +46,8 @@ pub struct Stage {
     priv still: f32 = 0.0
     priv photo: bool = false
     priv was_sync: bool
+    /// This frame of a script is not looked at, so it is not drawn.
+    priv unseen: bool = false
     /// Someone reads files ahead, so a frame does not wait for them.
     priv reads_ahead: bool = false
     priv error: str = ""
@@ -128,7 +130,8 @@ priv fn Stage.dress(mut s: Stage, c: app.character.Character) needs { app.gpu.Ca
 /// Lets the shown character follow the edited one.
 priv fn Stage.follow(mut s: Stage, dt: f32) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { app.pack.Trouble } {
     let c = s.creator.c.clone()
-    let settle = s.hero[0].settle(dt)
+    // Clothes are hung anew once the dial is let go, not while it rests under the pointer.
+    let settle = s.hero[0].settle(dt) && s.ui.held == 0u64
     if c == s.hero[0].c && !settle {
         return
     }
@@ -315,7 +318,9 @@ pub fn Stage.frame(mut s: Stage, state: app.input.State, pad: app.input.Pad, pas
     }
     s.ui.end()
     s.r.atlas = s.ui.sheet(mut s.r.gpu)
-    s.draw(view, unit, pw, ph)
+    if !s.unseen {
+        s.draw(view, unit, pw, ph)
+    }
     if !s.store.set.sound {
         s.sounds.clear()
     }
@@ -348,7 +353,7 @@ priv fn Stage.studio(mut s: Stage, dt: f32, aspect: f32, moved: [f32; 2], light:
     let dist = s.creator.dist
     let yaw = s.creator.yaw
     let pitch = s.creator.pitch
-    let cam = app.shots.camera(height * tall, dist, yaw, pitch, aspect, side)
+    let cam = app.shots.camera(app.creator.looked_at(height, tall), dist, yaw, pitch, aspect, side)
     if !freeze {
         let speed = app.creator.PACES[s.creator.pace]
         // Standing, the eyes stay on the camera.
@@ -585,7 +590,8 @@ const TICK: f32 = 0.016666668
 /// Runs the script in the file of `--script` at 60 frames a second, without a window:
 /// dasp --script steps.txt [--size 1440x860] [--scale 1] [--rays off]
 /// Each line is a frame and what happens at it, as in `30 click 100 200`; `90 shot out.png` writes a picture. The run
-/// ends after the last line. Saved characters and settings are where `DASP_HOME` says.
+/// ends after the last line. Only a frame with a picture is drawn, and the two before it.
+/// Saved characters and settings are where `DASP_HOME` says.
 pub fn check(assets: str, g: app.shots.Given) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { app.pack.Trouble, app.gpu.Trouble } {
     let file = g.get("--script") ?? ""
     let script = steps_of(std.text.from_utf8_lossy(app.pack.read_file(file)?))?
@@ -614,6 +620,12 @@ pub fn check(assets: str, g: app.shots.Given) needs { app.gpu.Card, std.Unsafe, 
                     s.act(mut state, step.what)
                 }
             }
+        }
+        // Drawing is most of the work, so only frames near a picture are drawn: the two before it have what the
+        // picture is blended with.
+        s.unseen = true
+        for step in script {
+            s.unseen = s.unseen && !(step.what.starts_with("shot ") && step.at >= frame && step.at <= frame + 2u64)
         }
         s.frame(state, app.input.Pad {}, TICK)?
         for name in shots {
