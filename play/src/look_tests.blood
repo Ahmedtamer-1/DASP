@@ -136,3 +136,14 @@ test "stiffer fabrics droop less" {
     let (_, limp) = poise(.Crepe)
     assert(solid > 0.05 && limp == 0.0)
 }
+
+test "a tucked top holds its hem but not its cuffs" {
+    let l = Look.new(tube(0.12, 0.07, 0.1, -0.85, 16u32, 24u32), [], on_thigh(400u64), 0.02)?
+    let sleeve = tube(0.3, 0.06, 0.5, 0.0, 16u32, 12u32)
+    let loose: Vec<bool> = Vec.filled(208u64, false)
+    let on_hand: Vec<Bind> = Vec.filled(208u64, Bind { bone: [9u64, 0u64, 0u64, 0u64], share: [1.0, 0.0, 0.0, 0.0] })
+    l.wear(sleeve, loose, [], .Jersey, true, true, on_hand)?
+    l.wear(sleeve, loose, [], .Jersey, true, true, on_thigh(208u64))?
+    assert l.pieces[0u64].held.is_empty()
+    assert !l.pieces[1u64].held.is_empty()
+}

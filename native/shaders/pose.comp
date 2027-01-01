@@ -1,0 +1,14 @@
+#version 460
+// Moves every point with its bones, or takes what the simulation made of it, and remembers where it was.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+void main() {
+  uint i = gl_GlobalInvocationID.x; if (i >= P.a) return;
+  Rests rest = Rests(P.p); Lives live = Lives(P.q); Rest r = rest.v[i]; Live o;
+  if (P.b == 2) { o = Lives(P.r).v[i]; }
+  else { mat3x4 m = bones_of(r, false); o.pos = through(m, vec4(r.shaped, 1.)); o.nrm = through(m, vec4(r.nrm, 0.)); o.strain = o.damage = 0.; }
+  o.pos -= normalize(o.nrm + 1e-6) * P.v.x * smoothstep(-.06, .04, r.at.y);   // A waistband under a loose top.
+  if (P.v.y > -8. && r.info.w < .3) o.pos -= normalize(o.nrm + 1e-6) * .035 * (1. - smoothstep(P.v.y - .01, P.v.y + .07, r.at.y));   // A tucked hem stays inside.
+  o.pos = (F.model * vec4(o.pos, 1.)).xyz; o.nrm = normalize(mat3(F.model) * o.nrm + 1e-9); live.v[i] = o;
+}

@@ -1,0 +1,37 @@
+#version 460
+// Draws the relief of skin once, when the program starts. Each layer is a tile: x height, yz slope, w squared slope.
+// 0 cheeks and nose: pores in a net of fine lines. 1 body: small cells between crossing lines. 2 lips. 3 thin skin that folds.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) writeonly uniform image2DArray layers[];
+const float SIDE = 1024.;
+vec2 rnd(ivec2 c, int n, float s) { c = ((c % n) + n) % n; return hash3(vec3(vec2(c), s)).xy; }
+// Nearest and second nearest of `n` by `n` strewn points that repeat.
+vec4 cells(vec2 p, int n, float s, vec2 squash) {
+  p *= float(n); ivec2 b = ivec2(floor(p)); float a = 9., e = 9.; vec2 who = vec2(0);
+  for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { ivec2 c = b + ivec2(x, y); vec2 h = rnd(c, n, s), d = (vec2(c) + .1 + .8 * h - p) * squash; float l = length(d); if (l < a) { e = a; a = l; who = rnd(c, n, s + 9.); } else e = min(e, l); }
+  return vec4(a, e, who);
+}
+float tiled(vec2 p, int n, float s) { p *= float(n); ivec2 i = ivec2(floor(p)); vec2 f = fract(p); f = f*f*(3.-2.*f); return mix(mix(rnd(i, n, s).x, rnd(i+ivec2(1,0), n, s).x, f.x), mix(rnd(i+ivec2(0,1), n, s).x, rnd(i+ivec2(1,1), n, s).x, f.x), f.y); }
+float line(vec4 c, float w) { return 1. - smoothstep(0., w, c.y - c.x); }
+float height(vec2 p, int layer) {
+  vec2 warp = vec2(tiled(p, 9, 1.), tiled(p, 9, 2.)) - .5; p += warp * .018; float rough = tiled(p, 160, 3.) * .6 + tiled(p, 420, 4.) * .4;
+  if (layer == 0) { // 24 mm wide. Pores about a millimetre apart, of very different size.
+    vec4 pore = cells(p, 30, 5., vec2(1., 1.)), net = cells(p, 58, 6., vec2(1.)), fine = cells(p, 120, 7., vec2(1.)); float big = mix(.10, .34, pore.z * pore.z), deep = mix(.35, 1., pore.w);
+    return -deep * (1. - smoothstep(big * .15, big, pore.x)) + .22 * smoothstep(big * 2.2, big, pore.x) * smoothstep(big * .7, big, pore.x) - .24 * line(net, .22) - .10 * line(fine, .25) + .22 * rough;
+  }
+  if (layer == 1) { // Lines in two main directions cut the skin into small rhombs; a pore sits where they cross.
+    vec4 wide = cells(p, 34, 11., vec2(1., 1.)), fine = cells(p, 76, 12., vec2(1.)); float a = abs(fract((p.x + p.y) * 26. + 1.2 * tiled(p, 24, 13.)) - .5) * 2., b = abs(fract((p.x - p.y) * 26. + 1.2 * tiled(p, 24, 14.)) - .5) * 2.;
+    return -.55 * line(wide, .26) - .30 * line(fine, .28) - .28 * smoothstep(.76, 1., a) - .28 * smoothstep(.78, 1., b) + .25 * rough;
+  }
+  if (layer == 2) { // Lips: upright folds that fork, with finer ones between.
+    vec4 f = cells(p, 26, 21., vec2(1., .16)), g = cells(p, 64, 22., vec2(1., .22)); return -.95 * line(f, .42) * (.6 + .4 * tiled(p, 12, 23.)) - .38 * line(g, .4) + .16 * rough;
+  }
+  vec4 f = cells(p, 30, 31., vec2(.20, 1.)), g = cells(p, 80, 32., vec2(.5, 1.)); return -.6 * line(f, .35) - .30 * line(g, .3) + .25 * rough;
+}
+void main() {
+  ivec3 at = ivec3(gl_GlobalInvocationID); vec2 p = (vec2(at.xy) + .5) / SIDE; float e = 1. / SIDE;
+  float h = height(p, at.z); vec2 s = vec2(height(p + vec2(e, 0), at.z) - height(p - vec2(e, 0), at.z), height(p + vec2(0, e), at.z) - height(p - vec2(0, e), at.z)) / (2. * e);
+  imageStore(layers[P.a], at, vec4(h, s, min(dot(s, s), 6e4)));
+}

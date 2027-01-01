@@ -4,7 +4,7 @@
 
 **Pure-Blood 3D Game Engine — Zero FFI, PBR, Soft Shadows, Reflections, Bloom, Studio HUD & Multi-Format Export**
 
-[Character creator](#character-creator) · [Features](#features) · [Gallery](#gallery) · [Architecture](#architecture) · [Quickstart](#quickstart) · [CLI & Exports](#cli-flags) · [Roadmap](#roadmap)
+[The app](#the-app) · [Features](#features) · [Gallery](#gallery) · [Architecture](#architecture) · [Quickstart](#quickstart) · [CLI & Exports](#cli-flags) · [Roadmap](#roadmap)
 
 <br>
 
@@ -13,6 +13,28 @@
 </div>
 
 DASP is a general-purpose 3D game engine written in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`). Its core engine package (`dasp`) has `caps: []` and zero FFI — covering an ECS scene graph, procedural geometry + Wavefront `.obj` loading, fixed-timestep physics, atmospheric sky/IBL lighting, 3×3 PCF soft shadows, analytic scene/mirror reflections, separable HDR bloom, an in-engine Studio HUD, a multi-format asset/HTML5 export suite, and a `gpu.Gpu` render-pass backend.
+
+---
+
+## The app
+
+![The character creator](docs/assets/app_creator.jpg)
+
+`native/` is the character creator and the game as one native program for Windows and Linux, drawn with Vulkan. It has three kinds of light, fast, ray traced, and path traced, and needs no browser.
+
+```sh
+python3 native/build.py && native/target/release/dasp
+python3 native/build.py --windows --package   # out/DASP-windows/DASP.exe
+```
+
+<table>
+  <tr>
+    <td align="center" width="46%"><img src="docs/assets/app_path.jpg" alt="A character in path traced light" width="100%"><br><sub>Path traced</sub></td>
+    <td align="center" width="54%"><img src="docs/assets/app_skin.jpg" alt="Skin with pores, freckles, and fine hairs" width="100%"><br><sub>Pores, relief, freckles, and fine hairs</sub></td>
+  </tr>
+</table>
+
+Body and face have dials, every garment comes off and combines with any other, and a plain base layer always stays. More in [`native/README.md`](native/README.md).
 
 ---
 
@@ -75,7 +97,7 @@ This builds what is missing (with [Blood](#quickstart)), serves it on this compu
 | `V` | Change character |
 | `L` | Lens flare on or off |
 
-### Character creator
+### Character creator in the browser
 
 ![Eight characters made in the creator, from baggy jeans to a suit](docs/assets/creator_cast.jpg)
 
@@ -86,7 +108,7 @@ This builds what is missing (with [Blood](#quickstart)), serves it on this compu
   </tr>
 </table>
 
-Open it from the game's menu or with `python3 play/web/start.py creator`. Pick a body, skin tone, height, and hair, then dress the character:
+This is the older, lighter version of the app's creator. Open it from the game's menu or with `python3 play/web/start.py creator`. Pick a body, skin tone, height, and hair, then dress the character:
 
 | | Styles |
 | --- | --- |
