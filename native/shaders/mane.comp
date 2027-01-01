@@ -6,6 +6,6 @@
 layout(local_size_x = 64) in;
 void main() {
   uint i = gl_GlobalInvocationID.x, per = P.d * 4u; if (uint64_t(i) >= P.q) return; Style s = Style(int(P.a), int(P.b), int(P.c), P.v.x, P.v.y, P.v.z, P.v.w, P.w.x, P.w.y); Lives o = Lives(P.p); Points guides = F.guides;
-  int strand = int(i / per), k = int(i % per), row = k / 4; Strand h = grow(guides, s, strand, float(row) / float(P.d - 1u), false); vec3 a = normalize(cross(h.along, h.away) + 1e-6), b = normalize(cross(h.along, a)); float w = s.thick * mix(1., .5, float(row) / float(P.d - 1u));
+  int strand = int(i / per), k = int(i % per), row = k / 4; Strand h = grow(guides, s, strand, float(row) / float(P.d - 1u), false, false); vec3 a = normalize(cross(h.along, h.away) + 1e-6), b = normalize(cross(h.along, a)); float w = s.thick * mix(1., .5, float(row) / float(P.d - 1u));
   Live l; l.pos = h.at + ((k & 2) == 0 ? a : b) * ((k & 1) == 0 ? -w : w); l.nrm = h.away; l.strain = h.buried; l.damage = 0.; o.v[i] = l;
 }

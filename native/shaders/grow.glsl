@@ -1,11 +1,13 @@
 // Grows one strand from a guide hair, at one moment. Used for drawing and for the structure rays meet.
 struct Style { int points, first, count; float thick, spread, tip, frizz, loose, ragged; };
 struct Strand { vec3 at, along, away; float buried, chest; };
-Strand grow(Points guides, Style s, int which, float t01, bool was) {
+/* A point of a guide. Brows and lashes go along with the face. */
+vec4 guide(Points guides, int i, bool was, bool face) { vec4 p = guides.v[i]; if (face) { vec3 n = vec3(0.); mood_at(true, uint(i), was, p.xyz, n); } return p; }
+Strand grow(Points guides, Style s, int which, float t01, bool was, bool face) {
   int g = s.first + (which * 7919) % s.count, last = s.points - 1; vec3 r = any3(float(which) + .5), r2 = any3(float(which) + 5071.5);
   // No two strands end at the same height.
   float t = t01 * (1. - s.ragged * r2.y * r2.y), f = t * float(last); int k = min(int(f), last - 1), at = g * s.points; f -= float(k);
-  vec4 one = guides.v[at + k], two = guides.v[at + k + 1], here = mix(one, two, f); vec3 p = here.xyz, a = guides.v[at + max(k - 1, 0)].xyz, b = guides.v[at + min(k + 2, last)].xyz, along = normalize(mix(two.xyz - a, b - one.xyz, f) + 1e-7);
+  vec4 one = guide(guides, at + k, was, face), two = guide(guides, at + k + 1, was, face), here = mix(one, two, f); vec3 p = here.xyz, a = guide(guides, at + max(k - 1, 0), was, face).xyz, b = guide(guides, at + min(k + 2, last), was, face).xyz, along = normalize(mix(two.xyz - a, b - one.xyz, f) + 1e-7);
   // Neighbours of the guide: spread at the root, drawn together towards the tip, and never quite straight.
   vec3 off = r * 2. - 1.; off -= along * dot(off, along); p += off * s.spread * mix(1., s.tip, t) + s.frizz * t * t * vec3(sin(t * 17. + r.x * 40.), sin(t * 13. + r.y * 40.), sin(t * 15. + r.z * 40.));
   if (r2.z > .965) p += off * s.spread * 2.2 * t;   // A few fly away.

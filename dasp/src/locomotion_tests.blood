@@ -303,3 +303,22 @@ test "pushes dynamic bodies and reports hard landings" {
     assert e.landing_speed > 12.0
     assert std.f32.abs(fall.pose.squash - 1.0) < 0.2
 }
+
+test "strafing keeps facing the view and steps slower sideways and backward" {
+    let set = course([])
+    let paces: Vec<f32> = []
+    for (x, z) in [(0.0f32, 1.0f32), (1.0, 0.0), (0.0, -1.0)] {
+        let m = Mover.new(math.Vec3.ZERO, MoveConfig { strafe: true })
+        let _ = drive(mut m, set, dasp.InputState { move_x: x, move_z: z }, 120u32)
+        assert m.strafing
+        assert std.f32.abs(m.pose.yaw) < 0.001
+        paces.push(m.speed())
+    }
+    assert paces[0] > paces[1] + 0.3
+    assert paces[1] > paces[2] + 0.3
+    // Sprinting turns the body the way it runs.
+    let m = Mover.new(math.Vec3.ZERO, MoveConfig { strafe: true })
+    let _ = drive(mut m, set, dasp.InputState { move_x: 1.0, sprint: true }, 120u32)
+    assert !m.strafing
+    assert std.f32.abs(m.pose.yaw - std.f32.PI * 0.5) < 0.05
+}

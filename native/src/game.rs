@@ -1,7 +1,7 @@
 //! The course: what it is made of, what happened in a frame, and what is written over it.
 use crate::{
     character::Dial,
-    person::Hero,
+    person::{face::Feel, Hero},
     render::{still_mesh, Light, MeshData, Piece, View, THINGS},
     sim,
     sound::Sound,
@@ -14,6 +14,7 @@ const HEAD: usize = 32;
 pub const JUMP: u32 = 1;
 pub const SPRINT: u32 = 2;
 pub const CROUCH: u32 = 4;
+pub const WALK: u32 = 8;
 
 pub struct Course {
     sim: sim::Game,
@@ -99,6 +100,9 @@ impl Course {
         }
         let f: [f32; HEAD] = f[..HEAD].try_into().unwrap();
         if dt > 0.0 {
+            let bits = f[27] as u32;
+            h.feel = Feel { speed: f[22], air: f[23] == 1.0, slide: f[23] == 2.0, jumped: bits & (1 | 32) != 0, landed: if bits & 64 != 0 { f[28] } else { 0.0 }, joy: f[24] > self.orbs, shock: bits & 128 != 0 };
+            h.watch = Some(Vec3::new(f[29], f[30] * 0.3, f[31]));   // Mostly along the horizon.
             if let Some(p) = self.sim.pose() {
                 h.step(p, [0.0; 3]);
             }

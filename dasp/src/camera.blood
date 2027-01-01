@@ -59,19 +59,27 @@ pub struct ChaseCamera {
     pub height: f32 = 1.55
     pub look_sens: f32 = 0.0025
     pub fov_deg: f32 = 62.0
-    /// Extra field of view at `fast_speed` and above.
+    /// How far the camera stands to the right of the target's back, or to the left when negative.
+    pub shoulder: f32 = 0.0
+    /// Extra field of view and distance at `fast_speed` and above, growing from `calm_speed`.
     pub fov_kick: f32 = 16.0
+    pub back_off: f32 = 0.0
+    pub calm_speed: f32 = 6.0
     pub fast_speed: f32 = 16.0
     /// Seconds of target velocity the camera looks ahead.
     pub lead: f32 = 0.1
     /// Follow rates in 1/s. Vertical is softer so jumps read as movement on screen.
     pub follow: f32 = 16.0
     pub follow_up: f32 = 9.0
+    /// The vertical rate while the target stands on something.
+    pub follow_step: f32 = 16.0
     pub probe_radius: f32 = 0.25
 
     priv pivot: math.Vec3 = math.Vec3.ZERO
     priv started: bool = false
     priv boom: f32 = 0.0
+    priv aside: f32 = 0.0
+    priv pace: f32 = 0.0
     priv fov: f32 = 62.0
     priv dip: f32 = 0.0
     priv dip_speed: f32 = 0.0
@@ -344,25 +352,40 @@ pub fn ChaseCamera.update(mut c: ChaseCamera, target: ChaseTarget, set: dasp.col
         c.started = true
         c.pivot = want
         c.boom = c.distance
+        c.aside = c.shoulder
         c.fov = c.fov_deg
+    } else {
+        // Compensate for the target's own motion so following does not trail farther at speed.
+        c.pivot = c.pivot.add(level.scale(dt))
     }
-    // Compensate for the target's own motion so following does not trail farther at speed.
-    c.pivot = c.pivot.add(level.scale(dt))
     let gap = want.sub(c.pivot)
-    let up_rate = if target.grounded || std.f32.abs(gap.y) > 1.2 { c.follow } else { c.follow_up }
+    let up_rate = if target.grounded || std.f32.abs(gap.y) > 1.2 { c.follow_step } else { c.follow_up }
     let flat_ease = ease(c.follow, dt)
     c.pivot = c.pivot.add(math.Vec3.new(gap.x * flat_ease, gap.y * ease(up_rate, dt), gap.z * flat_ease))
 
     c.dip_speed += (-c.dip * 180.0 - c.dip_speed * 20.0) * dt
     c.dip += c.dip_speed * dt
-    let pace = std.f32.clamp((level.length() - 6.0) / std.f32.max(c.fast_speed - 6.0, 0.1), 0.0, 1.0)
+    let pace = std.f32.clamp((level.length() - c.calm_speed) / std.f32.max(c.fast_speed - c.calm_speed, 0.1), 0.0, 1.0)
     c.fov += (c.fov_deg + c.fov_kick * pace - c.fov) * ease(6.0, dt)
+    c.pace += (pace - c.pace) * ease(4.0, dt)
 
     let back = c.forward().neg()
-    let near = set.near(c.pivot, c.distance + c.probe_radius + 0.5, target.entity)
-    let open = match near.sphere_cast(c.pivot, c.probe_radius, back, c.distance) {
+    let distance = c.distance + c.back_off * c.pace
+    let near = set.near(c.pivot, distance + std.f32.abs(c.shoulder) + c.probe_radius + 0.5, target.entity)
+    // First out to the shoulder, then back from there.
+    let out = math.Vec3.new(std.f32.cos(c.yaw), 0.0, std.f32.sin(c.yaw)).scale(if c.shoulder < 0.0 { -1.0 } else { 1.0 })
+    let room = std.f32.abs(c.shoulder)
+    if room > 0.0 {
+        if near.sphere_cast(c.pivot, c.probe_radius, out, room) is .Some(hit) {
+            room = std.f32.max(hit.t, 0.0)
+        }
+    }
+    let beside = if c.shoulder < 0.0 { -room } else { room }
+    c.aside = if room < std.f32.abs(c.aside) { beside } else { c.aside + (beside - c.aside) * ease(5.0, dt) }
+    let from = c.pivot.add(out.scale(std.f32.abs(c.aside)))
+    let open = match near.sphere_cast(from, c.probe_radius, back, distance) {
         .Some(hit) => std.f32.max(hit.t, 0.4)
-        .None => c.distance
+        .None => distance
     }
     // Snap in when blocked, ease back out when clear.
     c.boom = if open < c.boom { open } else { c.boom + (open - c.boom) * ease(5.0, dt) }
@@ -370,7 +393,7 @@ pub fn ChaseCamera.update(mut c: ChaseCamera, target: ChaseTarget, set: dasp.col
 
 pub fn ChaseCamera.to_camera(c: ChaseCamera, aspect: f32, near: f32, far: f32) -> Camera {
     let fwd = c.forward()
-    let pivot = c.pivot.add(math.Vec3.new(0.0, c.dip, 0.0))
+    let pivot = c.pivot.add(math.Vec3.new(std.f32.cos(c.yaw) * c.aside, c.dip, std.f32.sin(c.yaw) * c.aside))
     let cam = Camera.perspective(pivot.sub(fwd.scale(c.boom)), pivot.add(fwd.scale(4.0)), c.fov, aspect, near, far)
     cam.up = math.Vec3.Y
     cam

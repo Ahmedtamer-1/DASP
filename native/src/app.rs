@@ -2,7 +2,7 @@
 use crate::{
     character::{presets, Character, Pick},
     creator::{settings, Asks, Creator, Thumbs, PACES},
-    game::{Course, CROUCH, JUMP, SPRINT},
+    game::{Course, CROUCH, JUMP, SPRINT, WALK},
     person::{Hero, Library, Wardrobe},
     render::{Light, Piece, Renderer, View},
     shots::{camera, floor, save},
@@ -61,6 +61,7 @@ struct Stage {
     moved: [f32; 2],
     turn: [f32; 2],
     keys: HashSet<KeyCode>,
+    walk: bool, // X changes between a jog and a walk.
     last: Instant,
     clicked: (Instant, [f32; 2]),
     time: f32,
@@ -98,7 +99,7 @@ impl Stage {
         }
         let (sound, was) = (Sound::new(store.set.sound), (store.set.sync, false));
         let now = Instant::now();
-        Ok(Stage { gpu, r, lib, wardrobe, hero, creator: Creator::new(c), store, ui: Ui::new(), thumbs, floors, course: None, sound, pads: gilrs::Gilrs::new().ok(), mode: Mode::Creator, panel: false, size: [s.width, s.height], dirty: false, input: Input::default(), moved: [0.0; 2], turn: [0.0; 2], keys: HashSet::new(), last: now, clicked: (now, [-99.0; 2]), time: 0.0, fps: 60.0, calm: 0.0, still: 0.0, photo: false, was, count: 0, error: String::new(), quit: false, seen: None })
+        Ok(Stage { gpu, r, lib, wardrobe, hero, creator: Creator::new(c), store, ui: Ui::new(), thumbs, floors, course: None, sound, pads: gilrs::Gilrs::new().ok(), mode: Mode::Creator, panel: false, size: [s.width, s.height], dirty: false, input: Input::default(), moved: [0.0; 2], turn: [0.0; 2], keys: HashSet::new(), walk: false, last: now, clicked: (now, [-99.0; 2]), time: 0.0, fps: 60.0, calm: 0.0, still: 0.0, photo: false, was, count: 0, error: String::new(), quit: false, seen: None })
     }
     /// Lets the shown character follow the edited one.
     fn follow(&mut self, dt: f32) {
@@ -155,7 +156,7 @@ impl Stage {
         let on = |a: KeyCode, b: KeyCode| self.keys.contains(&a) || self.keys.contains(&b);
         let n = |x: bool| x as u32 as f32;
         let mut go = [n(on(KeyD, ArrowRight)) - n(on(KeyA, ArrowLeft)), n(on(KeyW, ArrowUp)) - n(on(KeyS, ArrowDown))];
-        let mut b = n(self.keys.contains(&Space)) as u32 * JUMP | on(ShiftLeft, ShiftRight) as u32 * SPRINT | (on(ControlLeft, KeyC) as u32) * CROUCH;
+        let mut b = n(self.keys.contains(&Space)) as u32 * JUMP | on(ShiftLeft, ShiftRight) as u32 * SPRINT | (on(ControlLeft, KeyC) as u32) * CROUCH | self.walk as u32 * WALK;
         let mut look = std::mem::take(&mut self.turn);
         if let Some(p) = &mut self.pads {
             while p.next_event().is_some() {}
@@ -180,6 +181,13 @@ impl Stage {
             (Mode::Playing, KeyR) => {
                 if let Some(c) = &mut self.course {
                     c.restart(&mut self.hero);
+                }
+            }
+            (Mode::Playing, KeyX) => {
+                self.walk ^= true;
+                let s = if self.walk { "Walking" } else { "Jogging" };
+                if let Some(c) = &mut self.course {
+                    c.say(s, 0.9);
                 }
             }
             (Mode::Playing, KeyL) => {
@@ -282,6 +290,8 @@ impl Stage {
                 let d = c.dist;
                 let look = if speed > 0.0 { [0.0; 3] } else { [c.yaw.sin() * c.pitch.cos(), c.pitch.sin() + (c.height - 1.6) / d, c.yaw.cos() * c.pitch.cos()] };
                 let p = self.hero.rig.walk(dt, speed, look);
+                self.hero.feel = crate::person::face::Feel { speed, ..Default::default() };
+                self.hero.watch = (speed == 0.0).then(|| eye - vec3(0.0, 1.62 * tall, 0.0));
                 self.hero.step(p, [0.0; 3]);
                 self.still = 0.0;
             } else {
@@ -347,7 +357,7 @@ impl Stage {
             }
         }
         ui.fill(rect(0.0, ui.h - 44.0, ui.w, 44.0), 0.0, shade(0.0, 0.28));
-        ui.centered(ui.w * 0.5, ui.h - 22.0, 12.5, Weight::Medium, ink(0.75), "W A S D move    Space jump or climb    Shift sprint    Ctrl crouch or slide    R start over    L lens flare    F2 picture    Esc pause");
+        ui.centered(ui.w * 0.5, ui.h - 22.0, 12.5, Weight::Medium, ink(0.75), "W A S D move    Space jump or climb    Shift sprint    X walk or jog    Ctrl crouch or slide    R start over    L lens flare    F2 picture    Esc pause");
         if self.panel && settings(ui, &mut self.store, self.gpu.rays.is_some(), &self.gpu.name, self.fps, self.r.scale) {
             self.panel = false;
             self.store.write().ok();
@@ -529,6 +539,10 @@ fn act(s: &mut Stage, w: &Window, line: &str) {
         "r" => KeyCode::KeyR,
         "l" => KeyCode::KeyL,
         "c" => KeyCode::KeyC,
+        "a" => KeyCode::KeyA,
+        "s" => KeyCode::KeyS,
+        "d" => KeyCode::KeyD,
+        "x" => KeyCode::KeyX,
         _ => KeyCode::F2,
     };
     match p[0] {

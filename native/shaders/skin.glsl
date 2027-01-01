@@ -42,7 +42,7 @@ Look skin_look(vec3 base, vec4 mark, vec3 at, vec3 rn, vec3 N, mat3 turn, vec3 w
   float ends = 0.; vec4 e = specks(at * 1150.); float dots = (1. - smoothstep(.16, .34, e.x)) * near;
   float beard = F.stubble * smoothstep(-.036, -.056, f.y + .30 * max(f.x - .045, 0.)) * smoothstep(-.135, -.112, f.y) * smoothstep(.030, .0, at.z) * (1. - lip) * smoothstep(.0, .006, abs(f.y + .0585) + smoothstep(.028, .040, f.x) * .01);
   float shaved = smoothstep(.08, .75, mark.z) * step(F.scalp, 1.5) * step(.5, F.scalp); ends = max(beard, shaved);
-  base = mix(base, base * .62 + F.hairTint * .10, ends * .62); base = mix(base, F.hairTint * .7, ends * dots * .75); h += ends * dots * .00006;
+  base = mix(base, base * .62 + F.hairTint * .10, max(beard * .62, shaved * .95)); base = mix(base, F.hairTint * .7, ends * dots * .75); h += ends * dots * .00006;
   if (F.scalp > 1.5) base = mix(base, F.hairTint * .55 + base * .06, smoothstep(.25, 1.1, mark.z + .5 * (noise(at.xy * 1400.) - .5)) * .92);
   base = mix(base, F.hairTint * .5 + base * .30, mark.w * F.brow * .34);
   // The relief. Which kind lies where follows the anatomy: big pores beside the nose, none on the lids.
@@ -55,12 +55,13 @@ Look skin_look(vec3 base, vec4 mark, vec3 at, vec3 rn, vec3 N, mat3 turn, vec3 w
   carve(r, at, rn, .026, .00016, 3, F.pores * (lids * .8 + .30 * (1. - face) * clamp(joint, 0., 1.)));
   float cavity = clamp(-r.h * 5200., 0., 1.);
   // Lines of the years: across the forehead, beside the eyes, from nose to mouth, and round the neck.
-  if (F.age > 0.) { float w = .0011, wave = .002 * sin(f.x * 70.) + .0022 * (noise(at.xy * vec2(40., 90.)) - .5), l = 0.;
-    for (int i = 0; i < 4; i++) l += fold(f.y - .038 - float(i) * .0095 - wave * (1. + float(i) * .3), w) * smoothstep(.050, .022, f.x) * (.7 + .3 * hash(vec2(i, 3)));
-    for (int i = 0; i < 4; i++) { float a = float(i) * .42 - .55; vec2 q = f.xy - vec2(.052, -.001), d = vec2(cos(a), sin(a)); float s = dot(q, d); l += .75 * fold(dot(q, vec2(-d.y, d.x)) + .003 * sin(s * 150.) * s * 20., .0008) * smoothstep(.001, .005, s) * smoothstep(.022, .011, s); }
-    l += 1.5 * fold(f.x - .0175 - (-.036 - f.y) * .52, .0019) * smoothstep(-.032, -.039, f.y) * smoothstep(-.072, -.058, f.y); l += .5 * fold(f.x - .0055 - .2 * (f.y - .02), .0009) * smoothstep(.012, .018, f.y) * smoothstep(.036, .028, f.y);
-    l *= step(at.z, .0); for (int i = 0; i < 2; i++) l += .8 * fold(at.y - .575 - float(i) * .021 + .02 * f.x, .0012) * smoothstep(.06, .03, f.x) * step(at.z, .03);
-    h += l * .00055 * F.age; base *= 1. + l * .10 * F.age * vec3(.6, 1., 1.); cavity = max(cavity, clamp(-l, 0., 1.) * .5 * F.age); }
+  float brows = .55 * F.mood[8] + .45 * F.mood[6], frown = .9 * F.mood[7] + .25 * F.mood[6], smile = .55 * F.mood[9] + .30 * F.mood[14], narrow = .35 * F.mood[4] + .25 * F.mood[9];   // Expressions fold the skin as well.
+  if (F.age + max(max(brows, frown), max(smile, narrow)) > .01) { float w = .0011, wave = .002 * sin(f.x * 70.) + .0022 * (noise(at.xy * vec2(40., 90.)) - .5), l = 0.;
+    for (int i = 0; i < 4; i++) l += fold(f.y - .038 - float(i) * .0095 - wave * (1. + float(i) * .3), w) * smoothstep(.050, .022, f.x) * (.7 + .3 * hash(vec2(i, 3))) * (F.age + max(brows, 0.));
+    for (int i = 0; i < 4; i++) { float a = float(i) * .42 - .55; vec2 q = f.xy - vec2(.052, -.001), d = vec2(cos(a), sin(a)); float s = dot(q, d); l += .75 * fold(dot(q, vec2(-d.y, d.x)) + .003 * sin(s * 150.) * s * 20., .0008) * smoothstep(.001, .005, s) * smoothstep(.022, .011, s) * (F.age + max(narrow, 0.)); }
+    l += 1.5 * fold(f.x - .0175 - (-.036 - f.y) * .52, .0019) * smoothstep(-.032, -.039, f.y) * smoothstep(-.072, -.058, f.y) * (F.age + max(smile, 0.)); l += (.5 * F.age + max(frown, 0.)) * fold(f.x - .0055 - .2 * (f.y - .02), .0009) * smoothstep(.012, .018, f.y) * smoothstep(.036, .028, f.y);
+    l *= step(at.z, .0); for (int i = 0; i < 2; i++) l += .8 * F.age * fold(at.y - .575 - float(i) * .021 + .02 * f.x, .0012) * smoothstep(.06, .03, f.x) * step(at.z, .03);
+    h += l * .00055; base *= 1. + l * .10 * vec3(.6, 1., 1.); cavity = max(cavity, clamp(-l, 0., 1.) * .5); }
   h += (cloud(at * 300.) - .5) * .00006 * near + (cloud(at * 120.) - .5) * .00012 * (1. - lip) * F.pores;
   base *= 1. - vec3(.22, .30, .30) * cavity * mix(1., .5, lip);
   vec3 redder = base * vec3(1.02, .80, .78); base = mix(base, mix(redder, F.lipTint * (.55 + .9 * dot(base, vec3(.35, .45, .2))), step(0., F.lipTint.x) * .72), lip);
