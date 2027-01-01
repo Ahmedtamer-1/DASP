@@ -77,6 +77,9 @@ vec3 through(mat3x4 m, vec4 p) { return vec3(dot(m[0], p), dot(m[1], p), dot(m[2
 vec3 place(vec2 uv, float depth) { vec4 p = F.inv * vec4(uv.x * 2. - 1., 1. - uv.y * 2., depth, 1.); return p.xyz / p.w; }
 
 /* The plain fitted shorts that stay on when everything else is off. Negative inside, in metres to the edge. */
+const float UNDER_TOP = .285;   // Where the plain fitted top ends that she wears below any other.
+/* Whether a point of kind `kind` belongs to that top, whose points are marked as the layer. */
+bool under_top(float y, float kind, int hers) { return hers > 0 && kind > 2. && y > UNDER_TOP && y < .6; }
 float layer_edge(vec3 at, float arm, int hers) { return arm > .5 ? 1. : max(at.y - .125, (hers > 0 ? -.215 : -.168) - at.y); }
 
 // --- Surroundings ------------------------------------------------------------------------------------

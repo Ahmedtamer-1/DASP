@@ -16,7 +16,7 @@ void main() {
   vec3 N = normalize(n + vec3(0, 1e-6, 0)), V = normalize(F.eye - world); bool back = dot(N, V) < 0.; if (back) N = -N; vec3 G = N; Look l;
   if (m.mode == 0) {
     float kind = dye.a * 255.; vec3 base = dye.rgb * dye.rgb; vec4 e = F.eyes[home.x > 0. ? 1 : 0];
-    float edge = layer_edge(home, info.x, m.flags); if (edge < 0. && home.y < .62) kind = 4.;
+    float edge = layer_edge(home, info.x, m.flags); if (m.flags > 0 && home.y > .2 && home.y < .6) { bool on = under_top(home.y, kind, m.flags); kind = on ? 4. : min(kind, 1.); if (on) edge = UNDER_TOP - home.y; } else if (edge < 0. && home.y < .62) kind = 4.;
     if (kind > 1.5 && kind < 2.5 && distance(home, e.xyz) < e.w * 2.6) l = eye_look(home, N);
     else if (kind < 1.5 || kind < 2.5 && home.y < .7) l = skin_look(base, marks, home, normalize(homeN + 1e-6), N, turn, world);
     else if (kind < 3.5) { float deep = smoothstep(-.048, -.070, home.z - .6 * max(abs(home.x) - .008, 0.)); l = Look(base * .85 * mix(.15, 1., deep), N, mix(.7, .34, deep), .03 * deep * deep, 0., 0., FABRIC); }   // Deep in the mouth it is dark.
