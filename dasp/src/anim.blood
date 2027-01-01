@@ -3,7 +3,7 @@
 ///
 /// `Animator` follows a `Motion`, which `Motion.of` reads from a `dasp.loco.Mover`. Each step it
 /// blends the clips of its `Rig`, adds the moves nobody recorded (falling, sliding, crouching,
-/// climbing, wall running), and then solves the legs with inverse kinematics, so that a foot on the
+/// climbing), and then solves the legs with inverse kinematics, so that a foot on the
 /// ground keeps its place in the world on slopes, on stairs, and on moving platforms.
 ///
 /// The character stands on `y = FLOOR` of its own space and faces `-Z`. Its left is `-X`. Bind pose
@@ -64,7 +64,6 @@ pub enum Mode {
     Ground
     Air
     Slide
-    Wall
     Climb
 }
 
@@ -88,14 +87,13 @@ pub struct Motion {
     /// Progress of a climb and where it ends.
     pub climb: f32 = 0.0
     pub climb_to: math.Vec3 = math.Vec3.ZERO
-    pub wall: math.Vec3 = math.Vec3.ZERO
     /// Direction the eyes are drawn to, or zero for straight ahead.
     pub look: math.Vec3 = math.Vec3.ZERO
 }
 
 /// Reads the motion of a mover after its step.
 pub fn Motion.of(m: dasp.loco.Mover, look: math.Vec3) -> Motion {
-    let base = if m.state is .Air | .Dash { math.Vec3.ZERO } else { m.ground_velocity }
+    let base = if m.state is .Air { math.Vec3.ZERO } else { m.ground_velocity }
     let (climb, climb_to) = m.climb() ?? (0.0, math.Vec3.ZERO)
     Motion {
         feet: m.feet
@@ -104,18 +102,16 @@ pub fn Motion.of(m: dasp.loco.Mover, look: math.Vec3) -> Motion {
         carry: base
         mode: match m.state {
             .Ground => .Ground
-            .Air | .Dash => .Air
+            .Air => .Air
             .Slide => .Slide
-            .WallRun => .Wall
             .Mantle => .Climb
         }
         crouch: m.pose.crouch
-        jumped: m.events.jumped || m.events.wall_jumped
+        jumped: m.events.jumped
         landing: if m.events.landed { m.events.landing_speed } else { 0.0 }
         step_offset: m.pose.step_offset
         climb
         climb_to
-        wall: m.wall_normal
         look
     }
 }
@@ -193,7 +189,6 @@ pub struct Animator {
     priv pace: f32 = 0.0
     priv in_air: f32 = 0.0
     priv sliding: f32 = 0.0
-    priv on_wall: f32 = 0.0
     priv climbing: f32 = 0.0
     priv lean_side: Spring = Spring {}
     priv lean_ahead: Spring = Spring {}
@@ -691,7 +686,7 @@ priv fn grab_wall(mut a: Animator, side: u64, on: bool, at: math.Vec3, rate: f32
     a.hands[side] = h
 }
 
-/// Finds something for the hands: a ledge, a wall to run along, or one the body is about to hit.
+/// Finds something for the hands: a ledge, or a wall the body is about to hit.
 priv fn find_holds(mut a: Animator, b: Bones, near: dasp.col.ShapeSet, m: Motion, root: Root, dt: f32) {
     let ahead = ry(-root.yaw).mul_vec3(math.Vec3.NEG_Z)
     let right = ry(-root.yaw).mul_vec3(math.Vec3.X)
@@ -701,16 +696,6 @@ priv fn find_holds(mut a: Animator, b: Bones, near: dasp.col.ShapeSet, m: Motion
         for s in 0u64..2u64 {
             grab_wall(mut a, s, true, into_root(a, root, lip.add(right.scale(side_by_side[s] * a.scale)).add(v3(0.0, 0.03, 0.0))), 26.0, dt)
         }
-        return
-    }
-    if m.mode is .Wall {
-        let n = m.wall
-        let s = if n.dot(right) < 0.0 { 1u64 } else { 0u64 }
-        let shoulder = out_of_root(a, root, b.joint[ARMS[s]])
-        let hit = near.sphere_cast(shoulder, 0.02, n.neg(), 1.0)
-        let at = if hit is .Some(h) { h.point.add(n.scale(0.03)).add(ahead.scale(0.18)).add(v3(0.0, -0.05, 0.0)) } else { shoulder.sub(n.scale(0.4)) }
-        grab_wall(mut a, s, hit.is_some(), into_root(a, root, at), 12.0, dt)
-        grab_wall(mut a, 1u64 - s, false, math.Vec3.ZERO, 12.0, dt)
         return
     }
     // Hands come up in time for whatever the body runs into.
@@ -829,9 +814,6 @@ priv fn choose(a: Animator, m: Motion, v: math.Vec3) -> Pose {
     blend(mut p, go, a.moving)
 
     crouch_pose(mut p, m.crouch * (1.0 - a.sliding))
-    if a.on_wall > 0.001 {
-        p.hips = p.hips.add(v3(0.0, 0.02 * a.on_wall, 0.0))
-    }
     blend(mut p, air_pose(a, ramp(-2.2, 1.2, v.y)), a.in_air)
     blend(mut p, slide_pose(), a.sliding)
     blend(mut p, climb_pose(m.climb), a.climbing)
@@ -851,12 +833,8 @@ priv fn choose(a: Animator, m: Motion, v: math.Vec3) -> Pose {
     }
     p.hips = p.hips.add(v3(0.0, -a.dip.x, std.f32.max(a.dip.x, 0.0) * 0.30))
 
-    // The whole body tips over its feet: into a turn, against a stop, away from a wall.
-    let side = -a.lean_side.x
-    if a.on_wall > 0.001 {
-        side += -ry(m.yaw).mul_vec3(m.wall).x * 0.30 * a.on_wall
-    }
-    let tip = rz(side).mul(rx(-a.lean_ahead.x - a.stagger.x * 0.35))
+    // The whole body tips over its feet: into a turn, or against a stop.
+    let tip = rz(-a.lean_side.x).mul(rx(-a.lean_ahead.x - a.stagger.x * 0.35))
     let pivot = v3(0.0, FLOOR, a.rig.joints[0].z)
     let rel = a.rig.joints[0].add(p.hips).sub(pivot)
     p.hips = pivot.add(tip.mul_vec3(rel)).sub(a.rig.joints[0])
@@ -891,19 +869,17 @@ pub fn Animator.step(mut a: Animator, m: Motion, near: dasp.col.ShapeSet, dt: f3
         // Set off with the foot that is further behind.
         a.phase = if a.feet[0].off.z > a.feet[1].off.z { 0.62 } else { 0.12 }
     }
-    let stepping = grounded || m.mode is .Wall
-    a.moving = ease(a.moving, if stepping { ramp(0.12, 0.75, speed) } else { a.moving }, 11.0, dt)
-    a.running = ease(a.running, if m.mode is .Wall { 1.0 } else { ramp(1.9, 3.1, speed) * (1.0 - m.crouch) }, 9.0, dt)
+    a.moving = ease(a.moving, if grounded { ramp(0.12, 0.75, speed) } else { a.moving }, 11.0, dt)
+    a.running = ease(a.running, ramp(1.9, 3.1, speed) * (1.0 - m.crouch), 9.0, dt)
     let (length, stretch) = stride_length(a, std.f32.max(a.pace, 0.05), m.crouch)
     let advance = speed * dt / std.f32.max(length, 0.2)
-    a.phase += if stepping { advance } else { dt * 0.12 }
+    a.phase += if grounded { advance } else { dt * 0.12 }
     a.phase -= std.f32.floor(a.phase)
 
     let airborne = m.mode is .Air
     a.airtime = if airborne { a.airtime + dt } else { 0.0 }
     a.in_air = ease(a.in_air, if airborne { ramp(0.02, 0.12, a.airtime) } else { 0.0 }, if airborne { 11.0 } else { 15.0 }, dt)
     a.sliding = ease(a.sliding, if m.mode is .Slide { 1.0 } else { 0.0 }, if m.mode is .Slide { 11.0 } else { 7.0 }, dt)
-    a.on_wall = ease(a.on_wall, if m.mode is .Wall { 1.0 } else { 0.0 }, 9.0, dt)
     a.climbing = ease(a.climbing, if m.mode is .Climb { 1.0 } else { 0.0 }, if m.mode is .Climb { 16.0 } else { 9.0 }, dt)
     feel(mut a, m, v, dt)
 

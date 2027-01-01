@@ -105,7 +105,7 @@ priv fn pull_in(record: Vec<f32>) -> math.Vec3 {
     math.Vec3.new(record[264], record[265], record[266])
 }
 
-/// Air passing the body, capped so that falling and dashing do not turn clothes inside out.
+/// Air passing the body, capped so that falling does not turn clothes inside out.
 priv fn air_in(record: Vec<f32>, most: f32) -> math.Vec3 {
     let fast = std.f32.max(std.f32.hypot(record[267], record[269]) / most, 1.0)
     math.Vec3.new(record[267] / fast, std.f32.clamp(record[268], -1.2, 1.2), record[269] / fast)

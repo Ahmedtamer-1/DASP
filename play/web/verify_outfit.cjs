@@ -11,7 +11,7 @@ const fs = require('fs'), path = require('path'), assert = require('assert'), L 
   const torn = () => new Float32Array(w.memory.buffer, out, size)[3];
   const rig = new L.Rig(w, await L.Pack.open(Uint8Array.from(fs.readFileSync(path.join(__dirname, 'pack/rig_f.bin.gz'))).buffer));
   L.lend(w, ['worn_tights', 'worn_skirt'].map(x => L.shares(rig.skin(x))), (...a) => w.fit_bind(fit, ...a));
-  // `speed` runs on the spot; `wind` is air that comes on top of it, as when falling or dashing.
+  // `speed` runs on the spot; `wind` is air that comes on top of it, as when falling or in a storm.
   const run = (name, frames, speed, wind, dt = 1 / 60) => {
     let spent = 0, low = 9, high = -9, wide = 0;
     for (let i = 0; i < frames; i++) {
@@ -25,7 +25,7 @@ const fs = require('fs'), path = require('path'), assert = require('assert'), L 
     assert(high < .3 && low > -.45 && wide < .62, name + ': the skirt lost its shape');
   };
   run('stand', 60, 0, [0, 0, 0]); run('walk', 150, 1.5, [0, 0, 0]); run('run', 240, 3.9, [0, 0, 0]); run('sprint', 240, 7, [0, 0, 0]); run('fall', 90, 2, [0, 10, 0]);
-  run('jump', 60, 3.9, [0, -4, 0]); run('dash', 60, 7, [15, 0, 0]); run('stop', 120, 0, [0, 0, 0]); run('144 Hz', 400, 3.9, [0, 0, 0], 1 / 144); run('20 Hz', 60, 3.9, [0, 0, 0], .05);
+  run('jump', 60, 3.9, [0, -4, 0]); run('storm', 60, 7, [15, 0, 0]); run('stop', 120, 0, [0, 0, 0]); run('144 Hz', 400, 3.9, [0, 0, 0], 1 / 144); run('20 Hz', 60, 3.9, [0, 0, 0], .05);
   assert.equal(torn(), 0, 'running must not tear whole tights');
   assert(w.fit_rip(fit, 1, .010) > 0); run('scraped', 60, 3.9, [0, 0, 0]); assert(torn() > 0);
   assert(w.fit_rip(fit, 0, .018) > 0); run('fell', 60, 3.9, [0, 0, 0]);

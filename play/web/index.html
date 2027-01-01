@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>DASP playground</title>
-<meta name="claude:search" content="A small third-person 3D parkour game that runs in the browser. Run, slide, wall run, dash and climb across floating platforms at sunset while collecting glowing orbs against a timer. Flags, curtains and a red cape move as simulated cloth. Movement prototype, obstacle course, platformer.">
+<meta name="claude:search" content="A small third-person 3D parkour game that runs in the browser. Run, slide, jump and climb across floating platforms at sunset while collecting glowing orbs against a timer. Flags, curtains and a red cape move as simulated cloth. Movement prototype, obstacle course, platformer.">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;700&display=swap">
 <style>
@@ -45,14 +45,14 @@ button:focus-visible{outline:3px solid #fff;outline-offset:3px}
   <div id="speed"><i id="bar"></i></div>
 </div>
 <div id="stick"><i id="nub"></i></div>
-<div id="pads" hidden><b data-b="1" style="right:0;bottom:0">Jump</b><b data-b="4" style="left:0;bottom:8px">Slide</b><b data-b="8" style="right:6px;top:0">Dash</b></div>
+<div id="pads" hidden><b data-b="1" style="right:0;bottom:0">Jump</b><b data-b="4" style="left:0;bottom:8px">Slide</b></div>
 <div id="menu">
   <h1>DASP playground</h1>
-  <p id="lead">Follow the orbs north. Slide for speed, jump at walls to run along them, and climb any ledge you can reach.</p>
+  <p id="lead">Follow the orbs north. Slide for speed, take a run-up for long jumps, and climb any ledge you can reach.</p>
   <dl class="keys">
     <div><dt>WASD</dt><dd>move</dd></div><div><dt>Mouse</dt><dd>look</dd></div>
     <div><dt>Space</dt><dd>jump, climb ledges</dd></div><div><dt>Shift</dt><dd>sprint</dd></div>
-    <div><dt>C or Ctrl</dt><dd>slide</dd></div><div><dt>E or click</dt><dd>dash</dd></div>
+    <div><dt>C or Ctrl</dt><dd>slide</dd></div>
     <div><dt>R</dt><dd>restart</dd></div><div><dt>V</dt><dd>change character</dd></div><div><dt>L</dt><dd>lens flare</dd></div><div><dt>Gamepad</dt><dd>also works</dd></div>
   </dl>
   <div class="go"><button id="go" disabled>Loading</button><a href="creator.html">Character creator</a><label><input type="checkbox" id="flare" checked> Lens flare</label></div>
@@ -275,8 +275,8 @@ function lightMatrix(focus) {
 
 // --- Input -----------------------------------------------------------------------------------------
 const keys = new Set(), touch = { move: null, look: null, x: 0, z: 0, buttons: 0 };
-let lookX = 0, lookY = 0, clicked = 0, playing = false, started = false;
-const KEYS = { Space: 1, ShiftLeft: 2, ShiftRight: 2, KeyC: 4, ControlLeft: 4, KeyE: 8, KeyF: 8 };
+let lookX = 0, lookY = 0, playing = false, started = false;
+const KEYS = { Space: 1, ShiftLeft: 2, ShiftRight: 2, KeyC: 4, ControlLeft: 4 };
 addEventListener('keydown', e => {
   if (!playing) return;
   if (e.code === 'KeyR' && !e.repeat) restart();
@@ -289,7 +289,7 @@ addEventListener('contextmenu', e => e.preventDefault());
 canvas.addEventListener('pointerdown', e => {
   if (!playing) return;
   if (e.pointerType === 'mouse') {
-    if (document.pointerLockElement) clicked = 2; else lock();
+    if (!document.pointerLockElement) lock();
     touch.look = { id: e.pointerId, x: e.clientX, y: e.clientY }; return;
   }
   document.body.classList.add('touch');
@@ -326,13 +326,12 @@ function readInput(dt) {
   let z = k('KeyW') + k('ArrowUp') - k('KeyS') - k('ArrowDown') + touch.z;
   let b = touch.buttons; for (const c of keys) b |= KEYS[c] || 0;
   if (Math.hypot(touch.x, touch.z) > .85) b |= 2;
-  if (clicked > 0) { b |= 8; clicked--; }
   const pad = [...(navigator.getGamepads?.() || [])].find(p => p);
   if (pad) {
     const dead = v => Math.abs(v) < .15 ? 0 : v, on = i => pad.buttons[i]?.pressed;
     x += dead(pad.axes[0]); z -= dead(pad.axes[1]);
     lookX += dead(pad.axes[2]) * 1100 * dt; lookY -= dead(pad.axes[3]) * 750 * dt;
-    b |= (on(0) ? 1 : 0) | (on(10) || on(7) ? 2 : 0) | (on(1) || on(6) ? 4 : 0) | (on(2) || on(5) ? 8 : 0);
+    b |= (on(0) ? 1 : 0) | (on(10) || on(7) ? 2 : 0) | (on(1) || on(6) ? 4 : 0);
   }
   const l = [x, z, lookX, lookY, b]; lookX = lookY = 0; return l;
 }
@@ -640,8 +639,8 @@ function react(f) {
   $('orbs').textContent = `${got} / ${total}`; $('time').textContent = time(clock);
   $('bar').style.width = Math.min(speed / 10, 1) * 100 + '%';
   if (got > orbs) { orbs = got; tone(660, 1320, .25, .12); if (got === total) say(`Finished in ${time(clock)}`, 8); }
-  if (bits & 1) tone(190, 340, .12, .08); if (bits & 2) tone(280, 520, .14, .08); if (bits & 4) tone(240, 480, .14, .09);
-  if (bits & 8) hush(1400, .28, .35); if (bits & 16) hush(500, .5, .25); if (bits & 32) tone(140, 200, .15, .08, 'triangle');
+  if (bits & 1) tone(190, 340, .12, .08);
+  if (bits & 16) hush(500, .5, .25); if (bits & 32) tone(140, 200, .15, .08, 'triangle');
   if (bits & 64) { tone(110, 45, .12, Math.min(impact / 90, .25)); }
   if (bits & 128) say('Back to the last platform', 1.4);
 }

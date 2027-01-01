@@ -68,10 +68,9 @@ This builds what is missing (with [Blood](#quickstart)), serves it on this compu
 | --- | --- |
 | `WASD` / left stick / touch drag | Move |
 | Mouse / right stick / touch drag | Look |
-| `Space` | Jump, wall jump, climb ledges |
+| `Space` | Jump, climb ledges |
 | `Shift` | Sprint |
 | `C` or `Ctrl` | Slide, crouch |
-| `E` or click | Dash |
 | `R` | Restart |
 | `V` | Change character |
 | `L` | Lens flare on or off |
@@ -117,20 +116,20 @@ Trousers, skirts, tees, and hoodies are simulated by `dasp.cloth`. Each was hung
 
 The garments are cut from the body in `play/web/f.bin` by [`wardrobe.py`](tools/characters/scripts/wardrobe.py); rerun it after rebaking her. `node play/web/verify_wardrobe.cjs` runs them through the built WebAssembly file: standing, walking, tearing, and mending.
 
-She wears the same outfit in the playground. There the skirt catches the wind as she runs, sliding scrapes holes in the tights, and a hard landing splits a knee. Runs then travel from the damage, and `R` starts over in whole tights. Tights are simulated only once they are torn. `node play/web/verify_outfit.cjs` checks it all at running, falling, and dashing speeds.
+She wears the same outfit in the playground. There the skirt catches the wind as she runs, sliding scrapes holes in the tights, and a hard landing splits a knee. Runs then travel from the damage, and `R` starts over in whole tights. Tights are simulated only once they are torn. `node play/web/verify_outfit.cjs` checks it all at running and falling speeds, and in a strong wind.
 
 ---
 
 ## Features
 
-- **Weighted movement (`dasp.loco`)** — A kinematic capsule with run, sprint, slide, variable-height jump, wall run, wall jump, dash, ledge climb, stair stepping, slope limits, coyote time, jump buffering, and moving-platform carry. It reports events and a pose (heading, lean, squash, crouch, stride) for a character model to follow, and AI can drive the same code.
+- **Weighted movement (`dasp.loco`)** — A kinematic capsule with run, sprint, slide, variable-height jump, ledge climb, stair stepping, slope limits, coyote time, jump buffering, and moving-platform carry. It reports events and a pose (heading, lean, squash, crouch, stride) for a character model to follow, and AI can drive the same code.
 - **Real cloth (`dasp.cloth`)** — XPBD simulation of any triangle mesh: stretch, bend, tethers, wind with gusts, friction against every collider, self-collision, and pins that follow entities. Used for capes, flags, and curtains.
 - **Tearing and runs:** `ClothConfig.knit(denier)` gives stretchy fabric from sheer to dense. Threads snap under strain, runs travel along the knit, `grab` pulls a soft tent, and `mend` restores everything at once.
 - **Garments:** `Cloth.step_worn` rests cloth on a moving `Skin`, with `tighten` for hosiery tension, `reinforce` for hems and waistbands, `mend_onto` to lead torn cloth back around a limb, and `place` to put on a drape recorded earlier.
 - **Surface liquids (`dasp.fluid`):** a conservative height-field solver on the fabric's UV square. Drops bead, cling, run, soak in, stain, and drain through holes.
 - **Secondary motion (`dasp.sway`):** `Strand` for hair, tails, and straps; `Bob` for ears, pouches, and charms.
 - **Stable rigid bodies (`dasp.phys`)** — Sequential impulses with warm starting, box SAT manifolds, friction, rolling, tumbling, and stacks that come to rest.
-- **Chase camera (`dasp.cam`)** — Spring follow with look-ahead, speed field of view, landing dip, wall-run roll, and wall avoidance.
+- **Chase camera (`dasp.cam`)** — Spring follow with look-ahead, speed field of view, landing dip, and wall avoidance.
 - **Atmospheric Sky & IBL (`dasp.light`)** — Rayleigh/Mie horizon-to-zenith sky dome, procedural Perlin fBm clouds, HDR sun disc, and roughness-aware diffuse/specular IBL (`golden_hour`, `daylight`, `studio_night`).
 - **Soft Shadows & Scene Reflections (`dasp.light`, `dasp.raster`)** — Orthographic directional shadow map with 3×3 PCF soft filtering, analytic proxy reflection tracing (`Sphere`, `Box`, `Plane`), and clearcoat/mirror `reflectivity`.
 - **Linear HDR PBR Rasterizer (`dasp.raster`)** — Cook-Torrance GGX metallic-roughness shading, procedural micro-bump normals, ground-contact AO, near-plane Sutherland-Hodgman clipping, perspective-correct interpolation, half-res separable Gaussian bloom, radial vignette, ACES filmic tonemapping, 6 debug modes, and 24-bit ANSI preview.
@@ -187,7 +186,7 @@ blood build dasp_demo.main -o dasp_demo
 ./dasp_demo
 ```
 
-The workspace currently passes **198/198** unit and integration tests with **0 lint warnings**.
+The workspace currently passes **197/197** unit and integration tests with **0 lint warnings**.
 
 ---
 

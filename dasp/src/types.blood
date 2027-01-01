@@ -363,7 +363,6 @@ pub struct InputState {
     pub action: bool = false
     pub sprint: bool = false
     pub crouch: bool = false
-    pub dash: bool = false
 }
 
 pub fn InputState.empty() -> InputState {

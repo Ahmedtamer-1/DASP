@@ -8,7 +8,6 @@ priv const HEADER: u64 = 32u64
 priv const JUMP: u32 = 1u32
 priv const SPRINT: u32 = 2u32
 priv const CROUCH: u32 = 4u32
-priv const DASH: u32 = 8u32
 
 /// Appends to a caller's buffer and counts what would not fit, so a dry run measures the size.
 @derive(Copy)
@@ -86,7 +85,7 @@ priv fn write_scene(g: Game, mut out: [f32]) -> u64 {
 priv fn event_bits(g: Game) -> u32 {
     let e = g.events
     let bits = 0u32
-    let flags = [e.jumped, false, e.wall_jumped, e.dashed, e.slide_started, e.mantled, e.landed, g.respawned]
+    let flags = [e.jumped, false, false, false, e.slide_started, e.mantled, e.landed, g.respawned]
     for i in 0u64..8u64 {
         if flags[i] {
             bits |= 1u32 << i.to_u32()
@@ -107,8 +106,6 @@ priv fn write_frame(g: Game, mut out: [f32]) -> u64 {
         .Ground => 0.0
         .Air => 1.0
         .Slide => 2.0
-        .WallRun => 3.0
-        .Dash => 4.0
         .Mantle => 5.0
     }
     put(mut p, mut out, g.eng.characters[g.player].mover.speed())
@@ -170,7 +167,7 @@ pub fn play_scene(game: u64, mut out: [f32]) -> u32 {
 }
 
 /// Advances one display frame, writes what to draw, and returns its length in floats.
-/// `buttons` combines jump 1, sprint 2, crouch 4, and dash 8.
+/// `buttons` combines jump 1, sprint 2, and crouch 4.
 @export("play_frame")
 pub fn play_frame(game: u64, dt: f32, aspect: f32, buttons: u32, move_x: f32, move_z: f32, look_x: f32, look_y: f32, mut out: [f32]) -> u32 {
     let input = dasp.InputState {
@@ -181,7 +178,6 @@ pub fn play_frame(game: u64, dt: f32, aspect: f32, buttons: u32, move_x: f32, mo
         jump: (buttons & JUMP) != 0u32
         sprint: (buttons & SPRINT) != 0u32
         crouch: (buttons & CROUCH) != 0u32
-        dash: (buttons & DASH) != 0u32
     }
     let .Some(g) = std.hot.try_box_take<Game>(game) else {
         return 0u32

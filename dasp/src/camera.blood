@@ -49,8 +49,8 @@ pub struct FpsController {
     pub look_sens: f32 = 0.003
 }
 
-/// Third-person camera on springs: it lags and leads the target, widens with speed, rolls on wall
-/// runs, dips on landings, and pulls in rather than passing through walls.
+/// Third-person camera on springs: it lags and leads the target, widens with speed, dips
+/// on landings, and pulls in rather than passing through walls.
 @derive(Copy, Eq)
 pub struct ChaseCamera {
     pub yaw: f32 = 0.0
@@ -73,7 +73,6 @@ pub struct ChaseCamera {
     priv started: bool = false
     priv boom: f32 = 0.0
     priv fov: f32 = 62.0
-    priv roll: f32 = 0.0
     priv dip: f32 = 0.0
     priv dip_speed: f32 = 0.0
 }
@@ -84,8 +83,6 @@ pub struct ChaseTarget {
     pub feet: math.Vec3
     pub velocity: math.Vec3 = math.Vec3.ZERO
     pub grounded: bool = true
-    /// Camera roll in radians.
-    pub roll: f32 = 0.0
     /// Entity the view may pass through.
     pub entity: dasp.EntityId = dasp.EntityId.INVALID
 }
@@ -358,7 +355,6 @@ pub fn ChaseCamera.update(mut c: ChaseCamera, target: ChaseTarget, set: dasp.col
 
     c.dip_speed += (-c.dip * 180.0 - c.dip_speed * 20.0) * dt
     c.dip += c.dip_speed * dt
-    c.roll += (target.roll - c.roll) * ease(8.0, dt)
     let pace = std.f32.clamp((level.length() - 6.0) / std.f32.max(c.fast_speed - 6.0, 0.1), 0.0, 1.0)
     c.fov += (c.fov_deg + c.fov_kick * pace - c.fov) * ease(6.0, dt)
 
@@ -376,6 +372,6 @@ pub fn ChaseCamera.to_camera(c: ChaseCamera, aspect: f32, near: f32, far: f32) -
     let fwd = c.forward()
     let pivot = c.pivot.add(math.Vec3.new(0.0, c.dip, 0.0))
     let cam = Camera.perspective(pivot.sub(fwd.scale(c.boom)), pivot.add(fwd.scale(4.0)), c.fov, aspect, near, far)
-    cam.up = math.Quat.from_axis_angle(fwd, c.roll).mul_vec3(math.Vec3.Y)
+    cam.up = math.Vec3.Y
     cam
 }

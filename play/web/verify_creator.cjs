@@ -27,7 +27,7 @@ const only = process.argv[2];
       run(1, 0); start = f.slice(0, 8 + total * 8); check('first');
       run(45, 0); let moved = []; for (let k = 8; k < start.length; k += 8) moved.push(Math.hypot(f[k] - start[k], f[k + 1] - start[k + 1], f[k + 2] - start[k + 2]));
       moved.sort((a, b) => a - b); const typical = moved[Math.floor(moved.length * .9)] ?? 0; check('standing'); if (!tuck) assert(typical < .02, `${label} was not baked settled: ${(typical * 1000).toFixed(1)} mm`);
-      run(60, 1.5); check('walking'); run(70, 7); check('sprinting'); run(30, 7, [15, 0, 0]); check('dashing'); run(30, 1.5, [0, 10, 0]); check('falling'); assert.equal(f[2], 0, `${label}: tore without cause`);
+      run(60, 1.5); check('walking'); run(70, 7); check('sprinting'); run(30, 7, [15, 0, 0]); check('strong wind'); run(30, 1.5, [0, 10, 0]); check('falling'); assert.equal(f[2], 0, `${label}: tore without cause`);
       let threads = 0; if (L.canRip(c)) { threads = sim.rip(false, 0, .03); assert(threads > 0, `${label}: no rip`); run(60, 3.9); check('ripped'); sim.freshen(); run(20, 0); check('fresh'); assert.equal(f[2], 0); }
       console.log(label.padEnd(30), `settled within ${(typical * 1000).toFixed(1)} mm, rip ${threads}, ${(spent / frames).toFixed(1)} ms/frame`); sim.free();
     }

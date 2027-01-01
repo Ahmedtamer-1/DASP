@@ -287,8 +287,6 @@ priv fn update_chase(mut eng: Engine, dt: f32) {
     if eng.player is .Some(who) {
         if who < eng.characters.len() {
             let c = eng.characters[who]
-            let right = chase.forward().cross(math.Vec3.Y).normalize_or_zero()
-            let roll = if c.mover.state is .WallRun { c.mover.wall_normal.dot(right) * 0.12 } else { 0.0 }
             if c.events.landed && c.events.landing_speed > 6.0 {
                 chase.thump(c.events.landing_speed)
             }
@@ -296,7 +294,6 @@ priv fn update_chase(mut eng: Engine, dt: f32) {
                 feet: c.mover.feet
                 velocity: c.mover.velocity
                 grounded: c.mover.grounded()
-                roll
                 entity: c.entity
             }
             chase.update(target, dasp.col.ShapeSet.from_world(eng.world), dt)
@@ -325,7 +322,6 @@ pub fn Engine.advance(mut eng: Engine, frame_input: dasp.InputState, dt: f32) ->
     }
     // A tap shorter than a fixed step still counts: hold it until a step has seen it.
     input.jump = input.jump || eng.held_taps.jump
-    input.dash = input.dash || eng.held_taps.dash
     let substeps = dasp.phys.FixedStep.advance(mut eng.stepper, dt)
     eng.held_taps = if substeps == 0u32 { input } else { dasp.InputState.empty() }
     for i in 0u64..eng.characters.len() {

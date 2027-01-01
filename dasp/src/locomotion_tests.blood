@@ -132,7 +132,7 @@ test "there is no second jump in the air" {
     drive(mut m, set, dasp.InputState {}, 2u32)
     let rising = m.velocity.y
     let e = drive(mut m, set, jump, 3u32)
-    assert !e.jumped && !e.wall_jumped
+    assert !e.jumped
     assert m.velocity.y < rising
 }
 
@@ -209,48 +209,30 @@ test "a slide boosts, ducks under a beam, and stays low until there is room" {
     assert m.height() > 1.7
 }
 
-test "dash bursts forward, holds height, and has a cooldown" {
-    let set = course([])
-    let m = at(0.0, 3.0, 0.0)
-    let dash = dasp.InputState { move_x: 1.0, dash: true }
-    assert drive(mut m, set, dash, 1u32).dashed
-    let y = m.feet.y
-    drive(mut m, set, dasp.InputState { move_x: 1.0 }, 6u32)
-    assert std.f32.abs(m.feet.y - y) < 0.001
-    assert m.feet.x > 1.8
-    assert !drive(mut m, set, dash, 1u32).dashed
-    drive(mut m, set, dasp.InputState {}, 60u32)
-    assert drive(mut m, set, dash, 1u32).dashed
-}
-
-test "dashing at a thin wall does not tunnel" {
-    let set = course([slab(math.Vec3.new(3.0, 5.0, 0.0), math.Vec3.new(0.05, 5.0, 5.0))])
-    let m = at(2.0, 0.0, 0.0)
-    m.config.dash_speed = 90.0
-    drive(mut m, set, dasp.InputState { move_x: 1.0, dash: true }, 20u32)
-    assert m.feet.x < 2.61
-}
-
-test "wall run carries along a wall and wall jump leaves it" {
+test "a wall gives nothing to run along or jump from" {
     let set = course([slab(math.Vec3.new(1.0, 5.0, -20.0), math.Vec3.new(0.5, 5.0, 25.0))])
     let m = at(0.05, 0.0, 0.0)
     let run = dasp.InputState { move_z: 1.0, move_x: 0.2, sprint: true }
     drive(mut m, set, run, 60u32)
     let hop = run
     hop.jump = true
-    drive(mut m, set, hop, 20u32)
-    assert m.state == MoveState.WallRun
-    let z = m.feet.z
-    drive(mut m, set, run, 25u32)
-    assert m.state == MoveState.WallRun
-    assert z - m.feet.z > 2.5
-    assert m.pose.lean.x < -0.1
-    assert drive(mut m, set, hop, 1u32).wall_jumped
-    assert m.velocity.x < -5.0
-    assert m.velocity.z < -4.5
-    // It ends by itself: no endless wall running.
-    drive(mut m, set, dasp.InputState { move_x: 1.0, move_z: 1.0 }, 200u32)
+    assert drive(mut m, set, hop, 12u32).jumped
+    drive(mut m, set, run, 4u32)
+    assert m.state == MoveState.Air
+    let e = drive(mut m, set, hop, 2u32)
+    assert !e.jumped
+    assert std.f32.abs(m.velocity.x) < 1.0
+    // Down again as soon as from a jump in the open.
+    drive(mut m, set, run, 34u32)
     assert m.grounded()
+}
+
+test "a fast body does not tunnel through a thin wall" {
+    let set = course([slab(math.Vec3.new(3.0, 5.0, 0.0), math.Vec3.new(0.05, 5.0, 5.0))])
+    let m = at(2.0, 0.0, 0.0)
+    m.velocity = math.Vec3.new(90.0, 0.0, 0.0)
+    drive(mut m, set, dasp.InputState { move_x: 1.0 }, 20u32)
+    assert m.feet.x < 2.61
 }
 
 test "mantles onto a ledge that is too high to step on" {
