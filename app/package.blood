@@ -10,8 +10,8 @@ Package {
         Dep { name: "image", source: .Blood }
     ]
     ffi: Ffi {
-        symbols: ["vk*", "malloc", "free", "memcpy", "@indirect"]
-        linux: Link { libs: ["vulkan"], lib_dirs: ["lib/linux"] }
-        windows: Link { libs: ["vulkan-1"] }
+        symbols: ["vk*", "malloc", "free", "memcpy", "X*", "setlocale", "dlopen", "dlsym", "open", "close", "read", "ioctl", "GetModuleHandleW", "LoadLibraryA", "GetProcAddress", "MultiByteToWideChar", "SetProcessDpiAwarenessContext", "RegisterClassExW", "CreateWindowExW", "DefWindowProcW", "DestroyWindow", "ShowWindow", "SetForegroundWindow", "GetFocus", "IsIconic", "GetClientRect", "ClientToScreen", "GetDpiForWindow", "AdjustWindowRectExForDpi", "SetWindowPos", "SetWindowLongPtrW", "GetWindowLongPtrW", "GetWindowPlacement", "SetWindowPlacement", "MonitorFromWindow", "GetMonitorInfoW", "PeekMessageW", "TranslateMessage", "DispatchMessageW", "MapVirtualKeyW", "LoadCursorW", "SetCursor", "ClipCursor", "SetCapture", "ReleaseCapture", "RegisterRawInputDevices", "GetRawInputData", "waveOut*", "GetDC", "ReleaseDC", "FillRect", "CreateSolidBrush", "dasp_window_proc", "@indirect"]
+        linux: Link { libs: ["vulkan", "X11"], lib_dirs: ["lib/linux"] }
+        windows: Link { libs: ["vulkan-1", "user32", "gdi32", "winmm"] }
     }
 }

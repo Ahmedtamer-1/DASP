@@ -1,0 +1,189 @@
+/// `--window-check`: opens the window, fills it with a colour and prints everything the system tells the program.
+/// F11 fills the screen, H holds the pointer, Escape lets it go, Space makes a sound. Closing the window ends it.
+namespace app.demo
+
+priv struct Gdi {
+    window: u64 = 0u64
+    brush: u64 = 0u64
+    rect: u64 = 0u64
+}
+pub extern service Paint {
+    fn GetDC(window: u64) -> u64 = "GetDC"
+    fn ReleaseDC(window: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn GetClientRect(window: u64, rect: u64) -> i32 = "GetClientRect"
+    fn FillRect(dc: u64, rect: u64, brush: u64) -> i32 = "FillRect"
+    fn CreateSolidBrush(color: u32) -> u64 = "CreateSolidBrush"
+}
+/// What Vulkan draws with.
+priv struct Screen {
+    g: app.gpu.Gpu
+    swap: Option<app.gpu.Swap> = .None
+    commands: u64 = 0u64
+    fence: u64 = 0u64
+    acquired: u64 = 0u64
+    done: u64 = 0u64
+}
+
+priv fn screen(mut w: app.window.Window) -> Screen needs { app.window.Desk, app.gpu.Card, std.Unsafe } fails { app.pack.Trouble, app.gpu.Trouble } {
+    let g = app.gpu.open(app.window.Window.extensions(), false)?
+    let surface = w.surface(mut g)?
+    g.start(surface, true)?
+    let commands = g.commands()
+    let fence = g.fence(true)
+    let acquired = g.semaphore()
+    let done = g.semaphore()
+    Screen { g, commands, fence, acquired, done }
+}
+
+pub fn run() needs { app.window.Desk, app.gpu.Card, std.Unsafe, std.sys.Clock, std.sys.Stdio } fails { app.pack.Trouble } {
+    let w = app.window.Window.open("DASP window check", 900u32, 600u32)?
+    let screens: Vec<Screen> = []
+    try {
+        screens.push(screen(mut w)?)
+    } catch {
+        app.gpu.Trouble { why } => std.sys.Stdio.eprintln(why),
+        app.pack.Trouble { why } => std.sys.Stdio.eprintln(why),
+    }
+    // Wine may have no Vulkan, and this check is of the window: on Windows it is then painted the old way.
+    if screens.is_empty() && !(std.os.target() is .Windows) {
+        fail app.pack.Trouble { why: "Vulkan did not start." }
+    }
+    let gdi = Gdi {}
+    if std.os.target() is .Windows {
+        gdi = Gdi { window: w.handle(), brush: Paint.CreateSolidBrush(9127187u32), rect: app.raw.C.alloc(16u64) }
+    }
+    let s = app.input.State {}
+    let sound = app.sound.Sound.open()
+    let pads = app.pad.Pads.open()
+    let pad = app.input.Pad {}
+    let full = false
+    let hold = false
+    let keys = [false; 24]
+    std.sys.Stdio.eprintln("open, sound device ${sound.at != 0u64}")
+    let sounding = false
+    while !s.closing {
+        w.poll(mut s)
+        tell(s, keys)
+        keys = s.keys
+        for k in s.struck {
+            if k == app.input.F11 {
+                full = !full
+                w.full(full)
+            }
+            if k == app.input.H || (k == app.input.ESCAPE && hold) {
+                hold = k == app.input.H && !hold
+                w.hold(hold)
+                std.sys.Stdio.eprintln("hold $hold")
+            }
+            if k == app.input.SPACE {
+                sound.play(app.voice.tone(660.0, 1320.0, 0.25, 0.3))
+            }
+        }
+        let now = pads.read()
+        tell_pad(pad, now)
+        pad = now
+        sound.pump()
+        if sounding == sound.voices.is_empty() {
+            sounding = !sounding
+            std.sys.Stdio.eprintln("sounding $sounding")
+        }
+        if !screens.is_empty() {
+            draw(mut screens[0u64], s)
+        } else if std.os.target() is .Windows {
+            paint(gdi)
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    std.sys.Stdio.eprintln("closing")
+    sound.close()
+    for p in move screens {
+        shut(move p)
+    }
+    w.close()
+}
+
+/// Says what changed.
+priv fn tell(s: app.input.State, keys: [bool; 24]) needs { std.sys.Stdio } {
+    let i = s.input
+    if s.resized {
+        std.sys.Stdio.eprintln("size ${s.size[0]} ${s.size[1]} scale ${s.scale} focused ${s.focused}")
+    }
+    if s.moved[0] != 0.0 || s.moved[1] != 0.0 {
+        std.sys.Stdio.eprintln("pointer ${i.mouse[0]} ${i.mouse[1]} moved ${s.moved[0]} ${s.moved[1]}")
+    }
+    if i.pressed || i.released {
+        std.sys.Stdio.eprintln("button down=${i.down} pressed=${i.pressed} released=${i.released}")
+    }
+    if i.wheel != 0.0 {
+        std.sys.Stdio.eprintln("wheel ${i.wheel}")
+    }
+    if !i.text.is_empty() {
+        std.sys.Stdio.eprintln("text ${i.text}")
+    }
+    if i.erase > 0u32 || i.enter || i.escape {
+        std.sys.Stdio.eprintln("erase ${i.erase} enter ${i.enter} escape ${i.escape}")
+    }
+    for k in s.struck {
+        std.sys.Stdio.eprintln("struck $k")
+    }
+    for k in 0u64..app.input.COUNT {
+        if s.keys[k] != keys[k] {
+            std.sys.Stdio.eprintln("key $k ${s.keys[k]}")
+        }
+    }
+}
+
+priv fn tell_pad(a: app.input.Pad, b: app.input.Pad) needs { std.sys.Stdio } {
+    let same = a.there == b.there && a.jump == b.jump && a.sprint == b.sprint && a.crouch == b.crouch && a.left[0] == b.left[0] && a.left[1] == b.left[1] && a.right[0] == b.right[0] && a.right[1] == b.right[1]
+    if !same {
+        std.sys.Stdio.eprintln("pad ${b.there} left ${b.left[0]} ${b.left[1]} right ${b.right[0]} ${b.right[1]} jump ${b.jump} sprint ${b.sprint} crouch ${b.crouch}")
+    }
+}
+
+priv fn paint(g: Gdi) needs { app.window.Desk, Paint, std.Unsafe } {
+    let dc = Paint.GetDC(g.window)
+    let _ = Paint.GetClientRect(g.window, g.rect)
+    let _ = Paint.FillRect(dc, g.rect, g.brush)
+    let _ = Paint.ReleaseDC(g.window, dc)
+}
+
+/// One frame of one colour.
+priv fn draw(mut p: Screen, s: app.input.State) needs { app.gpu.Card, std.Unsafe } {
+    if s.size[0] == 0u32 {
+        return
+    }
+    if s.resized || p.swap is .None {
+        p.swap = p.g.swap(s.size[0], s.size[1], true, std.mem.take(mut p.swap))
+    }
+    let .Some(swap) = p.swap else { return }
+    p.g.wait(p.fence)
+    let i = p.g.acquire(swap.raw, p.acquired) ?? std.u64.MAX
+    if i == std.u64.MAX {
+        p.swap = p.g.swap(s.size[0], s.size[1], true, std.mem.take(mut p.swap))
+        return
+    }
+    p.g.pad.clear()
+    let image = swap.images[i]
+    p.g.record(p.commands)
+    p.g.relayout(p.commands, image, app.vk.IMAGE_ASPECT_COLOR, 0u32, app.vk.IMAGE_LAYOUT_GENERAL)
+    // Load operation 1 clears.
+    let colour = p.g.pad.put(app.vk.RenderingAttachmentInfo { image_view: swap.faces[i], image_layout: app.vk.IMAGE_LAYOUT_GENERAL, load_op: 1u32, store_op: 0u32, clear_value: [0.1, 0.4, 0.55, 1.0] })
+    let area = app.vk.Rect2D { extent: app.vk.Extent2D { width: swap.w, height: swap.h } }
+    app.vk.Vk.cmd_begin_rendering(p.commands, p.g.pad.put(app.vk.RenderingInfo { render_area: area, layer_count: 1u32, color_attachment_count: 1u32, p_color_attachments: colour }))
+    app.vk.Vk.cmd_end_rendering(p.commands)
+    p.g.relayout(p.commands, image, app.vk.IMAGE_ASPECT_COLOR, app.vk.IMAGE_LAYOUT_GENERAL, app.vk.IMAGE_LAYOUT_PRESENT_SRC_KHR)
+    p.g.lower(p.fence)
+    p.g.submit(p.commands, p.acquired, p.done, p.fence)
+    let _ = p.g.present(swap.raw, i, p.done)
+}
+
+priv fn shut(move p: Screen) needs { app.gpu.Card, std.Unsafe } {
+    p.g.idle()
+    if p.swap is .Some(s) {
+        for v in s.faces {
+            app.vk.Vk.destroy_image_view(p.g.dev, v, 0u64)
+        }
+        app.vk.Vk.destroy_swapchain_khr(p.g.dev, s.raw, 0u64)
+    }
+    app.vk.Vk.destroy_surface_khr(p.g.inst, p.g.surface, 0u64)
+}

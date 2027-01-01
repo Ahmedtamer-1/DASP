@@ -1,0 +1,22 @@
+/// The first controller there is, which can be plugged in and out while the program runs.
+namespace app.pad
+
+pub struct Pads {
+    /// Reads until the controllers are looked for again.
+    wait: u32 = 0u32
+    evdev: Device = Device {}
+    xinput: XPad = XPad {}
+}
+
+pub fn Pads.open() -> Pads needs { app.window.Desk, app.raw.C, std.Unsafe } {
+    let p = Pads {}
+    if std.os.target() is .Windows { xinput_open(mut p) } else { evdev_open(mut p) }
+    p
+}
+
+pub fn Pads.read(mut p: Pads) -> app.input.Pad needs { app.window.Desk, app.raw.C, std.Unsafe } {
+    if std.os.target() is .Windows { xinput_read(mut p) } else { evdev_read(mut p) }
+}
+
+/// A stick that rests is not quite at the middle.
+fn dead(x: f32) -> f32 { if std.f32.abs(x) > 0.15 { x } else { 0.0 } }

@@ -1,0 +1,66 @@
+/// Sound on Windows, through waveOut: a few short pieces take turns, and five of them waiting is 50 ms.
+namespace app.sound
+
+pub extern service Wave {
+    fn waveOutOpen(handle: u64, device: u32, format: u64, callback: u64, instance: u64, flags: u32) -> u32 = "waveOutOpen"
+    fn waveOutPrepareHeader(handle: u64, head: u64, size: u32) -> u32 = "waveOutPrepareHeader"
+    fn waveOutUnprepareHeader(handle: u64, head: u64, size: u32) -> u32 = "waveOutUnprepareHeader"
+    fn waveOutWrite(handle: u64, head: u64, size: u32) -> u32 = "waveOutWrite"
+    fn waveOutReset(handle: u64) -> u32 = "waveOutReset"
+    fn waveOutClose(handle: u64) -> u32 = "waveOutClose"
+}
+
+priv const PIECES: u64 = 5u64
+priv const FRAMES: u64 = AHEAD / PIECES
+/// WAVEHDR: where the samples are at 0, their bytes at 8, and flags at 24.
+priv const HEAD: u64 = 48u64
+priv const DONE: u32 = 1u32
+
+fn wave_open() -> Sound needs { app.window.Desk, app.raw.C, std.Unsafe } {
+    let pad = app.raw.Pad.new()
+    // WAVEFORMATEX: whole numbers, two channels, 16 bits.
+    let format = pad.room(24u64)
+    app.raw.write(format, [1u16, 2u16])
+    app.raw.write(format + 4u64, [RATE, RATE * 4u32])
+    app.raw.write(format + 12u64, [4u16, 16u16])
+    let out = pad.room(8u64)
+    // WAVE_MAPPER, and no callback.
+    if Wave.waveOutOpen(out, 4294967295u32, format, 0u64, 0u64, 0u32) != 0u32 {
+        return Sound {}
+    }
+    let s = Sound { at: app.raw.read<u64>(out), samples: app.raw.C.alloc(PIECES * FRAMES * 4u64), heads: app.raw.C.alloc(PIECES * HEAD) }
+    for i in 0u64..(PIECES * HEAD / 8u64) {
+        app.raw.write(s.heads + i * 8u64, [0u64])
+    }
+    for i in 0u64..PIECES {
+        let head = s.heads + i * HEAD
+        app.raw.write(head, [s.samples + i * FRAMES * 4u64])
+        app.raw.write(head + 8u64, [(FRAMES * 4u64).to_u32()])
+        let _ = Wave.waveOutPrepareHeader(s.at, head, HEAD.to_u32())
+        app.raw.write(head + 24u64, [app.raw.read<u32>(head + 24u64) | DONE])
+    }
+    s
+}
+
+fn wave_pump(mut s: Sound) needs { app.window.Desk, std.Unsafe } {
+    // The device marks a piece when it has played it, and they are played in turn.
+    for i in 0u64..PIECES {
+        let head = s.heads + i * HEAD
+        let flags = app.raw.read<u32>(head + 24u64)
+        if (flags & DONE) != 0u32 {
+            s.mix(app.raw.read<u64>(head), FRAMES)
+            app.raw.write(head + 24u64, [flags ^ DONE])
+            let _ = Wave.waveOutWrite(s.at, head, HEAD.to_u32())
+        }
+    }
+}
+
+fn wave_close(move s: Sound) needs { app.window.Desk, app.raw.C } {
+    let _ = Wave.waveOutReset(s.at)
+    for i in 0u64..PIECES {
+        let _ = Wave.waveOutUnprepareHeader(s.at, s.heads + i * HEAD, HEAD.to_u32())
+    }
+    let _ = Wave.waveOutClose(s.at)
+    app.raw.C.release(s.samples)
+    app.raw.C.release(s.heads)
+}
