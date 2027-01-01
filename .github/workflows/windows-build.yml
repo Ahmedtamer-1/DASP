@@ -41,5 +41,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: DASP-windows
-          path: out/DASP-windows.zip
+          path: out/DASP-windows/
           if-no-files-found: error
