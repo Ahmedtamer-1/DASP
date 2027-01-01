@@ -5,24 +5,24 @@ void weave(int stuff, vec3 at, inout vec3 base, inout float h, inout float rough
   #define SEEN(f) (1. - smoothstep(.22, .75, px * f))
   if (stuff == 0) { // Denim: blue threads slant over white ones, uneven along their length.
     float f = 1050., a = (q.x + q.y) * f, ridge = sin(a * 6.2832), yarn = noise(vec2(floor(a) * 3.7, (q.x - q.y) * 420.)), slub = (noise(vec2(q.x * 1500., q.y * 45.)) + noise(vec2(q.x * 330., q.y * 1700.)) - 1.) * SEEN(900.), see = SEEN(f);
-    base *= 1. + .11 * slub + .30 * (yarn - .5) * see; base = mix(base, base * .45 + vec3(.26, .29, .32), .30 * mix(.22, smoothstep(.2, 1., -ridge) * (.5 + yarn), see)); h += .00011 * ridge * see + .00005 * slub; rough = .82; sheen = .12;
+    base *= 1. + .11 * slub + .30 * (yarn - .5) * see; base = mix(base, base * .45 + vec3(.26, .29, .32), .30 * mix(.22, smoothstep(.2, 1., -ridge) * (.5 + yarn), see)); h += .000065 * ridge * see + .000035 * slub; rough = .82; sheen = .12;
   } else if (stuff == 1) { // Jersey: columns of small V stitches.
     float f = 1150., c = q.x * f, v = abs(fract(c) - .5) * 2., row = q.y * f * 1.1 + v * .55, see = SEEN(f); h += (.00007 * (1. - v * v) + .00003 * sin(row * 6.2832)) * see;
-    base *= 1. + (.10 * (.5 - v) + .05 * sin(row * 6.2832)) * see + .07 * (noise(q * vec2(1200., 260.)) - .5); rough = .88; sheen = .28;
+    base *= 1. + (.10 * (.5 - v) + .05 * sin(row * 6.2832)) * see + .07 * (noise(q * vec2(1200., 260.)) - .5) * SEEN(1200.); rough = .83; sheen = .28;
   } else if (stuff == 2) { // Fleece: brushed, so light catches in the fuzz.
-    float a = cloud(at * 900.), b = cloud(at * 2300.); base *= .90 + .20 * a * SEEN(500.) + .10 * b * SEEN(1400.); h += (.00022 * a * SEEN(500.) + .00008 * b * SEEN(1400.)); rough = .96; f0 = .02; sheen = .75;
+    float a = cloud(at * 900.), b = cloud(at * 2300.); base *= 1. + .20 * (a - .5) * SEEN(500.) + .10 * (b - .5) * SEEN(1400.); h += (.00012 * a * SEEN(500.) + .00005 * b * SEEN(1400.)); rough = .96; f0 = .02; sheen = .75;
   } else if (stuff == 3) { // Cotton twill: a steep, even slant.
-    float f = 1000., r = sin((q.x * 1.7 + q.y) * f * 6.2832 * .6), see = SEEN(f); base *= 1. + .11 * r * see + .10 * (noise(vec2(q.x * 700., q.y * 60.)) - .5); h += .00007 * r * see; rough = .86; sheen = .10;
+    float f = 1000., r = sin((q.x * 1.7 + q.y) * f * 6.2832 * .6), see = SEEN(f); base *= 1. + .11 * r * see + .10 * (noise(vec2(q.x * 700., q.y * 60.)) - .5) * SEEN(700.); h += .00007 * r * see; rough = .86; sheen = .10;
   } else if (stuff == 4) { // Worsted wool: smooth, of mixed fibers.
     float f = 1900., r = sin((q.x + q.y) * f * 6.2832), m = noise(vec2(q.x * 2600., q.y * 210.)) - .5, see = SEEN(f); base *= 1. + .10 * r * see + .26 * m * SEEN(1300.); h += .00003 * r * see; rough = .68; f0 = .03; sheen = .30;
   } else if (stuff == 5) { // Poplin: plain weave, crisp.
-    float f = 1500., see = SEEN(f); vec2 w = sin(q * f * 6.2832); base *= 1. + .07 * w.x * w.y * see + .05 * (noise(vec2(q.x * 1500., q.y * 90.)) + noise(vec2(q.x * 90., q.y * 1500.)) - 1.); h += .00003 * w.x * w.y * see; rough = .74; sheen = .08;
+    float f = 1500., see = SEEN(f); vec2 w = sin(q * f * 6.2832); base *= 1. + .07 * w.x * w.y * see + .05 * (noise(vec2(q.x * 1500., q.y * 90.)) + noise(vec2(q.x * 90., q.y * 1500.)) - 1.) * see; h += .00003 * w.x * w.y * see; rough = .74; sheen = .08;
   } else if (stuff == 6) { // Nylon: tight and slippery.
     float f = 1700., see = SEEN(f); h += .00002 * sin(q.x * f * 6.2832) * see; rough = .42; f0 = .045; sheen = .15;
   } else if (stuff == 7) { // Leather: a grain of small cells, creased where it bends.
     vec4 g = specks(at * 620.); float see = SEEN(620.), crease = noise(q * 60.) * noise(q * vec2(35., 190.)); h += (.00016 * (1. - smoothstep(.05, .62, g.x)) - .00012 * crease) * see; base *= 1. - .22 * smoothstep(.35, .7, g.x) * see; rough = .40 + .14 * crease; f0 = .05;
   } else { // Crepe: dull and pebbled, falls softly.
-    float c = cloud(at * 1500.); h += .00005 * c * SEEN(900.); base *= .96 + .08 * c; rough = .62; f0 = .035; sheen = .20;
+    float c = cloud(at * 1500.); h += .00005 * c * SEEN(900.); base *= 1. + .08 * (c - .5) * SEEN(900.); rough = .62; f0 = .035; sheen = .20;
   }
 }
 float band(float d, float w) { float a = fwidth(d) + 1e-5; return 1. - smoothstep(w - a, w + a, abs(d)); }

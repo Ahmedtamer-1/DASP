@@ -144,6 +144,49 @@ priv fn beside(x: f32, low: f32, high: f32, sex: str, name: str, what: str) need
     }
 }
 
+/// Straight course only. In this test X is lateral and Z is the travel axis.
+/// Report both arms separately so a good average cannot conceal one stiff arm.
+priv fn report_arm(frames: Vec<Frame>, right: bool, sex: str, name: str) needs { std.sys.Stdio } {
+    let side = if right { "right" } else { "left" }
+    let sign: f32 = if right { 1.0 } else { -1.0 }
+    let joint = if right { 12u64 } else { 8u64 }
+    let ankle = if right { 20u64 } else { 16u64 }
+    let bends: Vec<f32> = []
+    let outward: Vec<f32> = []
+    let hands: Vec<f32> = []
+    let feet: Vec<f32> = []
+    for f in frames {
+        let upper = f.at[joint].sub(f.at[joint - 1u64])
+        let lower = f.at[joint + 1u64].sub(f.at[joint])
+        assert upper.length_sq() > 0.0 && lower.length_sq() > 0.0
+        let cosine = upper.normalize_or_zero().dot(lower.normalize_or_zero())
+        bends.push(std.f32.acos(std.f32.clamp(cosine, -1.0, 1.0)) * TURN)
+        outward.push(std.f32.atan2(sign * lower.x, -lower.y) * TURN)
+        hands.push(f.at[joint + 1u64].z - f.at[0u64].z)
+        feet.push(f.at[ankle].z - f.at[0u64].z)
+    }
+    let (low, high) = ends(bends)
+    let (inside, outside) = ends(outward)
+    let (hand, foot) = (mean(hands), mean(feet))
+    let (hh, ff, hf) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0u64..frames.len() {
+        let h = hands[i] - hand
+        let f = feet[i] - foot
+        hh += h * h
+        ff += f * f
+        hf += h * f
+    }
+    // Keep the sign. A negative correlation means same-side wrist and ankle oppose.
+    let opposition = hf / std.f32.sqrt(std.f32.max(hh * ff, 0.000000001))
+    let arc = 1000.0 * swing(hands)
+    std.sys.Stdio.eprintln("$sex $name $side arm: elbow $low..$high deg, outward $inside..$outside deg, wrist half-swing $arc mm, wrist-ankle correlation $opposition")
+    if name == "walk" {
+        beside(low, 10.0, 20.0, sex, name, "minimum relaxed elbow bend")
+        beside(high, 10.0, 20.0, sex, name, "maximum relaxed elbow bend")
+        beside(opposition, -1.0, -0.50, sex, name, "same-side ankle and wrist opposition")
+    }
+}
+
 test "walking and jogging look the way they should" {
     provide { std.sys.Host } {
         for sex in ["f", "m"] {
@@ -151,6 +194,8 @@ test "walking and jogging look the way they should" {
                 let w = Walk.new(sex)?
                 let _ = w.run(120u64, b, [0.0, 1.0])
                 let f = w.run(180u64, b, [0.0, 1.0])
+                report_arm(f, false, sex, name)
+                report_arm(f, true, sex, name)
                 let speed = f[179u64].feet.sub(f[0u64].feet).length() / (179.0 * DT)
                 let hips = f.map { x => x.yaw[0u64] }
                 let chest = f.map { x => x.yaw[2u64] - x.yaw[0u64] }
@@ -205,8 +250,10 @@ test "walking and jogging look the way they should" {
                 beside(head, 0.0, 1.5, sex, name, "the swing of the head")
                 beside(gaze, 0.0, 2.0, sex, name, "how far the gaze leaves the horizon")
                 beside(chest_lag, 1.5, 3.5, sex, name, "how many steps the chest trails the hips")
-                beside(arm_lag, 3.5, 7.0, sex, name, "how many steps the arms trail the hips")
-                beside(elbow, 20.0, 110.0, sex, name, "the bend of the elbow")
+                if name == "jog" {
+                    beside(arm_lag, 3.5, 7.0, sex, name, "how many steps the arms trail the hips")
+                    beside(elbow, 20.0, 110.0, sex, name, "the bend of the elbow")
+                }
                 beside(drift, 0.0, 0.002, sex, name, "how far the character drifts on the screen")
                 beside(across, 0.08, 0.25, sex, name, "where the character stands on the screen")
                 beside(behind, 2.0, 3.6, sex, name, "how far the camera is behind")

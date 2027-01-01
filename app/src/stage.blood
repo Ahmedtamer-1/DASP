@@ -119,7 +119,7 @@ priv fn Stage.fetch(mut s: Stage, c: app.character.Character) -> bool needs { ap
 }
 /// What cannot be changed while the clothes hang: these need a new fitting.
 priv fn needs_fitting(a: app.character.Character, b: app.character.Character) -> bool {
-    let picks: [u64; 10] = [app.pick.BODY, app.pick.HAIR, app.pick.TOP, app.pick.TUCK, app.pick.BOTTOM, app.pick.RIPS, app.pick.LEGS, app.pick.SHOES, app.pick.TOP_STUFF, app.pick.BOTTOM_STUFF]
+    let picks: [u64; 12] = [app.pick.BASE_BOTTOM, app.pick.BASE_STYLE, app.pick.BODY, app.pick.HAIR, app.pick.TOP, app.pick.TUCK, app.pick.BOTTOM, app.pick.RIPS, app.pick.LEGS, app.pick.SHOES, app.pick.TOP_STUFF, app.pick.BOTTOM_STUFF]
     for p in picks {
         if a.pick(p) != b.pick(p) {
             return true
@@ -400,14 +400,9 @@ priv fn Stage.studio(mut s: Stage, dt: f32, aspect: f32, moved: [f32; 2], light:
     if !freeze {
         let speed = app.creator.PACES[s.creator.pace]
         // Standing, the eyes stay on the camera.
-        let look = if speed > 0.0 {
-            math.Vec3.ZERO
-        } else {
-            math.Vec3.new(std.f32.sin(yaw) * std.f32.cos(pitch), std.f32.sin(pitch) + (height - 1.6) / dist, std.f32.cos(yaw) * std.f32.cos(pitch))
-        }
+        let look = s.hero[0].camera_target(cam.eye, speed)
         let p = s.hero[0].rig.walk(dt, speed, look)
         s.hero[0].feel = app.face.Feel { speed }
-        s.hero[0].watch = if speed == 0.0 { Option.Some(cam.eye.sub(math.Vec3.new(0.0, 1.62 * tall, 0.0))) } else { Option.None<math.Vec3> }
         s.hero[0].step(mut s.r.gpu, s.lib, move p, math.Vec3.ZERO)
         s.still = 0.0
     } else {

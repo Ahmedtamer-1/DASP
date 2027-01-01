@@ -19,10 +19,12 @@ pub const MOOD: u64 = 14u64
 pub const BROW: u64 = 15u64
 /// Whether the brows have the color of the hair.
 pub const BROW_TINT: u64 = 16u64
-pub const COUNT: u64 = 17u64
-pub const KEYS: [str; 17] = ["body", "hair", "top", "print", "tuck", "bottom", "rips", "legs", "shoes", "moles", "scar", "lips", "topStuff", "bottomStuff", "mood", "browStyle", "browTint"]
+pub const BASE_STYLE: u64 = 17u64
+pub const BASE_BOTTOM: u64 = 18u64
+pub const COUNT: u64 = 19u64
+pub const KEYS: [str; 19] = ["body", "hair", "top", "print", "tuck", "bottom", "rips", "legs", "shoes", "moles", "scar", "lips", "topStuff", "bottomStuff", "mood", "browStyle", "browTint", "baseStyle", "baseBottom"]
 /// What can be picked: a key, a colon, and a title each.
-pub const OPTIONS: [str; 17] = [
+pub const OPTIONS: [str; 19] = [
     "f:Woman,m:Man",
     "bob:Bob,curly:Curly,long:Long,ponytail:Ponytail,bun:Bun,shaved:Shaved,bald:Bald",
     "none:None,tank:Tank,tee:T-shirt,crop:Cropped tee,oversized:Oversized,longsleeve:Long sleeve,hoodie:Hoodie,shirt:Shirt,striped:Striped shirt,jacket:Field jacket,suit:Suit and tie",
@@ -40,6 +42,8 @@ pub const OPTIONS: [str; 17] = [
     "calm:Calm,happy:Happy,focused:Focused,sad:Sad,angry:Angry,surprised:Surprised,tired:Tired",
     "natural:Natural,soft:Soft arch,arch:High arch,straight:Straight,round:Rounded,thin:Thin,bold:Bold,bushy:Bushy,none:None",
     "hair:Like the hair,own:Own color",
+    "auto:Classic,fit:Fitted,tank:Tank,original:Original,clay:Clay study",
+    "auto:Classic,fit:Fitted shorts,original:Original",
 ]
 
 namespace app.dye
@@ -66,7 +70,7 @@ pub const COLORS: [str; 11] = [
     "#f0ede6,#1b1c20,#d8432f,#f0ab2e,#3fa796,#4a74d6",
     "#33507d,#7f9fc4,#1d1f26,#c7b795,#5d6545,#8b8d92,#6b2c39,#e7e2d6",
     "#f2f0ea,#1c1c1f,#b3372f,#7a4d2c,#3b5fa8,#d8b04a",
-    "#1b1c20,#f0ede6,#8d9299,#c79a80,#2c4a85,#6b2c39",
+    "#8d9299,#f0ede6,#1b1c20,#c79a80,#2c4a85,#6b2c39",
     "#3b2a26,#6b3f33,#1d1f2a,#8a4a5f,#3b5fa8,#b98a4a",
     "#a33d42,#c96f6a,#7a2338,#d98a86,#4a1f2c,#e0526a",
     "#17120f,#2b1c15,#4a2f20,#8a5a33,#c9a25f,#e6d3a8,#9c3b22,#b9bcc2,#5a6fd0,#d06a9c",
@@ -99,32 +103,51 @@ pub const NOSE_TIP: u64 = 21u64
 pub const LIP_FULL: u64 = 22u64
 pub const MOUTH: u64 = 23u64
 pub const EARS: u64 = 24u64
-pub const PORES: u64 = 25u64
-pub const OIL: u64 = 26u64
-pub const AGE: u64 = 27u64
-pub const FLUSH: u64 = 28u64
-pub const VEINS: u64 = 29u64
-pub const FRECKLES: u64 = 30u64
-pub const BLUSH: u64 = 31u64
-pub const DOWN: u64 = 32u64
-pub const BODY_HAIR: u64 = 33u64
-pub const STUBBLE: u64 = 34u64
-pub const BROWS: u64 = 35u64
-pub const SHADOW: u64 = 36u64
-pub const LINER: u64 = 37u64
-pub const GLOSS: u64 = 38u64
-pub const HAIR_LENGTH: u64 = 39u64
-pub const HAIR_BODY: u64 = 40u64
-pub const CURL: u64 = 41u64
-pub const GREY: u64 = 42u64
-pub const BROW_LONG: u64 = 43u64
-pub const BROW_ARCH: u64 = 44u64
-pub const COUNT: u64 = 45u64
-pub const KEYS: [str; 45] = ["height", "weight", "muscle", "shoulders", "chest", "waist", "hips", "arms", "legLine", "neck", "headSize", "faceLength", "jaw", "chin", "cheeks", "eyeSize", "eyeGap", "eyeTilt", "browHeight", "noseWidth", "noseLength", "noseTip", "lipFullness", "mouthWidth", "ears", "pores", "oil", "age", "flush", "veins", "freckles", "blush", "down", "bodyHair", "stubble", "brows", "eyeshadow", "eyeliner", "lipGloss", "hairLength", "hairVolume", "hairFrizz", "greyHair", "browLength", "browArch"]
-pub const TITLES: [str; 45] = ["Height", "Weight", "Muscle", "Shoulders", "Ribcage", "Waist", "Hips", "Arms", "Legs", "Neck", "Head size", "Face length", "Jaw width", "Chin", "Cheekbones", "Eye size", "Eye distance", "Eye tilt", "Height", "Nose width", "Nose depth", "Nose tip", "Lip fullness", "Mouth width", "Ears", "Pores", "Shine", "Age lines", "Redness", "Veins", "Freckles", "Blush", "Peach fuzz", "Body hair", "Stubble", "Thickness", "Eyeshadow", "Eyeliner", "Lip gloss", "Length", "Volume", "Frizz", "Grey hairs", "Length", "Arch"]
+pub const TEMPLE: u64 = 25u64
+pub const CROWN: u64 = 26u64
+pub const PORES: u64 = 27u64
+pub const OIL: u64 = 28u64
+pub const AGE: u64 = 29u64
+pub const FLUSH: u64 = 30u64
+pub const VEINS: u64 = 31u64
+pub const FRECKLES: u64 = 32u64
+pub const BLUSH: u64 = 33u64
+pub const DOWN: u64 = 34u64
+pub const BODY_HAIR: u64 = 35u64
+pub const STUBBLE: u64 = 36u64
+pub const BROWS: u64 = 37u64
+pub const SHADOW: u64 = 38u64
+pub const LINER: u64 = 39u64
+pub const GLOSS: u64 = 40u64
+pub const HAIR_LENGTH: u64 = 41u64
+pub const HAIR_BODY: u64 = 42u64
+pub const CURL: u64 = 43u64
+pub const GREY: u64 = 44u64
+pub const BROW_LONG: u64 = 45u64
+pub const BROW_ARCH: u64 = 46u64
+pub const FOREHEAD: u64 = 47u64
+pub const CHEEK_FULL: u64 = 48u64
+pub const JAW_ANGLE: u64 = 49u64
+pub const NOSE_BRIDGE: u64 = 50u64
+pub const NOSTRILS: u64 = 51u64
+pub const LIP_CONTOUR: u64 = 52u64
+pub const LASH_LENGTH: u64 = 53u64
+pub const LASH_THICK: u64 = 54u64
+pub const PORE_SCALE: u64 = 55u64
+pub const SKIN_ROUGH: u64 = 56u64
+pub const SKIN_DETAIL: u64 = 57u64
+pub const PUPIL: u64 = 58u64
+pub const BACK: u64 = 59u64
+pub const FOREARM: u64 = 60u64
+pub const CALF: u64 = 61u64
+pub const COUNT: u64 = 62u64
+pub const KEYS: [str; 62] = ["height", "weight", "muscle", "shoulders", "chest", "waist", "hips", "arms", "legLine", "neck", "headSize", "faceLength", "jaw", "chin", "cheeks", "eyeSize", "eyeGap", "eyeTilt", "browHeight", "noseWidth", "noseLength", "noseTip", "lipFullness", "mouthWidth", "ears", "templeWidth", "crownHeight", "pores", "oil", "age", "flush", "veins", "freckles", "blush", "down", "bodyHair", "stubble", "brows", "eyeshadow", "eyeliner", "lipGloss", "hairLength", "hairVolume", "hairFrizz", "greyHair", "browLength", "browArch", "foreheadSlope", "cheekFullness", "jawAngle", "noseBridge", "nostrilWidth", "lipContour", "lashLength", "lashThickness", "poreScale", "skinRoughness", "skinDetail", "pupilSize", "backWidth", "forearmSize", "calfSize"]
+pub const TITLES: [str; 62] = ["Height", "Weight", "Muscle", "Shoulders", "Ribcage", "Waist", "Hips", "Arms", "Legs", "Neck", "Head size", "Face length", "Jaw width", "Chin", "Cheekbones", "Eye size", "Eye distance", "Eye tilt", "Height", "Nose width", "Nose depth", "Nose tip", "Lip fullness", "Mouth width", "Ears", "Temple width", "Crown height", "Pores", "Shine", "Age lines", "Redness", "Veins", "Freckles", "Blush", "Peach fuzz", "Body hair", "Stubble", "Thickness", "Eyeshadow", "Eyeliner", "Lip gloss", "Length", "Volume", "Frizz", "Grey hairs", "Length", "Arch", "Forehead slope", "Cheek fullness", "Jaw angle", "Nose bridge", "Nostril width", "Lip contour", "Lash length", "Lash thickness", "Pore size", "Roughness", "Color variation", "Pupil size", "Back volume", "Forearm size", "Calf size"]
 /// Lowest, highest, usual.
-pub const RANGES: [[f32; 3]; 45] = [
+pub const RANGES: [[f32; 3]; 62] = [
     [0.92, 1.08, 1.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
     [-1.0, 1.0, 0.0],
     [-1.0, 1.0, 0.0],
     [-1.0, 1.0, 0.0],
@@ -169,7 +192,27 @@ pub const RANGES: [[f32; 3]; 45] = [
     [0.0, 1.0, 0.0],
     [-1.0, 1.0, 0.0],
     [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [0.6, 1.4, 1.0],
+    [0.65, 1.5, 1.0],
+    [0.7, 1.4, 1.0],
+    [-0.15, 0.15, 0.0],
+    [0.0, 1.5, 1.0],
+    [0.25, 0.55, 0.36],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
 ]
+
+/// Geometry changes require rebuilding the shared skin, garment and hair surfaces.
+pub fn geometry(k: u64) -> bool {
+    (k >= WEIGHT && k <= CROWN) || (k >= FOREHEAD && k <= LIP_CONTOUR) || (k >= BACK && k <= CALF)
+}
 
 namespace app.character
 
@@ -272,7 +315,7 @@ pub fn Character.worn(c: Character) -> Vec<str> {
     }
     if !c.has(app.pick.TOP, "none") {
         out.push(c.picks[app.pick.TOP].clone())
-    } else if c.female() {
+    } else if c.has(app.pick.BASE_STYLE, "tank") || c.female() && c.has(app.pick.BASE_STYLE, "auto") {
         out.push("tank") // Her base layer, in the color of the base layer.
     }
     if !c.has(app.pick.LEGS, "bare") && c.can_tights() {
@@ -283,7 +326,7 @@ pub fn Character.worn(c: Character) -> Vec<str> {
     }
     out
 }
-/// Takes everything off except the base layer, which always stays.
+/// Preserve the chosen foundation when clearing outer garments.
 pub fn Character.undress(mut c: Character) {
     c.choose(app.pick.TOP, "none")
     c.choose(app.pick.BOTTOM, "none")
@@ -379,6 +422,12 @@ test "saving and loading keeps everything" {
     c.choose(app.pick.HAIR, "long")
     c.set_dye(app.dye.TOP, [1u8, 2u8, 250u8])
     c.set(app.dial.JAW, -0.25)
+    c.set(app.dial.CROWN, 0.5)
+    c.set(app.dial.JAW_ANGLE, -0.4)
+    c.set(app.dial.LASH_LENGTH, 1.2)
+    c.set(app.dial.PORE_SCALE, 0.8)
+    c.set(app.dial.CALF, 0.35)
+    c.choose(app.pick.BASE_STYLE, "fit")
     let b = Character.from_json(std.json.Value.parse(c.to_json())?)
     assert b == c
 }
@@ -388,6 +437,21 @@ test "nonsense still makes a character" {
     assert c.get(app.dial.HEIGHT) <= 1.08
     assert c.name.len() == 24u64
     assert c.dye(app.dye.SKIN) == [0xe1u8, 0xaau8, 0x90u8]
+}
+test "outer clothes never overwrite a foundation choice" {
+    let c = Character.new()
+    for sex in ["f", "m"] {
+        c.choose(app.pick.BODY, sex)
+        for style in ["fit", "tank", "original", "clay"] {
+            c.choose(app.pick.BASE_STYLE, style)
+            c.choose(app.pick.BASE_BOTTOM, "original")
+            c.choose(app.pick.TOP, "hoodie")
+            assert c.worn() == ["hoodie"]
+            c.undress()
+            assert c.has(app.pick.BASE_STYLE, style) && c.has(app.pick.BASE_BOTTOM, "original")
+            assert c.worn().is_empty() == (style != "tank")
+        }
+    }
 }
 test "undressing leaves only the base layer" {
     let c = Character.new()
@@ -415,4 +479,11 @@ test "saving keeps the eyebrows" {
     c.set(app.dial.BROW_ARCH, -0.5)
     let b = Character.from_json(std.json.Value.parse(c.to_json())?)
     assert b == c
+}
+
+test "old saves keep new sculpt and material defaults" {
+    let c = Character.from_json(std.json.Value.parse("{\"name\":\"Old\"}")?)
+    for d in app.dial.FOREHEAD..app.dial.COUNT {
+        assert c.get(d) == app.dial.RANGES[d][2]
+    }
 }

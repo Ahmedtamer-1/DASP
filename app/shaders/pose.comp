@@ -3,12 +3,48 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 layout(local_size_x = 64) in;
+// The displacement is in posed character space. The falloff matches Look's collision shells.
+void soften(vec3 p, mat3x4 m, inout Live o) {
+  float x = abs(p.x);
+  if (x > .22 || p.z < .07 || p.y < -.20 || p.y > .17) return;
+  vec2 q = (vec2(x, p.y) - vec2(.091, -.022)) / vec2(.068, .084);
+  float a = clamp((p.z - .07) / .075, 0., 1.), b = clamp(x / .035, 0., 1.);
+  float envelope = exp(-dot(q, q)), rear = a*a*(3.-2.*a), mid = b*b*(3.-2.*b);
+  vec3 d = F.motion[p.x > 0. ? 1 : 0].xyz;
+  float w = envelope * rear * mid;
+  vec3 grad = vec3(-2. * q.x * sign(p.x) / .068, -2. * q.y / .084, 0.) * w;
+  grad.x += envelope * rear * 6. * b * (1. - b) * sign(p.x) / .035;
+  grad.z += envelope * mid * 6. * a * (1. - a) / .075;
+  grad = through(m, vec4(grad, 0.));
+  o.pos += d * w;
+  o.nrm -= grad * dot(o.nrm, d) / max(.5, 1. + dot(grad, d));
+}
+// A smooth bend beyond the knuckles on the wrist-only rig. Leave the palm and wrist anchored.
+void relaxHand(inout Rest r) {
+  if (abs(r.at.x) < .18 || r.at.y > .08) return;
+  int side = r.at.x > 0. ? 1 : 0;
+  vec4 shares = four(r.share);
+  float amount = 0.;
+  for (int j = 0; j < 4; ++j)
+    if (int((r.bone >> (8*j)) & 255u) == 9 + side * 4) amount += shares[j];
+  amount *= F.motion[side].w;
+  if (amount <= 0.) return;
+  float way = sign(r.at.x);
+  vec3 axis = vec3(r.info.z, -sqrt(max(0., 1. - dot(r.info.zw, r.info.zw))), r.info.w);
+  vec3 inward = normalize(vec3(-way, 0., 0.) + axis * abs(axis.x));
+  float reach = r.info.y;
+  float t = clamp((reach - .068) / .100, 0., 1.);
+  float curl = amount * mix(.008, .014, smoothstep(-.045, .035, r.at.z));
+  r.shaped += inward * (curl * t * t);
+  r.nrm = normalize(r.nrm - axis * (20. * curl * t * dot(r.nrm, inward)) + 1e-9);
+}
 void main() {
   uint i = gl_GlobalInvocationID.x; if (i >= P.a) return;
   Rests rest = Rests(P.p); Lives live = Lives(P.q); Rest r = rest.v[i]; Live o;
   if (P.b == 2) { o = Lives(P.r).v[i]; }
-  else { if (P.b == 1) { uint k = F.moody.v[i]; if (k != 0xffffffffu) { mood_at(false, k, false, r.shaped, r.nrm); r.nrm = normalize(r.nrm + 1e-6); } }
-    mat3x4 m = bones_of(r, false); o.pos = through(m, vec4(r.shaped, 1.)); o.nrm = through(m, vec4(r.nrm, 0.)); o.strain = o.damage = 0.; }
+  else { if (P.b == 1) { relaxHand(r); uint k = F.moody.v[i]; if (k != 0xffffffffu) { mood_at(false, k, false, r.shaped, r.nrm); r.nrm = normalize(r.nrm + 1e-6); } }
+    mat3x4 m = bones_of(r, false); o.pos = through(m, vec4(r.shaped, 1.)); o.nrm = through(m, vec4(r.nrm, 0.)); o.strain = o.damage = 0.;
+    if (P.c == 1u && (P.b == 1 ? r.arm : r.info.w) < .3) soften(r.shaped, m, o); }
   o.pos -= normalize(o.nrm + 1e-6) * P.v.x * smoothstep(-.06, .04, r.at.y);   // A waistband under a loose top.
   if (P.v.y > -8. && r.info.w < .3) o.pos -= normalize(o.nrm + 1e-6) * .035 * (1. - smoothstep(P.v.y - .01, P.v.y + .07, r.at.y));   // A tucked hem stays inside.
   o.pos = (F.model * vec4(o.pos, 1.)).xyz; o.nrm = normalize(mat3(F.model) * o.nrm + 1e-9); live.v[i] = o;

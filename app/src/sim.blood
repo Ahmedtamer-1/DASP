@@ -11,6 +11,7 @@ pub struct Pose {
     pub blend: f32
     /// Which part of each foot stands: 0 none, 1 heel, 2 ball.
     pub held: [f32; 2]
+    pub relax: [f32; 2] = [0.0, 0.0]
     pub model: math.Mat4
     pub bones: Vec<f32>
     pub records: Vec<f32>
@@ -22,7 +23,7 @@ priv fn pose_of(f: Vec<f32>) -> Pose {
         let k = 8u64 + i * 4u64
         axis[i] = math.Vec4.new(f[k], f[k + 1u64], f[k + 2u64], f[k + 3u64])
     }
-    Pose { steps, blend: f[1], held: [f[2], f[3]], model: math.Mat4.from_cols(axis[0], axis[1], axis[2], axis[3]), bones: f.slice(24u64, HEAD), records: f.slice(HEAD, HEAD + steps * RECORD) }
+    Pose { steps, blend: f[1], held: [f[2], f[3]], relax: [f[4], f[5]], model: math.Mat4.from_cols(axis[0], axis[1], axis[2], axis[3]), bones: f.slice(24u64, HEAD), records: f.slice(HEAD, HEAD + steps * RECORD) }
 }
 /// Where a bone takes a point.
 pub fn through(bones: Vec<f32>, bone: u64, p: math.Vec3, w: f32) -> math.Vec3 {

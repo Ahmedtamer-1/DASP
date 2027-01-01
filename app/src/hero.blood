@@ -80,6 +80,61 @@ priv struct Part {
     drift: Vec<math.Vec3>
     worn: Vec<Worn>
 }
+// Local displacement in metres. Each anchor follows the pelvis and felt root acceleration.
+@derive(Copy)
+priv struct Tissue {
+    samples: u32 = 0u32
+    anchor: math.Vec3 = math.Vec3.ZERO
+    speed: math.Vec3 = math.Vec3.ZERO
+    offset: math.Vec3 = math.Vec3.ZERO
+    previous: math.Vec3 = math.Vec3.ZERO
+    velocity: math.Vec3 = math.Vec3.ZERO
+}
+priv fn Tissue.advance(mut s: Tissue, anchor: math.Vec3, felt: math.Vec3, support: f32) {
+    let delta = anchor.sub(s.anchor)
+    if s.samples == 0u32 || delta.length_sq() > 0.0625 {
+        s.anchor = anchor
+        s.speed = math.Vec3.ZERO
+        s.previous = math.Vec3.ZERO
+        s.velocity = math.Vec3.ZERO
+        s.offset = math.Vec3.ZERO
+        s.samples = 1u32
+        return
+    }
+    let speed = delta.scale(1.0 / TICK)
+    s.anchor = anchor
+    let drive = if s.samples < 2u32 { math.Vec3.ZERO } else { felt.sub(speed.sub(s.speed).scale(1.0 / TICK)) }
+    s.samples = 2u32
+    s.speed = speed
+    s.previous = s.offset
+    let force = drive.scale(0.22 * support * std.f32.min(1.0, 32.0 / std.f32.max(0.001, drive.length()))).mul(math.Vec3.new(0.65, 1.0, 0.55))
+    let rate = 34.0 - 9.0 * support
+    for _ in 0u64..2u64 {
+        let acc = force.sub(s.offset.scale(rate * rate)).sub(s.velocity.scale(rate * 1.22))
+        s.velocity = s.velocity.add(acc.scale(TICK * 0.5))
+        s.offset = s.offset.add(s.velocity.scale(TICK * 0.5))
+        let limit = 0.012 * support
+        if s.offset.length_sq() > limit * limit {
+            let axis = s.offset.normalize_or_zero()
+            s.offset = axis.scale(limit)
+            s.velocity = s.velocity.sub(axis.scale(std.f32.max(0.0, axis.dot(s.velocity))))
+        }
+    }
+}
+test "pelvic motion settles and resets on discontinuities" {
+    let s = Tissue {}
+    for i in 0u64..8u64 { s.advance(math.Vec3.Y.scale(i.to_f32() * 0.01), math.Vec3.ZERO, 1.0) }
+    assert s.offset.length() < 0.00001
+    s.advance(math.Vec3.Y.scale(0.02), math.Vec3.X, 1.0)
+    assert s.offset.y > 0.0 && s.offset.x > 0.0
+    for _ in 0u64..100u64 {
+        s.advance(math.Vec3.Y.scale(0.02), math.Vec3.ZERO, 1.0)
+        assert s.offset.length() <= 0.01201
+    }
+    assert s.offset.length() < 0.00001
+    s.advance(math.Vec3.Y, math.Vec3.X, 1.0)
+    assert s.offset == math.Vec3.ZERO && s.previous == math.Vec3.ZERO
+}
 pub struct Hero {
     pub c: app.character.Character
     /// Which body of the library.
@@ -96,6 +151,7 @@ pub struct Hero {
     pub pieces: Vec<app.mesh.Piece>
     pub body_index: app.gpu.Buffer
     priv body_rest: Vec<app.mesh.Rest>
+    priv tissue: [Tissue; 2]
     pub pose: app.sim.Pose
     pub bones_was: Vec<f32>
     pub model_was: math.Mat4
@@ -162,9 +218,9 @@ priv fn drawn_in(at: Vec<math.Vec3>, tris: Vec<u32>, hidden: Vec<u32>, tops: u32
         if hidden[i] & tops != 0u32 {
             much[k] = 0.012
             // A shirt moves most over the chest.
-            low[k] = 0.010 + 0.016 * app.shape.smooth(0.24, 0.32, at[i].y)
+            low[k] = 0.004 + 0.005 * app.shape.smooth(0.24, 0.32, at[i].y)
         } else if hidden[i] & bottoms != 0u32 {
-            low[k] = std.f32.max(low[k], 0.008)
+            low[k] = std.f32.max(low[k], 0.003)
         }
     }
     let corners = tris.map { i => same[i.to_u64()].to_u64() }
@@ -231,12 +287,17 @@ priv fn rest_of_body(b: app.body.Body, s: app.shape.Shape, draw: Vec<f32>, tops:
             let h = b.holds[i]
             let n = s.bend_normal(b.at[i], b.normal[i], h)
             let at = s.follow(b.at[i], h).sub(n.scale(draw[i]))
+            // Store normalized reach and the rest-axis components for the hand corrective.
+            let hand = if b.at[i].x < 0.0 { 9u64 } else { 13u64 }
+            let wrist = s.rest_joint(hand)
+            let axis = wrist.sub(s.rest_joint(hand - 1u64)).normalize_or_zero()
+            let reach = b.at[i].sub(wrist).dot(axis)
             let dye = b.color[i]
-            if hers && b.hidden[i] & tops != 0u32 && b.arm[i] < 0.5 && b.at[i].y > 0.22 && b.at[i].y < 0.58 {
+            if hers && b.arm[i] < 0.5 && b.at[i].y > 0.22 && b.at[i].y < 0.58 && (b.hidden[i] & tops != 0u32 || b.at[i].y < 0.465) {
                 dye = app.body.as_layer(dye)
             }
             part[j] = app.mesh.Rest {
-                at: app.mesh.three(b.at[i]), arm: b.arm[i], info: [b.arm[i], -9.0, 0.0, 0.0], dye, marks: b.marks[i], bone: h.bone, share: h.part
+                at: app.mesh.three(b.at[i]), arm: b.arm[i], info: [b.arm[i], reach, axis.x, axis.z], dye, marks: b.marks[i], bone: h.bone, share: h.part
                 shaped: app.mesh.three(at), nrm: app.mesh.three(n)
             }
         }
@@ -547,6 +608,7 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
     let h = Hero {
         c: c.clone(), body: b, rig, look, out: [], hung: true, parts, pieces
         body_index: g.fixed(lib.bodies.items[b].tris)
+        tissue: if same { old[0].tissue } else { [Tissue {}, Tissue {}] }
         bones_was: pose.bones.clone(), model_was: pose.model, sway, sway_was: sway, style: style_of(hair_name), hair, hair_from, brows: HairOnCard { guides: app.gpu.Buffer {}, points: 0u32, count: 0u32 }, lashes
         brow_guides: 0u32, down: app.gpu.Buffer {}, down_face: 0u32, down_body: 0u32, skull: skull_of(lib.bodies.items[b], shape), eyes: eyes_of(lib.bodies.items[b])
         mind: if known { old[0].mind } else { app.face.Mind.new() }, feel: app.face.Feel {}, watch: .None, moods
@@ -620,7 +682,7 @@ pub fn Hero.paint(mut h: Hero, lib: app.library.Library, c: app.character.Charac
     h.c = c.clone()
     let tucked = c.tucked()
     let base_top = c.has(app.pick.TOP, "none")
-    let has_top = !base_top || c.female()
+    let has_top = !base_top || c.has(app.pick.BASE_STYLE, "tank") || c.female() && c.has(app.pick.BASE_STYLE, "auto")
     let over = !tucked && has_top && !base_top && !c.has(app.pick.TOP, "shirt")
     let waist: f32 = -9.0
     for p in h.parts {
@@ -629,7 +691,11 @@ pub fn Hero.paint(mut h: Hero, lib: app.library.Library, c: app.character.Charac
         }
     }
     let behind: f32 = if c.is_skirt() { 0.115 } else if over { 0.085 } else { 0.0 }
-    h.pieces[0].mesh.tint = app.character.dyed(c.dye(app.dye.BASE))
+    // The study uses the solid material on the entire posed mesh.
+    let clay = c.has(app.pick.BASE_STYLE, "clay")
+    h.pieces[0].mesh.mode = if clay { 3 } else { 0 }
+    h.pieces[0].mesh.metal = if clay { 0.31 } else { 0.0 }
+    h.pieces[0].mesh.tint = if clay { [0.48, 0.56, 0.63] } else { app.character.dyed(c.dye(app.dye.BASE)) }
     h.pieces[0].mesh.flags = if c.female() { 1 } else { 0 }
     h.pieces[0].mesh.behind = behind
     for i in 0u64..h.parts.len() {
@@ -748,16 +814,26 @@ priv fn Hero.cover(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library) ne
     for p in h.parts {
         bits |= p.bit
     }
-    // Nobody looks under a hem that is tucked in, as that of a shirt always is, nor under the fitted tank of the base layer.
-    let loose = if h.c.has(app.pick.TOP, "none") || h.c.has(app.pick.TOP, "shirt") || h.c.tucked() { 0u32 } else { tops }
+    // Keep skin behind moving hems. The packed underwear is a separate set of triangles.
+    let original_top = h.c.has(app.pick.BASE_STYLE, "original") && tops == 0u32
+    let original_bottom = bottoms == 0u32 && !h.c.has(app.pick.BASE_STYLE, "clay") && (h.c.has(app.pick.BASE_BOTTOM, "original") || !h.c.female() && h.c.has(app.pick.BASE_BOTTOM, "auto"))
+    let open_legs = h.c.can_rip() && !h.c.has(app.pick.BOTTOM, "none")
+    let loose = if h.c.has(app.pick.TOP, "shirt") || h.c.tucked() { 0u32 } else { tops }
     let b = h.body
     let keep: Vec<u32> = Vec.with_capacity(lib.bodies.items[b].tris.len())
     for t in 0u64..(lib.bodies.items[b].tris.len() / 3u64) {
+        let first = lib.bodies.items[b].tris[t * 3u64].to_u64()
+        if app.body.kind(lib.bodies.items[b].color[first]) == 4u32 {
+            let upper = lib.bodies.items[b].at[first].y > 0.20
+            if upper && !original_top || !upper && !original_bottom {
+                continue
+            }
+        }
         let all = ~0u32
         for k in 0u64..3u64 {
             let i = lib.bodies.items[b].tris[t * 3u64 + k].to_u64()
             let y = lib.bodies.items[b].at[i].y
-            let open = (if lib.bodies.items[b].arm[i] < 0.5 && y < 0.44 { loose } else { 0u32 }) | (if y < -0.24 { bottoms } else { 0u32 })
+            let open = (if lib.bodies.items[b].arm[i] < 0.5 && y < 0.44 { loose } else { 0u32 }) | (if y < -0.24 || open_legs && y < -0.12 { bottoms } else { 0u32 })
             all &= lib.bodies.items[b].hidden[i] & bits & ~open
         }
         if all == 0u32 {
@@ -873,13 +949,46 @@ priv fn Hero.grow_down(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library
     g.free(h.down)
     h.down = g.fixed(face)
 }
-/// `pose` comes from the rig, or from the game. The clothes make the same steps, so they fit the body as it is drawn.
+/// The same fixed-step endpoints that drive garment collision, interpolated for display.
+pub fn Hero.motion(h: Hero, side: u64) -> [f32; 4] {
+    let s = h.tissue[side]
+    let d = s.previous.lerp(s.offset, std.f32.clamp(h.pose.blend, 0.0, 1.0))
+    [d.x, d.y, d.z, h.pose.relax[side]]
+}
+pub fn Hero.camera_target(mut h: Hero, eye: math.Vec3, speed: f32) -> math.Vec3 {
+    if speed > 0.0 {
+        h.watch = .None
+        return math.Vec3.ZERO
+    }
+    let mid = math.Vec3.new(0.0, h.eyes[1], h.eyes[2])
+    let shaped = h.shape.bend(mid, [5u8, 0u8, 0u8, 0u8], [1.0, 0.0, 0.0, 0.0])
+    let at = h.at(5u64, shaped)
+    let dir = eye.sub(at).normalize_or_zero()
+    h.watch = .Some(dir)
+    dir
+}
+/// The pose comes from the rig, or from the game. The clothes make the same steps, so they fit the body as it is drawn.
 pub fn Hero.step(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library, move pose: app.sim.Pose, wind: math.Vec3) needs { app.gpu.Card, std.Unsafe } {
     h.sway_was = h.sway
     h.model_was = h.pose.model
     h.bones_was = std.mem.take(mut h.pose.bones)
     h.pose = move pose
     h.sway.step(h.style, h.pose)
+    if h.model_was.w_axis.sub(h.pose.model.w_axis).truncate().length_sq() > 4.0 {
+        h.tissue = [Tissue {}, Tissue {}]
+    }
+    let support: f32 = if h.c.has(app.pick.BOTTOM, "none") || h.c.is_skirt() { 1.0 } else if h.c.has(app.pick.BOTTOM, "slim") || h.c.has(app.pick.BOTTOM, "jeans") { 0.36 } else { 0.65 }
+    h.look.motion.clear()
+    for step in 0u64..h.pose.steps {
+        let r = h.pose.records.view_of()[step * app.sim.RECORD..(step + 1u64) * app.sim.RECORD]
+        let felt = math.Vec3.new(r[264], r[265] + 9.81, r[266])
+        for side in 0u64..2u64 {
+            let x: f32 = if side == 0u64 { -0.091 } else { 0.091 }
+            let anchor = math.Vec3.new(r[0] * x - r[1] * 0.022 + r[2] * 0.14 + r[3], r[4] * x - r[5] * 0.022 + r[6] * 0.14 + r[7], r[8] * x - r[9] * 0.022 + r[10] * 0.14 + r[11])
+            h.tissue[side].advance(anchor, felt, support)
+        }
+        h.look.motion.push([h.tissue[0].offset, h.tissue[1].offset])
+    }
     let ahead = if h.watch is .Some(d) { app.face.from_head(h.pose.model, h.pose.bones, d) } else { math.Vec3.NEG_Z }
     h.mind.step(h.pose.steps.to_f32() / 60.0, h.c.pick(app.pick.MOOD), h.feel, ahead)
     let records = std.mem.take(mut h.pose.records)

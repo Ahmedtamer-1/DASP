@@ -80,8 +80,10 @@ struct Frame {
     glare: f32 = 0.0
     mood: [f32; 16] = [0.0; 16]
     mood_was: [f32; 16] = [0.0; 16]
+    motion: [[f32; 4]; 2] = [[0.0; 4], [0.0; 4]]
+    skin_controls: [f32; 4] = [1.0, 0.0, 1.0, 0.36]
 }
-const FRAME_SIZE: u64 = 3248u64
+const FRAME_SIZE: u64 = 3296u64
 test "the card and the program agree on a frame" { assert std.mem.size_of<Frame>() == FRAME_SIZE }
 
 @repr(C)
@@ -118,7 +120,7 @@ pub struct Place { lamps: [Lamp; 3], up: [f32; 3], down: [f32; 3], back: [f32; 3
 pub const PLACE_NAMES: [str; 5] = ["Studio", "Soft", "Rim", "Golden", "Night"]
 pub const PLACES: [Place; 5] = [
     Place {
-        lamps: [Lamp { dir: [-0.55, 0.62, -0.78], size: 0.30, tall: 0.30, color: [1.30, 1.25, 1.20] }, Lamp { dir: [0.90, 0.20, -0.55], size: 0.55, tall: 0.70, color: [0.15, 0.16, 0.18] }, Lamp { dir: [0.60, 0.55, 0.85], size: 0.25, tall: 0.60, color: [0.90, 0.93, 1.00] }]
+        lamps: [Lamp { dir: [-0.64, 0.48, -0.78], size: 0.43, tall: 0.56, color: [1.38, 1.28, 1.18] }, Lamp { dir: [0.90, 0.20, -0.55], size: 0.55, tall: 0.70, color: [0.20, 0.225, 0.26] }, Lamp { dir: [0.60, 0.55, 0.85], size: 0.25, tall: 0.60, color: [0.90, 0.93, 1.00] }]
         up: [0.17, 0.176, 0.19], down: [0.10, 0.096, 0.092], back: [0.150, 0.152, 0.158], ground: 0.20, exposure: 0.86
     }
     Place {
@@ -593,8 +595,9 @@ fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mu
             to = x.coarse.at
         }
         let tucked = all[i].mask == app.mesh.CLOTH && all[i].mesh.cut >= 30
+        let rest_at = all[i].rest.at
         let kind = if all[i].sim { 2u32 } else if all[i].mask == app.mesh.BODY { 1u32 } else { 0u32 }
-        r.gpu.dispatch(c, r.programs.pose, Push { frame: frame_at, i: [n, kind, 0u32, 0u32], v: [all[i].mesh.pull, if tucked { all[i].mesh.tuck } else { -9.0 }, 0.0, 0.0], p: all[i].rest.at, q: to, r: from }, groups(n, 64u32), 1u32, 1u32)
+        r.gpu.dispatch(c, r.programs.pose, Push { frame: frame_at, i: [n, kind, if i < own { 1u32 } else { 0u32 }, 0u32], v: [all[i].mesh.pull, if tucked { all[i].mesh.tuck } else { -9.0 }, 0.0, 0.0], p: rest_at, q: to, r: from }, groups(n, 64u32), 1u32, 1u32)
     }
     r.gpu.barrier(c)
     for i in list {
@@ -901,7 +904,12 @@ fn Renderer.about(r: Renderer, view: View, hero: Vec<app.hero.Hero>, w: u32, h: 
     f.stubble = hero[0].c.get(app.dial.STUBBLE)
     // Below zero: the shape of the brows is in the guide before theirs, see skin.glsl.
     f.brow = -hero[0].c.get(app.dial.BROWS)
-    f.pores = hero[0].c.get(app.dial.PORES)
+    // Suppress subpixel relief in wide shots, while preserving the selected dial in portraits.
+    let face_at = hero[0].at(5u64, math.Vec3.new(0.0, hero[0].eyes[1], hero[0].eyes[2]))
+    let footprint = f.pixel * view.eye.distance(face_at) / hero[0].c.get(app.dial.HEIGHT)
+    f.pores = hero[0].c.get(app.dial.PORES) * (1.0 - 0.55 * app.shape.smooth(0.00045, 0.0025, footprint))
+    f.motion = [hero[0].motion(0u64), hero[0].motion(1u64)]
+    f.skin_controls = [hero[0].c.get(app.dial.PORE_SCALE), hero[0].c.get(app.dial.SKIN_ROUGH), hero[0].c.get(app.dial.SKIN_DETAIL), hero[0].c.get(app.dial.PUPIL)]
     f.age = hero[0].c.get(app.dial.AGE)
     f.oil = hero[0].c.get(app.dial.OIL)
     f.shade_amount = hero[0].c.get(app.dial.SHADOW)
@@ -961,24 +969,23 @@ fn HairInfo.new(h: app.hero.Hero, view: View, rows: f32) -> HairInfo {
     let far = h.at(5u64, math.Vec3.new(0.0, 0.74, 0.0)).distance(view.eye)
     let size = 0.25 / (std.f32.max(far, 0.2) * pixel)
     let detail = std.f32.clamp(size / 560.0, 0.08, 1.0) * view.hair
-    let out = HairInfo { spread: s.spread * h.c.get(app.dial.HAIR_BODY), tip: s.tip, frizz: s.frizz * h.c.get(app.dial.CURL), loose: s.loose, ragged: s.ragged }
+    let out = HairInfo { spread: s.spread * h.c.get(app.dial.HAIR_BODY), tip: s.tip, frizz: s.frizz * 0.82 * h.c.get(app.dial.CURL), loose: s.loose, ragged: s.ragged }
     if h.hair is .Some(x) {
         out.points = x.points
         out.guides = x.count
-        out.draws.push(Strands { i: [x.points, 0u32, x.count, 0u32], v: [0.000105 / std.f32.pow(detail, 0.7), out.spread, s.tip, out.frizz], w: [s.loose, s.ragged, 1.0, s.rough], strands: (42000.0 * std.f32.pow(detail, 0.8)).to_u32(), head: true })
+        out.draws.push(Strands { i: [x.points, 0u32, x.count, 0u32], v: [0.000090 / std.f32.pow(detail, 0.7), out.spread, s.tip, out.frizz], w: [s.loose, s.ragged, 1.0, s.rough], strands: (42000.0 * std.f32.pow(detail, 0.8)).to_u32(), head: true })
     }
     if size > 40.0 {
         let f = app.hero.FACE_STYLE
-        let thin = std.f32.min(size / 300.0, 1.0)
-        let wide = std.f32.pow(thin, 0.7)
-        let w = [f.loose, f.ragged, 0.12, f.rough]
         let lashes = h.brows.count - 1u32 - h.brow_guides
         // Each hair of a brow is its own guide, and is drawn once and hardly moved from it. All of them are drawn from
         // however far: fewer would leave a gap at one end, and the shader already thins what is finer than a pixel.
         if h.brow_guides > 0u32 {
             out.draws.push(Strands { i: [h.brows.points, 1u32, h.brow_guides, 3u32], v: [0.000050, 0.00005, f.tip, 0.00004], w: [f.loose, 0.22, 0.12, f.rough], strands: h.brow_guides, head: false })
         }
-        out.draws.push(Strands { i: [h.brows.points, 1u32 + h.brow_guides, lashes, 1u32], v: [0.00005 / wide, 0.0003, f.tip, f.frizz], w, strands: (lashes.to_f32() * 1.6 * thin).to_u32(), head: false })
+        if lashes > 0u32 {
+            out.draws.push(Strands { i: [h.brows.points, 1u32 + h.brow_guides, lashes, 1u32], v: [0.000040 * h.c.get(app.dial.LASH_THICK), 0.0, 0.0, 0.0], w: [h.c.get(app.dial.LASH_LENGTH), 0.08, 0.12, 0.36], strands: lashes, head: false })
+        }
     }
     let tan = h.tan()
     let hair = app.character.dyed(h.c.dye(app.dye.HAIR))
