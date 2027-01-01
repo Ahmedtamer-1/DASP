@@ -998,7 +998,7 @@ test "where the best memory is full or missing, the next is used" {
     assert fitting(nvidia, 31u32, .Card) == [1u32, 4u32, 0u32, 2u32, 3u32]
     assert fitting(nvidia, 31u32, .Upload) == [4u32, 2u32, 3u32]
     assert fitting(nvidia, 31u32, .Staging) == [2u32, 3u32, 4u32]
-    assert fitting(nvidia, 31u32, .Readback) == [3u32]
+    assert fitting(nvidia, 31u32, .Readback) == [3u32, 2u32, 4u32]
     // A card with one kind for everything, and a thing that may not live in all of them.
     let one = [app.vk.MemoryType { property_flags: 15u32 }].to_vec()
     for home in [Home.Card, Home.Upload, Home.Staging, Home.Readback] {
