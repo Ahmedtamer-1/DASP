@@ -80,6 +80,8 @@ pub fn Dice.roll(mut d: Dice) -> f32 {
 }
 
 pub fn kind(color: u32) -> u32 { color >> 24u32 }
+/// The same color, as part of the plain layer everyone keeps on.
+pub fn as_layer(color: u32) -> u32 { color & 0xff_ffffu32 | 4u32 << 24u32 }
 pub fn part(v: u32, i: u32) -> u32 { (v >> (8u32 * i)) & 255u32 }
 priv fn ramp(a: f32, b: f32, x: f32) -> f32 { std.f32.clamp((x - a) / (b - a), 0.0, 1.0) }
 pub fn points_of(v: Vec<f32>, wide: u64) -> Vec<math.Vec3> {
@@ -576,15 +578,16 @@ priv fn even(mut at: Vec<math.Vec3>, tris: Vec<u32>, much: Vec<math.Vec2>, round
         }
     }
 }
-/// Her base layer is the fitted tank, see `Character.worn`, and plain shorts, which are drawn on the body, see
-/// `layer_edge` in common.glsl. What they cover is as smooth as fitted cloth would be.
+/// Her base layer is the fitted tank, see `Character.worn`, or below another top a plain short one, and plain shorts.
+/// The last two are drawn on the body, see `under_top` and `layer_edge` in common.glsl, and take the place of the underwear
+/// that came with it. What they cover is as smooth as fitted cloth would be.
 priv fn Body.plain_layer(mut b: Body) {
     let keep: Vec<u32> = Vec.with_capacity(b.tris.len())
     for t in 0u64..(b.tris.len() / 3u64) {
         let old = true
         for k in 0u64..3u64 {
             let i = b.tris[t * 3u64 + k].to_u64()
-            old = old && kind(b.color[i]) == 4u32 && b.at[i].y < 0.15
+            old = old && kind(b.color[i]) == 4u32
         }
         if !old {
             for k in 0u64..3u64 {
@@ -597,9 +600,17 @@ priv fn Body.plain_layer(mut b: Body) {
     let same = weld(b.at, 20000.0)
     let tris = b.tris.map { i => same[i.to_u64()] }
     let much: Vec<math.Vec2> = Vec.with_capacity(b.at.len())
+    // Below a top she wears a plain fitted one, which smooths what every top covers.
+    let tops = 0u32
+    for g in b.garments {
+        if g.slot == TOP {
+            tops |= g.bit
+        }
+    }
     for i in 0u64..b.at.len() {
         let y = b.at[i].y
-        much.push(math.Vec2.splat(if b.arm[i] < 0.3 { 0.6 * ramp(-0.20, -0.16, y) * ramp(0.125, 0.09, y) } else { 0.0 }))
+        let above = if b.hidden[i] & tops == tops { ramp(0.27, 0.31, y) * ramp(0.47, 0.43, y) } else { 0.0 }
+        much.push(math.Vec2.splat(if b.arm[i] < 0.3 { 0.6 * std.f32.max(ramp(-0.20, -0.16, y) * ramp(0.125, 0.09, y), above) } else { 0.0 }))
     }
     even(mut b.at, tris, much, 60u64)
     let fresh = point_normals(b.at, tris)
