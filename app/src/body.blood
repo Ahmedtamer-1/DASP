@@ -64,9 +64,10 @@ pub struct Body {
     joints: Vec<math.Vec3>
     soles: Vec<f32>
     clips: Vec<Clip>
-    /// Brows, and after the first `brows` of them lashes.
+    /// Lashes. Brows are grown for each character, see `app.brows`.
     face: Hair
-    brows: u64
+    /// The skin where brows can grow.
+    front: Front
     garments: Vec<About>
 }
 
@@ -220,7 +221,7 @@ pub fn Body.read(assets: str, sex: str) -> Body needs { std.sys.Fs } fails { app
         soles: app.pack.numbers(r.head, "soles")
         clips: clips_of(r)
         face: hair_of(f)
-        brows: app.pack.number(f.head, "brows").to_u64()
+        front: Front { eyes: 0.0, z: [] }
         garments: garments_of(p)
     }
     if b.eyes.len() != 2u64 || b.clips.len() != 3u64 || b.holds.len() != b.at.len() {
@@ -242,6 +243,7 @@ pub fn Body.read(assets: str, sex: str) -> Body needs { std.sys.Fs } fails { app
     b.stiffen_skull()
     b.clean_nape()
     b.color_teeth(if woman { 0.0 } else { 0.0015 })
+    b.front = front_of(b)
     let lids = b.grow_lashes(woman)
     if woman {
         b.plain_layer()
@@ -445,13 +447,59 @@ priv fn at_column(near: Vec<Near>, x: f32) -> Vec<Near> {
     }
     out
 }
+priv const FRONT_WIDE: u64 = 75u64
+priv const FRONT_HIGH: u64 = 47u64
+/// How deep the skin of one side of the forehead is, as seen from the front: every millimetre from 2 mm beside the
+/// middle of the face, and from the eyes upwards. The face is the same on both sides.
+pub struct Front {
+    /// Height of the eyes.
+    pub eyes: f32
+    priv z: Vec<f32>
+}
+/// `x` is how far from the middle of the face, `y` how far above the eyes.
+pub fn Front.at(f: Front, x: f32, y: f32) -> f32 {
+    let u = std.f32.clamp((x - 0.002) * 1000.0, 0.0, (FRONT_WIDE - 1u64).to_f32() - 0.001)
+    let v = std.f32.clamp(y * 1000.0, 0.0, (FRONT_HIGH - 1u64).to_f32() - 0.001)
+    let i = u.to_u64()
+    let k = v.to_u64() * FRONT_WIDE + i
+    let low = f.z[k] + (f.z[k + 1u64] - f.z[k]) * (u - i.to_f32())
+    let high = f.z[k + FRONT_WIDE] + (f.z[k + FRONT_WIDE + 1u64] - f.z[k + FRONT_WIDE]) * (u - i.to_f32())
+    low + (high - low) * (v - v.to_u64().to_f32())
+}
+priv fn front_of(b: Body) -> Front {
+    let up = b.eyes[1].at.y
+    let near: Vec<Near> = []
+    for t in 0u64..(b.tris.len() / 3u64) {
+        let p = [b.at[b.tris[t * 3u64].to_u64()], b.at[b.tris[t * 3u64 + 1u64].to_u64()], b.at[b.tris[t * 3u64 + 2u64].to_u64()]]
+        let low = std.f32.min(p[0].y, std.f32.min(p[1].y, p[2].y))
+        let high = std.f32.max(p[0].y, std.f32.max(p[1].y, p[2].y))
+        let inner = std.f32.min(p[0].x, std.f32.min(p[1].x, p[2].x))
+        let outer = std.f32.max(p[0].x, std.f32.max(p[1].x, p[2].x))
+        if high > up - 0.002 && low < up + 0.050 && outer > 0.0 && inner < 0.080 && p[0].z < b.eyes[1].at.z + 0.045 {
+            if kind(b.color[b.tris[t * 3u64].to_u64()]) == 0u32 {
+                near.push(Near { p, skin: true })
+            }
+        }
+    }
+    let z: Vec<f32> = Vec.filled(FRONT_WIDE * FRONT_HIGH, 0.0)
+    for i in 0u64..FRONT_WIDE {
+        let x = 0.002 + i.to_f32() * 0.001
+        let column = at_column(near, x)
+        for j in 0u64..FRONT_HIGH {
+            let s = first_at(column, x, up + j.to_f32() * 0.001)
+            // Where nothing is seen, as past the temple, it goes on as beside it.
+            z[j * FRONT_WIDE + i] = if s.any { s.z } else if i > 0u64 { z[j * FRONT_WIDE + i - 1u64] } else { b.eyes[1].at.z - 0.012 }
+        }
+    }
+    Front { eyes: up, z }
+}
 /// Lashes along the edges of the lids, in place of the few in the model, which stood off the skin. The edge is where
 /// the eye stops being what is seen first from the front.
 priv fn Body.grow_lashes(mut b: Body, woman: bool) -> Lids {
-    let out = Lids { rims: [[], [], [], []], on: Vec.filled(b.brows, 0u8) }
+    let out = Lids { rims: [[], [], [], []], on: [] }
     let dice = Dice { at: 7u32 }
     let points = b.face.points
-    b.face.at.truncate(b.brows * points)
+    b.face.at.clear()
     for k in 0u64..2u64 {
         let e = b.eyes[k].at
         let near: Vec<Near> = []
@@ -527,7 +575,7 @@ priv fn Body.grow_lashes(mut b: Body, woman: bool) -> Lids {
         }
     }
     b.face.guides = b.face.at.len() / points
-    b.face.bury.truncate(b.brows * points)
+    b.face.bury.clear()
     while b.face.bury.len() < b.face.at.len() {
         b.face.bury.push(0.0)
     }

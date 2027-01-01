@@ -104,8 +104,11 @@ pub struct Hero {
     pub style: Style
     pub hair: Option<HairOnCard>
     priv hair_from: Option<u64>
+    /// The brows and after them the lashes, behind one guide that is no hair but tells the shape of the brows.
     pub brows: HairOnCard
     pub brow_guides: u32
+    /// Where expressions take the lashes.
+    priv lashes: Vec<app.face.Shift>
     /// Fine hair, rooted on the body: a triangle, where on it, and how long. Those on the face come first.
     pub down: app.gpu.Buffer
     pub down_face: u32
@@ -364,7 +367,8 @@ priv fn cut_guides(h: app.body.Hair, s: app.shape.Shape, c: app.character.Charac
     }
     out
 }
-priv fn moods_of(mut g: app.gpu.Gpu, b: app.body.Body, rest: Vec<app.mesh.Rest>, s: app.shape.Shape) -> [app.gpu.Buffer; 3] needs { app.gpu.Card, std.Unsafe, std.tasks.Tasks } {
+/// The second part is where expressions take the lashes. The third buffer is `grow_brows`' to fill.
+priv fn moods_of(mut g: app.gpu.Gpu, b: app.body.Body, rest: Vec<app.mesh.Rest>, s: app.shape.Shape) -> ([app.gpu.Buffer; 3], Vec<app.face.Shift>) needs { app.gpu.Card, std.Unsafe, std.tasks.Tasks } {
     let shaped: Vec<math.Vec3> = Vec.with_capacity(rest.len())
     for r in rest {
         shaped.push(math.Vec3.new(r.shaped[0], r.shaped[1], r.shaped[2]))
@@ -374,7 +378,39 @@ priv fn moods_of(mut g: app.gpu.Gpu, b: app.body.Body, rest: Vec<app.mesh.Rest>,
     for k in 0u64..b.moods.points.len() {
         which[b.moods.points[k].to_u64()] = k.to_u32()
     }
-    [g.fixed(which), g.fixed(m.body), g.fixed(m.hairs)]
+    let out = [g.fixed(which), g.fixed(m.body), app.gpu.Buffer {}]
+    (out, m.hairs.clone())
+}
+/// Whether the brows are to be grown anew.
+fn new_brows(a: app.character.Character, b: app.character.Character) -> bool {
+    a.pick(app.pick.BROW) != b.pick(app.pick.BROW) || app.brows.color(a) != app.brows.color(b) || a.get(app.dial.BROWS) != b.get(app.dial.BROWS) || a.get(app.dial.BROW_LONG) != b.get(app.dial.BROW_LONG) || a.get(app.dial.BROW_ARCH) != b.get(app.dial.BROW_ARCH)
+}
+/// Grows the brows of `h.c` and puts them on the card in front of the lashes. With `fit`, also where expressions take
+/// both, which has to be done when the brows are other ones, and otherwise can wait, as for the rest of the face.
+priv fn Hero.grow_brows(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library, fit: bool) needs { app.gpu.Card, std.Unsafe } {
+    let b = h.body
+    let cut = app.brows.Cut.of(h.c)
+    let at = cut.grow(lib.bodies.items[b].front)
+    let n = app.brows.POINTS
+    let guides = cut.header(app.brows.color(h.c))
+    guides.reserve(at.len() + lib.bodies.items[b].face.at.len())
+    guides.append_move(guides_of(app.body.Hair { points: n, guides: at.len() / n, bury: Vec.filled(at.len(), 0.0), at: at.clone() }, h.shape))
+    guides.append_move(guides_of(lib.bodies.items[b].face, h.shape))
+    g.free(h.brows.guides)
+    h.brow_guides = (at.len() / n).to_u32()
+    h.brows = HairOnCard { guides: g.fixed(guides), points: n.to_u32(), count: (guides.len() / n).to_u32() }
+    if fit {
+        let moved: Vec<app.face.Shift> = Vec.with_capacity(guides.len() * 16u64)
+        for _ in 0u64..(n * 16u64) {
+            moved.push(app.face.Shift { v: [0u32, 0u32, 0u32] })
+        }
+        lib.bodies.items[b].moods.fit_brows(mut moved, at, n, h.shape)
+        for m in h.lashes {
+            moved.push(m)
+        }
+        g.free(h.moods[2])
+        h.moods[2] = g.fixed(moved)
+    }
 }
 priv fn skull_of(b: app.body.Body, s: app.shape.Shape) -> [[f32; 3]; 2] {
     let c = math.Vec3.new(0.0, b.eyes[0].at.y + 0.018, 0.012)
@@ -501,8 +537,7 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
         pieces.push(move piece)
         parts.push(move part)
     }
-    let face_guides = guides_of(lib.bodies.items[b].face, shape)
-    let brows = HairOnCard { guides: g.fixed(face_guides), points: lib.bodies.items[b].face.points.to_u32(), count: lib.bodies.items[b].face.guides.to_u32() }
+    let (moods, lashes) = moods_of(mut g, lib.bodies.items[b], body_rest, shape)
     let hair: Option<HairOnCard> = .None
     if hair_from is .Some(k) {
         let guides = cut_guides(lib.hair.items[k], shape, c)
@@ -512,12 +547,13 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
     let h = Hero {
         c: c.clone(), body: b, rig, look, out: [], hung: true, parts, pieces
         body_index: g.fixed(lib.bodies.items[b].tris)
-        bones_was: pose.bones.clone(), model_was: pose.model, sway, sway_was: sway, style: style_of(hair_name), hair, hair_from, brows
-        brow_guides: lib.bodies.items[b].brows.to_u32(), down: app.gpu.Buffer {}, down_face: 0u32, down_body: 0u32, skull: skull_of(lib.bodies.items[b], shape), eyes: eyes_of(lib.bodies.items[b])
-        mind: if known { old[0].mind } else { app.face.Mind.new() }, feel: app.face.Feel {}, watch: .None, moods: moods_of(mut g, lib.bodies.items[b], body_rest, shape)
+        bones_was: pose.bones.clone(), model_was: pose.model, sway, sway_was: sway, style: style_of(hair_name), hair, hair_from, brows: HairOnCard { guides: app.gpu.Buffer {}, points: 0u32, count: 0u32 }, lashes
+        brow_guides: 0u32, down: app.gpu.Buffer {}, down_face: 0u32, down_body: 0u32, skull: skull_of(lib.bodies.items[b], shape), eyes: eyes_of(lib.bodies.items[b])
+        mind: if known { old[0].mind } else { app.face.Mind.new() }, feel: app.face.Feel {}, watch: .None, moods
         version: -1.0, sole, stale: -1.0, bare: false, slid: 0.0, cut: shape.clone(), shape, body_rest, draw, pose
     }
     h.paint(lib, c)
+    h.grow_brows(mut g, lib, true)
     h.cover(mut g, lib)
     if fresh || !known || !old[0].c.has(app.pick.RIPS, c.pick(app.pick.RIPS)) {
         h.freshen()
@@ -661,8 +697,6 @@ pub fn Hero.sculpt(mut h: Hero, lib: app.library.Library, mut g: app.gpu.Gpu, c:
                 }
             }
         }
-        g.free(h.brows.guides)
-        h.brows.guides = g.fixed(guides_of(lib.bodies.items[b].face, shape))
         h.skull = skull_of(lib.bodies.items[b], shape)
         // Expressions are fitted again once the dial is let go: that takes longer than all the rest together, and
         // they only say how far the face moves from where it is.
@@ -676,7 +710,11 @@ pub fn Hero.sculpt(mut h: Hero, lib: app.library.Library, mut g: app.gpu.Gpu, c:
             h.hair = .Some(HairOnCard { guides: g.fixed(guides), ..x })
         }
     }
+    let other = new_brows(h.c, c)
     h.paint(lib, c)
+    if bent || other {
+        h.grow_brows(mut g, lib, other)
+    }
 }
 /// True when the clothes should be hung on the new shape.
 pub fn Hero.settle(mut h: Hero, dt: f32) -> bool {
@@ -710,8 +748,8 @@ priv fn Hero.cover(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library) ne
     for p in h.parts {
         bits |= p.bit
     }
-    // Nobody looks under a hem that is tucked in, nor under the fitted tank of the base layer.
-    let loose = if h.c.has(app.pick.TOP, "none") || h.c.tucked() { 0u32 } else { tops }
+    // Nobody looks under a hem that is tucked in, as that of a shirt always is, nor under the fitted tank of the base layer.
+    let loose = if h.c.has(app.pick.TOP, "none") || h.c.has(app.pick.TOP, "shirt") || h.c.tucked() { 0u32 } else { tops }
     let b = h.body
     let keep: Vec<u32> = Vec.with_capacity(lib.bodies.items[b].tris.len())
     for t in 0u64..(lib.bodies.items[b].tris.len() / 3u64) {

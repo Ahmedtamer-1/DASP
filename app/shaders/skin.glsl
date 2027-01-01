@@ -11,6 +11,24 @@ void carve(inout Relief r, vec3 at, vec3 n, float tile, float deep, int layer, f
     vec4 s = texture(texArray[t], vec3(uv, layer)); float k = much * w[i] * deep / tile; r.h += much * w[i] * s.x * deep;
     r.slope += k * (i == 0 ? vec3(0, s.z, s.y) : i == 1 ? vec3(s.y, 0, s.z) : vec3(s.y, s.z, 0)); r.fuzz += much * w[i] * max(s.w - dot(s.yz, s.yz), 0.) * deep * deep / (tile * tile); }
 }
+/* The brows of the app in Blood, which tells their shape in the guide before theirs; see brows.blood, whose `Cut.middle` and
+   `Cut.tall` this follows. `F.brow` is then below zero. The app in Rust paints them from a mark on the skin. */
+layout(buffer_reference, scalar) readonly buffer Brows { vec4 v[]; };
+vec3 brow_shade(vec3 base, vec2 p, float px) {
+  Brows b = Brows(uint64_t(F.brows)); vec4 span = b.v[0], line = b.v[1], tall = b.v[2]; float shade = b.v[3].x;
+  float u = (p.x - span.x) / (span.y - span.x), k = clamp(u, 0., 1.), peak = span.z;
+  if (shade <= 0. || u < -.08 || u > 1.08 || p.y < 0. || p.y > .045) return base;
+  float s = k < peak ? k / peak : (k - peak) / (1. - peak);
+  float y = k < peak ? mix(line.x, line.y, 1. - pow(max(1. - s, 0.), line.w)) : mix(line.y, line.z, pow(s, tall.w));
+  float h = k < peak ? mix(tall.x, tall.y, s) * mix(.72, 1., min(k / .12, 1.)) : mix(tall.y, tall.z, pow(s, 1.25));
+  float d = p.y - y, soft = max(.0011, px);
+  float cover = (1. - smoothstep(h * .5 - soft, h * .5 + soft * .6, abs(d))) * smoothstep(-.06, .14, u) * smoothstep(1.05, .88, u);
+  // Close by it is streaked as the hairs lie, and lighter, since they are drawn over it. Far away it stands for them.
+  float way = mix(1.2, .05, smoothstep(0., .45, k)), near = 1. - smoothstep(.00020, .00065, px);
+  vec2 q = mat2(cos(way), -sin(way), sin(way), cos(way)) * vec2(p.x, d);
+  float streak = mix(1., .35 + 1.3 * noise(q * vec2(700., 3200.)), near);
+  return mix(base, b.v[4].rgb * .62 + base * .22, clamp(cover * shade * streak * mix(1.75, 1.05, near), 0., .92));
+}
 /* A fold: a groove along a curve, `d` away from it. */
 float fold(float d, float w) { return -exp(-d * d / (w * w)); }
 
@@ -44,7 +62,8 @@ Look skin_look(vec3 base, vec4 mark, vec3 at, vec3 rn, vec3 N, mat3 turn, vec3 w
   float shaved = smoothstep(.08, .75, mark.z) * step(F.scalp, 1.5) * step(.5, F.scalp); ends = max(beard, shaved);
   base = mix(base, base * .62 + F.hairTint * .10, max(beard * .62, shaved * .95)); base = mix(base, F.hairTint * .7, ends * dots * .75); h += ends * dots * .00006;
   if (F.scalp > 1.5) base = mix(base, F.hairTint * .55 + base * .06, smoothstep(.02, .95, mark.z + .34 * (noise(at.xy * 1400.) - .5) * smoothstep(0., .2, mark.z)) * .90);   // Runs out softly into the forehead.
-  base = mix(base, F.hairTint * .5 + base * .30, mark.w * min(F.brow * mix(.62, .95, smoothstep(.0005, .0017, px)), 1.));
+  if (F.brow < 0.) { if (at.z < 0.) base = brow_shade(base, f.xy, px); }
+  else base = mix(base, F.hairTint * .5 + base * .30, mark.w * min(F.brow * mix(.62, .95, smoothstep(.0005, .0017, px)), 1.));
   // The relief. Which kind lies where follows the anatomy: big pores beside the nose, none on the lids.
   float lids = face * gauss(f.xy, vec2(.034, .002), vec2(.022, .017)), t_zone = face * max(nose, max(gauss(f.xy, vec2(.016, -.036), vec2(.016, .020)), .75 * gauss(f.xy, vec2(0., .045), vec2(.035, .022)))), much = F.pores * (1. - lip);
   Relief r = Relief(0., vec3(0.), 0.);

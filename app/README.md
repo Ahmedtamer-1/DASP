@@ -62,7 +62,7 @@ Two more are for checks. `--script steps.txt` plays written-down clicks and keys
 | `desk`, `stage`, `creator`, `ui`, `store` | The program in its window, what happens there, the creator, the interface, and what is saved |
 | `window`, `sound`, `pad` | The window, sound and controllers, each with a file for Linux (Xlib, ALSA, evdev) and one for Windows (Win32, waveOut, XInput) |
 | `pack`, `library`, `reader` | The packed characters and pictures, what has been read, and reading ahead on a second thread |
-| `character`, `shape`, `body`, `face` | What a character is, its dials, the body and garments, and expressions |
+| `character`, `shape`, `body`, `face`, `brows` | What a character is, its dials, the body and garments, expressions, and eyebrows |
 | `hero`, `sim`, `course` | A dressed character, the link to the simulation, and the course |
 | `gpu`, `vk_abi`, `memory`, `render`, `mesh` | Vulkan, and the renderer |
 | `voice`, `input`, `demo` | Sounds made on the spot, what the window tells the program, and the window check |
