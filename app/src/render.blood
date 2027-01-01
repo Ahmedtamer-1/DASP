@@ -1,0 +1,990 @@
+/// Draws a frame: points are moved on the card, drawn into a few pictures, lit in one of three ways, and finished.
+namespace app.render
+
+@repr(C)
+@derive(Copy)
+pub struct Lamp { dir: [f32; 3] = [0.0, 1.0, 0.0], size: f32 = 0.0, color: [f32; 3] = [0.0, 0.0, 0.0], tall: f32 = 0.0 }
+/// The same as `Frame` in common.glsl.
+@repr(C)
+@derive(Copy)
+struct Frame {
+    meshes: u64 = 0u64
+    guides: u64 = 0u64
+    brows: u64 = 0u64
+    roots: u64 = 0u64
+    body: u64 = 0u64
+    body_was: u64 = 0u64
+    body_index: u64 = 0u64
+    body_rest: u64 = 0u64
+    moody: u64 = 0u64
+    moods: u64 = 0u64
+    hair_moods: u64 = 0u64
+    vp: math.Mat4 = math.Mat4.IDENTITY
+    vp_flat: math.Mat4 = math.Mat4.IDENTITY
+    vp_was: math.Mat4 = math.Mat4.IDENTITY
+    inv: math.Mat4 = math.Mat4.IDENTITY
+    light_vp: math.Mat4 = math.Mat4.IDENTITY
+    model: math.Mat4 = math.Mat4.IDENTITY
+    model_was: math.Mat4 = math.Mat4.IDENTITY
+    bones: [f32; 264] = [0.0; 264]
+    bones_was: [f32; 264] = [0.0; 264]
+    eye: [f32; 3] = [0.0; 3]
+    time: f32 = 0.0
+    eye_was: [f32; 3] = [0.0; 3]
+    pixel: f32 = 0.0
+    lamps: [Lamp; 3] = [Lamp {}, Lamp {}, Lamp {}]
+    up: [f32; 3] = [0.0; 3]
+    exposure: f32 = 0.0
+    down: [f32; 3] = [0.0; 3]
+    fog: f32 = 0.0
+    back: [f32; 3] = [0.0; 3]
+    scene: i32 = 0
+    size: [i32; 2] = [0; 2]
+    count: u32 = 0u32
+    samples: u32 = 0u32
+    jitter: [f32; 2] = [0.0; 2]
+    lights: i32 = 0
+    frame_slot: i32 = 0
+    tan: [f32; 3] = [0.0; 3]
+    freckles: f32 = 0.0
+    lip_tint: [f32; 3] = [0.0; 3]
+    moles: f32 = 0.0
+    iris: [f32; 3] = [0.0; 3]
+    blush: f32 = 0.0
+    hair_tint: [f32; 3] = [0.0; 3]
+    scar: f32 = 0.0
+    eyes: [f32; 8] = [0.0; 8]
+    gaze: [f32; 2] = [0.0; 2]
+    scalp: f32 = 0.0
+    stubble: f32 = 0.0
+    brow: f32 = 0.0
+    pores: f32 = 0.0
+    age: f32 = 0.0
+    oil: f32 = 0.0
+    shade_tint: [f32; 3] = [0.0; 3]
+    shade_amount: f32 = 0.0
+    liner: f32 = 0.0
+    gloss: f32 = 0.0
+    flush: f32 = 0.0
+    veins: f32 = 0.0
+    sway: [[f32; 3]; 2] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    sway_was: [[f32; 3]; 2] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    skull: [[f32; 3]; 2] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    spin: f32 = 0.0
+    spin_was: f32 = 0.0
+    still: f32 = 0.0
+    grain: f32 = 0.0
+    skin_tex: i32 = 0
+    shadow_tex: i32 = 0
+    floor_y: f32 = 0.0
+    glare: f32 = 0.0
+    mood: [f32; 16] = [0.0; 16]
+    mood_was: [f32; 16] = [0.0; 16]
+}
+const FRAME_SIZE: u64 = 3248u64
+test "the card and the program agree on a frame" { assert std.mem.size_of<Frame>() == FRAME_SIZE }
+
+@repr(C)
+@derive(Copy)
+struct Push {
+    frame: u64 = 0u64
+    i: [u32; 4] = [0u32; 4]
+    v: [f32; 4] = [0.0; 4]
+    w: [f32; 4] = [0.0; 4]
+    p: u64 = 0u64
+    q: u64 = 0u64
+    r: u64 = 0u64
+}
+/// The same as `Quad` in ui.frag.
+@repr(C)
+@derive(Copy)
+pub struct Quad {
+    b: [f32; 4] = [0.0; 4]
+    clip: [f32; 4] = [0.0; 4]
+    from: [f32; 4] = [0.0; 4]
+    to: [f32; 4] = [0.0; 4]
+    uv: [f32; 4] = [0.0; 4]
+    radius: f32 = 0.0
+    width: f32 = 0.0
+    kind: f32 = 0.0
+    more: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum Light { Fast, Traced, Path }
+/// A place to stand in: three lamps, what comes from everywhere, and the wall behind.
+@derive(Copy)
+pub struct Place { lamps: [Lamp; 3], up: [f32; 3], down: [f32; 3], back: [f32; 3], ground: f32, exposure: f32 }
+pub const PLACE_NAMES: [str; 5] = ["Studio", "Soft", "Rim", "Golden", "Night"]
+pub const PLACES: [Place; 5] = [
+    Place {
+        lamps: [Lamp { dir: [-0.55, 0.62, -0.78], size: 0.30, tall: 0.30, color: [1.30, 1.25, 1.20] }, Lamp { dir: [0.90, 0.20, -0.55], size: 0.55, tall: 0.70, color: [0.15, 0.16, 0.18] }, Lamp { dir: [0.60, 0.55, 0.85], size: 0.25, tall: 0.60, color: [0.90, 0.93, 1.00] }]
+        up: [0.17, 0.176, 0.19], down: [0.10, 0.096, 0.092], back: [0.150, 0.152, 0.158], ground: 0.20, exposure: 0.86
+    }
+    Place {
+        lamps: [Lamp { dir: [-0.12, 0.42, -1.0], size: 0.85, tall: 0.65, color: [1.20, 1.18, 1.16] }, Lamp { dir: [0.95, 0.10, 0.10], size: 0.50, tall: 0.90, color: [0.30, 0.30, 0.31] }, Lamp { dir: [-0.95, 0.20, 0.35], size: 0.45, tall: 0.90, color: [0.34, 0.34, 0.35] }]
+        up: [0.42, 0.43, 0.44], down: [0.28, 0.275, 0.27], back: [0.52, 0.525, 0.53], ground: 0.55, exposure: 0.92
+    }
+    Place {
+        lamps: [Lamp { dir: [0.92, 0.35, 0.62], size: 0.16, tall: 0.75, color: [2.30, 2.32, 2.40] }, Lamp { dir: [-0.95, 0.30, 0.45], size: 0.16, tall: 0.75, color: [1.55, 1.58, 1.65] }, Lamp { dir: [-0.30, 0.45, -0.90], size: 0.25, tall: 0.25, color: [0.30, 0.29, 0.28] }]
+        up: [0.055, 0.057, 0.06], down: [0.030, 0.030, 0.030], back: [0.022, 0.022, 0.024], ground: 0.10, exposure: 1.15
+    }
+    Place {
+        lamps: [Lamp { dir: [0.85, 0.34, -0.55], size: 0.045, tall: 0.045, color: [2.35, 1.50, 0.84] }, Lamp { dir: [-0.70, 0.40, -0.60], size: 0.70, tall: 0.60, color: [0.17, 0.22, 0.34] }, Lamp { dir: [-0.55, 0.35, 0.90], size: 0.20, tall: 0.50, color: [0.62, 0.45, 0.34] }]
+        up: [0.22, 0.24, 0.31], down: [0.20, 0.145, 0.10], back: [0.34, 0.235, 0.165], ground: 0.24, exposure: 0.95
+    }
+    Place {
+        lamps: [Lamp { dir: [-0.72, 0.42, -0.62], size: 0.10, tall: 0.50, color: [0.42, 0.62, 1.15] }, Lamp { dir: [0.90, 0.10, 0.40], size: 0.10, tall: 0.80, color: [1.60, 0.52, 0.72] }, Lamp { dir: [0.10, 0.90, 0.30], size: 0.50, tall: 0.50, color: [0.22, 0.26, 0.42] }]
+        up: [0.07, 0.085, 0.14], down: [0.045, 0.04, 0.06], back: [0.030, 0.034, 0.055], ground: 0.10, exposure: 1.10
+    }
+]
+pub fn floor_of(place: u64) -> [f32; 3] {
+    let l = std.f32.max(PLACES[place].back[0], 0.02) * 1.15 + PLACES[place].ground * 0.25
+    [l, l, l * 1.01]
+}
+
+/// What one frame should show.
+@derive(Copy)
+pub struct View {
+    /// Without the shift that smooths edges.
+    vp: math.Mat4 = math.Mat4.IDENTITY
+    eye: math.Vec3 = math.Vec3.ZERO
+    /// Height of the view at a distance of 1, halved.
+    fov_scale: f32 = 0.5
+    light: Light = .Fast
+    /// A studio, or the course with its evening sky.
+    place: Option<u64> = .None
+    focus: math.Vec3 = math.Vec3.ZERO
+    time: f32 = 0.0
+    flare: f32 = 0.0
+    /// Nothing moves, so that frames may be averaged for long.
+    still: bool = false
+    /// Start over: the view jumped.
+    cut: bool = false
+    hair: f32 = 1.0
+}
+
+struct Targets {
+    w: u32
+    h: u32
+    flat: Vec<app.gpu.Image> // Base, normal, more, geometry, motion.
+    depth: app.gpu.Image
+    /// Diffuse and shiny: fresh, smoothed over time (two in turns), smoothed over space, and a spare.
+    light: Vec<[app.gpu.Image; 2]>
+    past: [app.gpu.Image; 2] // Depth and kind.
+    hdr: app.gpu.Image
+    steady: [app.gpu.Image; 2]
+    sum: app.gpu.Image
+    blur: Vec<app.gpu.Image>
+}
+struct Turn {
+    cmd: u64
+    fence: u64
+    acquired: u64
+    frames: app.gpu.Buffer
+    meshes: app.gpu.Buffer
+    instances: app.gpu.Buffer
+    quads: app.gpu.Buffer
+    scene: app.gpu.Accel
+}
+struct Programs {
+    pose: u64
+    refine: u64
+    mane: u64
+    light: [u64; 3]
+    smooth: [u64; 2]
+    compose: u64
+    steady: u64
+    blur: [u64; 2]
+    mesh: u64
+    mesh_shade: u64
+    strand: u64
+    strand_shade: u64
+    down: u64
+}
+/// Hair as ribbons, for rays to meet.
+struct Mane { points: [app.gpu.Buffer; 2], index: app.gpu.Buffer, tris: u32, count: u32, rows: u32, accel: app.gpu.Accel, guides: u64 }
+const MANE_STRANDS: u32 = 1500u32
+const MOST_SAMPLES: u64 = 8u64
+pub const MOST_QUADS: u64 = 12000u64
+const MOST_MESHES: u64 = 512u64
+const SHADE: u32 = 2048u32
+const HDR: u32 = 97u32
+
+pub struct Renderer {
+    pub gpu: app.gpu.Gpu
+    priv assets: str
+    priv programs: Programs
+    priv finish: u64
+    priv ui: u64
+    priv format: u32
+    priv slots: Vec<app.gpu.Slot>
+    priv t: Option<Targets>
+    priv relief: app.gpu.Image
+    priv shadow: app.gpu.Image
+    priv turns: Vec<Turn>
+    priv done: Vec<u64>
+    pub swap: Option<app.gpu.Swap>
+    priv shot: app.gpu.Image = app.gpu.Image {}
+    priv shot_slot: app.gpu.Slot
+    priv times: u64
+    pub gpu_ms: f32 = 0.0
+    priv asked: [bool; 2] = [false, false]
+    pub count: u32 = 0u32
+    pub samples: u32 = 0u32
+    pub per_frame: u32 = 1u32
+    priv vp_was: math.Mat4 = math.Mat4.IDENTITY
+    priv eye_was: math.Vec3 = math.Vec3.ZERO
+    priv mane: Option<Mane> = .None
+    priv shown: Light = .Fast
+    priv last_quick: u64 = 0u64
+    pub scale: f32 = 1.0
+    priv fresh: bool = true
+    /// Another color behind everything, and no floor to be seen. For pictures that are cut out.
+    pub backdrop: Option<f32> = .None
+    pub atlas: u32 = 0u32
+}
+fn spv(assets: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { app.pack.Trouble } { app.pack.own_file(assets, "shaders/$name.spv")? }
+fn flat_formats() -> Vec<u32> { [HDR, HDR, HDR, HDR, app.vk.FORMAT_R16G16_SFLOAT] }
+
+pub fn Renderer.new(move gpu: app.gpu.Gpu, assets: str, format: u32) -> Renderer needs { app.gpu.Card, std.Unsafe, std.sys.Fs } fails { app.pack.Trouble } {
+    let g = move gpu
+    let light: [u64; 3] = [g.compute(spv(assets, "light.comp")?, 0u32), 0u64, 0u64]
+    if g.rays {
+        let code = spv(assets, "light.comp.rays")?
+        light[1] = g.compute(code, 1u32)
+        light[2] = g.compute(code, 2u32)
+    }
+    let smooth = spv(assets, "smooth.comp")?
+    let blur = spv(assets, "blur.comp")?
+    let mesh = spv(assets, "mesh.vert")?
+    let mesh_f = spv(assets, "mesh.frag")?
+    let strand = spv(assets, "strand.vert")?
+    let strand_f = spv(assets, "strand.frag")?
+    let all = flat_formats()
+    let programs = Programs {
+        pose: g.compute(spv(assets, "pose.comp")?, 0u32)
+        refine: g.compute(spv(assets, "refine.comp")?, 0u32)
+        mane: g.compute(spv(assets, "mane.comp")?, 0u32)
+        light
+        smooth: [g.compute(smooth, 0u32), g.compute(smooth, 1u32)]
+        compose: g.compute(spv(assets, "compose.comp")?, 0u32)
+        steady: g.compute(spv(assets, "steady.comp")?, 0u32)
+        blur: [g.compute(blur, 0u32), g.compute(blur, 1u32)]
+        mesh: g.draw(mesh, mesh_f, all, true, false, false, 0u32)
+        mesh_shade: g.draw(mesh, mesh_f, [], true, false, false, 1u32)
+        strand: g.draw(strand, strand_f, all, true, true, false, 0u32)
+        strand_shade: g.draw(strand, [], [], true, true, false, 1u32)
+        down: g.draw(spv(assets, "down.vert")?, strand_f, all, true, true, false, 0u32)
+    }
+    let slots: Vec<app.gpu.Slot> = []
+    for _ in 0u64..28u64 {
+        slots.push(g.slot())
+    }
+    let side = 1024u32
+    let relief_slot = g.slot()
+    let relief = g.image(side, side, HDR, 11u32, 4u32, relief_slot, .Repeat, true)
+    let make = g.compute(spv(assets, "relief.comp")?, 0u32)
+    let c = g.begin_now()
+    g.bind(c)
+    g.dispatch(c, make, Push { i: [relief.store, 0u32, 0u32, 0u32] }, side / 8u32, side / 8u32, 4u32)
+    g.barrier(c)
+    g.mipmap(c, relief)
+    g.end_now(c)
+    let shadow_slot = g.slot()
+    let shadow = g.target(SHADE, SHADE, app.vk.FORMAT_D32_SFLOAT, shadow_slot, .Nearest)
+    let turns: Vec<Turn> = []
+    for _ in 0u64..app.gpu.FRAMES {
+        turns.push(Turn {
+            cmd: g.commands(), fence: g.fence(true), acquired: g.semaphore()
+            frames: g.buffer(MOST_SAMPLES * FRAME_SIZE, 0u32, .Upload)
+            meshes: g.buffer(MOST_MESHES * std.mem.size_of<app.mesh.Mesh>(), 0u32, .Upload)
+            instances: if g.rays { g.buffer(MOST_MESHES * 64u64, app.vk.BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, .Upload) } else { app.gpu.Buffer {} }
+            quads: g.buffer(MOST_QUADS * std.mem.size_of<Quad>(), 0u32, .Upload)
+            scene: app.gpu.Accel {}
+        })
+    }
+    let shot_slot = g.slot()
+    let times = g.clocks(2u32 * app.gpu.FRAMES.to_u32())
+    let finish = screen_program(mut g, assets, "finish", format, false)?
+    let ui = screen_program(mut g, assets, "ui", format, true)?
+    Renderer { gpu: move g, assets: assets.clone(), programs, finish, ui, format, slots, t: .None, relief, shadow, turns, done: [], swap: .None, shot_slot, times }
+}
+fn screen_program(mut g: app.gpu.Gpu, assets: str, name: str, format: u32, over: bool) -> u64 needs { app.gpu.Card, std.Unsafe, std.sys.Fs } fails { app.pack.Trouble } {
+    g.draw(spv(assets, "$name.vert")?, spv(assets, "$name.frag")?, [format], false, over, over, 0u32)
+}
+/// Measures the window again.
+pub fn Renderer.resize(mut r: Renderer, w: u32, h: u32, sync: bool) needs { app.gpu.Card, std.Unsafe, std.sys.Fs } fails { app.pack.Trouble } {
+    let old = std.mem.replace(mut r.swap, move Option.None<app.gpu.Swap>)
+    r.swap = r.gpu.swap(w, h, sync, move old)
+    if r.swap is .Some(s) {
+        while r.done.len() < s.images.len() {
+            r.done.push(r.gpu.semaphore())
+        }
+        if s.format != r.format {
+            r.format = s.format
+            r.finish = screen_program(mut r.gpu, r.assets, "finish", s.format, false)?
+            r.ui = screen_program(mut r.gpu, r.assets, "ui", s.format, true)?
+        }
+    }
+}
+fn Renderer.targets(mut r: Renderer, w: u32, h: u32) needs { app.gpu.Card, std.Unsafe } {
+    if r.t is .Some(t) {
+        if t.w == w && t.h == h {
+            return
+        }
+        r.gpu.idle()
+        for i in t.flat {
+            r.gpu.free_image(i)
+        }
+        for p in t.light {
+            r.gpu.free_image(p[0])
+            r.gpu.free_image(p[1])
+        }
+        for i in t.blur {
+            r.gpu.free_image(i)
+        }
+        for i in [t.depth, t.past[0], t.past[1], t.hdr, t.steady[0], t.steady[1], t.sum] {
+            r.gpu.free_image(i)
+        }
+    }
+    let all = flat_formats()
+    let flat: Vec<app.gpu.Image> = []
+    for i in 0u64..5u64 {
+        flat.push(r.gpu.target(w, h, all[i], r.slots[i], .Nearest))
+    }
+    let light: Vec<[app.gpu.Image; 2]> = []
+    for i in 0u64..5u64 {
+        light.push([r.gpu.target(w, h, HDR, r.slots[6u64 + i * 2u64], .Nearest), r.gpu.target(w, h, HDR, r.slots[7u64 + i * 2u64], .Nearest)])
+    }
+    let blur: Vec<app.gpu.Image> = []
+    for i in 0u32..6u32 {
+        blur.push(r.gpu.target(std.num.max(w >> (i + 1u32), 4u32), std.num.max(h >> (i + 1u32), 4u32), HDR, r.slots[22u64 + i.to_u64()], .Clamp))
+    }
+    r.t = .Some(Targets {
+        w, h, flat, light, blur
+        depth: r.gpu.target(w, h, app.vk.FORMAT_D32_SFLOAT, r.slots[5], .Nearest)
+        past: [r.gpu.target(w, h, app.vk.FORMAT_R32G32_SFLOAT, r.slots[16], .Nearest), r.gpu.target(w, h, app.vk.FORMAT_R32G32_SFLOAT, r.slots[17], .Nearest)]
+        hdr: r.gpu.target(w, h, HDR, r.slots[18], .Clamp)
+        steady: [r.gpu.target(w, h, HDR, r.slots[19], .Clamp), r.gpu.target(w, h, HDR, r.slots[20], .Clamp)]
+        sum: r.gpu.target(w, h, app.vk.FORMAT_R32G32B32A32_SFLOAT, r.slots[21], .Clamp)
+    })
+    r.fresh = true
+}
+/// Draws a frame into the window. Gives false when the window has to be measured again. There is at most one hero.
+pub fn Renderer.window(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mut things: Vec<app.mesh.Piece>, quads: Vec<Quad>, unit: f32) -> bool needs { app.gpu.Card, std.Unsafe } {
+    let .Some(s) = r.swap else { return false }
+    let raw = s.raw
+    let w = s.w
+    let h = s.h
+    let images = s.images.clone()
+    let faces = s.faces.clone()
+    let k = r.count.to_u64() % app.gpu.FRAMES
+    r.gpu.wait(r.turns[k].fence)
+    let i = r.gpu.acquire(raw, r.turns[k].acquired) ?? std.u64.MAX
+    if i == std.u64.MAX {
+        return false
+    }
+    let c = r.record(view, mut hero, mut things, quads, unit, w, h, images[i], faces[i])
+    r.gpu.relayout(c, images[i], app.vk.IMAGE_ASPECT_COLOR, app.vk.IMAGE_LAYOUT_GENERAL, app.vk.IMAGE_LAYOUT_PRESENT_SRC_KHR)
+    r.gpu.lower(r.turns[k].fence)
+    r.gpu.submit(c, r.turns[k].acquired, r.done[i], r.turns[k].fence)
+    let good = r.gpu.present(raw, i, r.done[i])
+    r.after()
+    good
+}
+/// Draws a frame into a picture, and gives its pixels when asked to.
+pub fn Renderer.picture(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mut things: Vec<app.mesh.Piece>, quads: Vec<Quad>, unit: f32, w: u32, h: u32, read: bool) -> Vec<u8> needs { app.gpu.Card, std.Unsafe } {
+    if r.shot.w != w || r.shot.h != h {
+        r.gpu.idle()
+        r.gpu.free_image(r.shot)
+        r.shot = r.gpu.target(w, h, r.format, r.shot_slot, .Clamp)
+    }
+    let k = r.count.to_u64() % app.gpu.FRAMES
+    r.gpu.wait(r.turns[k].fence)
+    let c = r.record(view, mut hero, mut things, quads, unit, w, h, 0u64, r.shot.face)
+    let out: Vec<u8> = []
+    let bytes = w.to_u64() * h.to_u64() * 4u64
+    let back = app.gpu.Buffer {}
+    if read {
+        back = r.gpu.buffer(bytes, app.vk.BUFFER_USAGE_TRANSFER_DST, .Readback)
+        r.gpu.barrier(c)
+        r.gpu.copy_out(c, r.shot, back)
+    }
+    r.gpu.lower(r.turns[k].fence)
+    r.gpu.submit(c, 0u64, 0u64, r.turns[k].fence)
+    if read {
+        r.gpu.wait(r.turns[k].fence)
+        out = back.bytes(bytes)
+        r.gpu.free(back)
+        if r.format == app.vk.FORMAT_B8G8R8A8_UNORM {
+            for i in 0u64..(bytes / 4u64) {
+                let x = out[i * 4u64]
+                out[i * 4u64] = out[i * 4u64 + 2u64]
+                out[i * 4u64 + 2u64] = x
+            }
+        }
+    }
+    r.after()
+    out
+}
+@overflow(wrap)
+fn Renderer.after(mut r: Renderer) needs { app.gpu.Card, std.Unsafe } {
+    r.count += 1u32
+    r.gpu.clock += 1u64
+    r.gpu.sweep(false)
+    r.gpu.pad.clear()
+}
+@overflow(wrap)
+fn chance_of(count: u32, round: u32) -> u32 { count * MOST_SAMPLES.to_u32() + round }
+fn groups(n: u32, of: u32) -> u32 { (n + of - 1u32) / of }
+/// Nothing of a simulated piece can be drawn before its first step.
+fn blank(p: app.mesh.Piece) -> bool { p.tris == 0u32 || p.posed && p.sim && p.next.is_empty() }
+
+fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mut things: Vec<app.mesh.Piece>, quads: Vec<Quad>, unit: f32, ow: u32, oh: u32, window: u64, out: u64) -> u64 needs { app.gpu.Card, std.Unsafe } {
+    let light = if r.gpu.rays { view.light } else { Light.Fast }
+    let w = std.num.max((ow.to_f32() * r.scale).to_u32(), 16u32)
+    let h = std.num.max((oh.to_f32() * r.scale).to_u32(), 16u32)
+    r.targets(w, h)
+    let k = r.count.to_u64() % app.gpu.FRAMES
+    let now = (r.count % 2u32).to_u64()
+    let past = 1u64 - now
+    // Path tracing averages while nothing moves. Until then, and while it starts, the ray traced picture stays.
+    let paths = light == .Path && view.still
+    if !paths || view.cut || r.fresh {
+        r.samples = 0u32
+    }
+    let traced = light != .Fast
+    let how: Light = if traced { .Traced } else { .Fast }
+    let quick = !paths || r.samples < 24u32
+    if how != r.shown {
+        r.fresh = true
+        r.shown = how
+    }
+    let fresh = r.fresh || view.cut
+    if fresh {
+        r.vp_was = view.vp
+        r.eye_was = view.eye
+    }
+    // The card's time for the frame before the last.
+    if r.asked[k] {
+        if r.gpu.took(r.times, k.to_u32() * 2u32) is .Some(ms) {
+            r.gpu_ms += (ms - r.gpu_ms) * (if r.gpu_ms == 0.0 { 1.0 } else { 0.1 })
+            if paths && r.samples > 0u32 {
+                if ms < 9.0 {
+                    r.per_frame = std.num.min(r.per_frame + 1u32, MOST_SAMPLES.to_u32())
+                } else if ms > 15.0 {
+                    r.per_frame = std.num.max(r.per_frame, 2u32) - 1u32
+                }
+            }
+        }
+    }
+    r.asked[k] = true
+    let rounds = if paths && r.samples > 0u32 && r.samples < 4096u32 { r.per_frame } else { 1u32 }
+
+    let c = r.turns[k].cmd
+    r.gpu.pad.clear()
+    r.gpu.record(c)
+    app.vk.Vk.cmd_reset_query_pool(c, r.times, k.to_u32() * 2u32, 2u32)
+    app.vk.Vk.cmd_write_timestamp2(c, 1u64, r.times, k.to_u32() * 2u32)
+    r.gpu.bind(c)
+    r.gpu.barrier(c)
+
+    // --- What the frame is about ---
+    let mane_wanted = traced && !hero.is_empty() && hero[0].hair.is_some()
+    if mane_wanted {
+        r.prepare_mane(hero[0].hair)
+    }
+    let f = r.about(view, hero, w, h, light, k)
+    f.still = if fresh { -1.0 } else if view.still { 1.0 } else { 0.0 }
+    let hair_info = HairInfo {}
+    // Everything in one list while the frame is made: what belongs to the hero first. `list` are those that show.
+    let all: Vec<app.mesh.Piece> = []
+    if !hero.is_empty() {
+        if !hero[0].bare {
+            hair_info = HairInfo.new(hero[0], view, oh.to_f32() * r.scale)
+        }
+        all = std.mem.take(mut hero[0].pieces)
+    }
+    let own = all.len()
+    all.append_move(std.mem.take(mut things))
+    let list: Vec<u64> = []
+    let heroes = false
+    for i in 0u64..all.len() {
+        if !all[i].hidden {
+            heroes = heroes || i < own
+            list.push(i)
+        }
+    }
+    assert list.len() < MOST_MESHES
+    let frame_at = r.turns[k].frames.at
+    f.meshes = r.turns[k].meshes.at
+
+    // --- Points ---
+    let frozen = paths && r.samples > 0u32
+    let data: Vec<app.mesh.Mesh> = Vec.with_capacity(list.len() + 1u64)
+    for i in list {
+        let posed = all[i].posed
+        let sim = all[i].sim
+        if sim && posed && !all[i].next.is_empty() {
+            if all[i].up[k].raw == 0u64 {
+                let usage = r.gpu.geometry_usage()
+                all[i].up[k] = r.gpu.buffer(all[i].next.len() * 4u64, usage, .Upload)
+            }
+            all[i].up[k].write_f32(0u64, all[i].next)
+        } else if sim && !posed {
+            all[i].live[now].write_f32(0u64, all[i].next)
+        }
+        let moving = posed || sim
+        let m = all[i].mesh
+        m.rest = all[i].rest.at
+        m.live = all[i].live[if moving { now } else { 0u64 }].at
+        m.was = all[i].live[if moving { past } else { 0u64 }].at
+        m.index = all[i].index.at
+        if fresh {
+            m.was = m.live
+            m.model_was = m.model
+        }
+        data.push(m)
+    }
+    if mane_wanted {
+        if r.mane is .Some(m) {
+            let at = m.points[now].at
+            data.push(app.mesh.Mesh { mode: 6, live: at, was: at, rest: at, index: m.index.at })
+        }
+    }
+    r.turns[k].meshes.write(0u64, data)
+    if heroes {
+        f.body = data[0].live
+        f.body_was = data[0].was
+        f.body_rest = data[0].rest
+    }
+    // Several frames' worth of chance for path tracing, otherwise one.
+    for n in 0u32..rounds {
+        let i = (if paths { r.samples + n } else { r.count }) % 1024u32 + 1u32
+        f.jitter = [halton(i, 2u32) - 0.5, halton(i, 3u32) - 0.5]
+        f.vp = math.Mat4.from_translation(math.Vec3.new(2.0 * f.jitter[0] / w.to_f32(), -2.0 * f.jitter[1] / h.to_f32(), 0.0)).mul(view.vp)
+        f.inv = f.vp.try_inverse() ?? math.Mat4.IDENTITY
+        f.count = chance_of(r.count, n)
+        f.samples = r.samples + n
+        r.turns[k].frames.write(n.to_u64() * FRAME_SIZE, [f])
+    }
+    for i in list {
+        if !all[i].posed {
+            continue
+        }
+        let from = if all[i].sim { all[i].up[k].at } else { 0u64 }
+        if all[i].sim && from == 0u64 {
+            continue
+        }
+        let n = all[i].count
+        let to = all[i].live[now].at
+        if all[i].fine is .Some(x) {
+            n = x.count
+            to = x.coarse.at
+        }
+        let tucked = all[i].mask == app.mesh.CLOTH && all[i].mesh.cut >= 30
+        let kind = if all[i].sim { 2u32 } else if all[i].mask == app.mesh.BODY { 1u32 } else { 0u32 }
+        r.gpu.dispatch(c, r.programs.pose, Push { frame: frame_at, i: [n, kind, 0u32, 0u32], v: [all[i].mesh.pull, if tucked { all[i].mesh.tuck } else { -9.0 }, 0.0, 0.0], p: all[i].rest.at, q: to, r: from }, groups(n, 64u32), 1u32, 1u32)
+    }
+    r.gpu.barrier(c)
+    for i in list {
+        if all[i].fine is .Some(x) && (!all[i].sim || all[i].up[k].raw != 0u64) {
+            r.gpu.dispatch(c, r.programs.refine, Push { frame: frame_at, i: [x.count, all[i].count, 0u32, 0u32], p: x.coarse.at, q: all[i].live[now].at, r: x.links.at }, groups(all[i].count, 64u32), 1u32, 1u32)
+        }
+    }
+    if mane_wanted && !hair_info.draws.is_empty() && !frozen && r.mane is .Some(m) {
+        let i = hair_info
+        r.gpu.dispatch(c, r.programs.mane, Push { frame: frame_at, i: [i.points, 0u32, i.guides, m.rows], v: [0.0016, i.spread, i.tip, i.frizz], w: [i.loose, i.ragged, 0.0, 0.0], p: m.points[now].at, q: m.count.to_u64() }, groups(m.count, 64u32), 1u32, 1u32)
+    }
+    r.gpu.barrier(c)
+
+    // --- What rays meet ---
+    if traced && !frozen {
+        let instances: Vec<[u32; 16]> = []
+        for n in 0u64..list.len() {
+            let i = list[n]
+            if all[i].mask == app.mesh.NEVER || blank(all[i]) {
+                continue
+            }
+            let moving = all[i].posed || all[i].sim
+            if moving || all[i].accel.raw == 0u64 {
+                r.gpu.mesh_accel(c, mut all[i].accel, all[i].live[if moving { now } else { 0u64 }].at, all[i].count, 32u64, all[i].index.at, all[i].tris, moving)
+            }
+            instances.push(instance(all[i].mesh.model, n.to_u32(), all[i].mask, all[i].accel.at))
+        }
+        if mane_wanted {
+            if std.mem.take(mut r.mane) is .Some(m) {
+                r.gpu.mesh_accel(c, mut m.accel, m.points[now].at, m.count, 32u64, m.index.at, m.tris, true)
+                instances.push(instance(math.Mat4.IDENTITY, list.len().to_u32(), app.mesh.MANE, m.accel.at))
+                r.mane = .Some(m)
+            }
+        }
+        r.gpu.barrier(c)
+        r.turns[k].instances.write(0u64, instances)
+        r.gpu.scene_accel(c, mut r.turns[k].scene, r.turns[k].instances.at, instances.len().to_u32(), MOST_MESHES.to_u32(), k.to_u32())
+        r.gpu.barrier(c)
+    }
+
+    // --- Shadow map ---
+    if !traced {
+        r.gpu.begin(c, [], r.shadow.face, SHADE, SHADE)
+        r.draw_all(c, all, list, frame_at, true)
+        r.strands(c, hair_info, frame_at, true)
+        app.vk.Vk.cmd_end_rendering(c)
+        r.gpu.barrier(c)
+    }
+    // --- Surfaces and light ---
+    let .Some(t) = std.mem.take(mut r.t) else { return c }
+    let gx = groups(w, 8u32)
+    let gy = groups(h, 8u32)
+    let flat = [t.flat[0].tex, t.flat[1].tex, t.flat[2].tex, t.depth.tex]
+    let around = [t.depth.tex, t.flat[1].tex, t.flat[4].tex, t.flat[0].tex]
+    for n in 0u32..rounds {
+        let frame = frame_at + n.to_u64() * FRAME_SIZE
+        if paths && r.samples >= 4096u32 {
+            break
+        }
+        r.gpu.begin(c, [t.flat[0].face, t.flat[1].face, t.flat[2].face, t.flat[3].face, t.flat[4].face], t.depth.face, w, h)
+        r.draw_all(c, all, list, frame, false)
+        r.strands(c, hair_info, frame, false)
+        if !hair_info.down.is_empty() {
+            app.vk.Vk.cmd_bind_pipeline(c, 0u32, r.programs.down)
+            for d in hair_info.down {
+                r.gpu.push(c, Push { frame, i: [0u32, 0u32, 0u32, 2u32], v: d.v, w: d.w })
+                app.vk.Vk.cmd_draw(c, 10u32, d.strands, 0u32, d.first)
+            }
+        }
+        app.vk.Vk.cmd_end_rendering(c)
+        r.gpu.barrier(c)
+        let lit = Push { frame, i: flat, v: [t.flat[3].tex.to_f32(), t.light[0][0].store.to_f32(), t.light[0][1].store.to_f32(), t.sum.store.to_f32()] }
+        if n == 0u32 && quick {
+            r.gpu.dispatch(c, r.programs.light[if traced { 1u64 } else { 0u64 }], lit, gx, gy, 1u32)
+            r.gpu.barrier(c)
+            let d = t.light[0]
+            if traced {
+                let over = t.light[1u64 + now]
+                let before = t.light[1u64 + past]
+                r.gpu.dispatch(c, r.programs.smooth[0], Push { frame, i: around, v: [d[0].tex.to_f32(), d[1].tex.to_f32(), over[0].store.to_f32(), over[1].store.to_f32()], w: [before[0].tex.to_f32(), before[1].tex.to_f32(), t.past[past].tex.to_f32(), 0.0] }, gx, gy, 1u32)
+                r.gpu.barrier(c)
+                d = over
+                let steps: [f32; 4] = [1.0, 2.0, 4.0, 1.0]
+                for s in 0u64..4u64 {
+                    let o = t.light[3u64 + s % 2u64]
+                    r.gpu.dispatch(c, r.programs.smooth[1], Push { frame, i: around, v: [d[0].tex.to_f32(), d[1].tex.to_f32(), o[0].store.to_f32(), o[1].store.to_f32()], w: [0.0, 0.0, 0.0, steps[s]] }, gx, gy, 1u32)
+                    r.gpu.barrier(c)
+                    d = o
+                }
+            }
+            r.gpu.dispatch(c, r.programs.compose, Push { frame, i: [t.flat[0].tex, t.flat[1].tex, t.depth.tex, t.hdr.store], v: [d[0].tex.to_f32(), d[1].tex.to_f32(), t.flat[2].tex.to_f32(), t.past[now].store.to_f32()] }, gx, gy, 1u32)
+            r.gpu.barrier(c)
+            r.gpu.dispatch(c, r.programs.steady, Push { frame, i: [t.hdr.tex, t.steady[past].tex, t.steady[now].store, t.flat[4].tex], v: [t.depth.tex.to_f32(), 0.0, 0.0, 0.0] }, gx, gy, 1u32)
+            r.gpu.barrier(c)
+        }
+        if paths {
+            r.gpu.dispatch(c, r.programs.light[2], lit, gx, gy, 1u32)
+            r.gpu.barrier(c)
+        }
+    }
+    if paths {
+        r.samples = std.num.min(r.samples + rounds, 4096u32)
+    }
+    // While only paths are traced, the quick picture stays where it was last written.
+    let shown = if quick { now } else { r.last_quick }
+    r.last_quick = shown
+    let main = if paths { t.sum.tex } else { t.steady[shown].tex }
+    let mix = if paths { std.f32.clamp((r.samples.to_f32() - 4.0) / 28.0, 0.0, 1.0) } else { 1.0 }
+    let source = if mix > 0.5 { main } else { t.steady[shown].tex }
+    // --- Glow, and the blur behind glass ---
+    let n = t.blur.len()
+    for i in 0u64..n {
+        let b = t.blur[i]
+        r.gpu.dispatch(c, r.programs.blur[0], Push { frame: frame_at, i: [if i == 0u64 { source } else { t.blur[i - 1u64].tex }, b.store, if i == 0u64 { 1u32 } else { 0u32 }, 0u32] }, groups(b.w, 8u32), groups(b.h, 8u32), 1u32)
+        r.gpu.barrier(c)
+    }
+    for j in 1u64..n {
+        let b = t.blur[n - 1u64 - j]
+        r.gpu.dispatch(c, r.programs.blur[1], Push { frame: frame_at, i: [t.blur[n - j].tex, b.store, 0u32, 0u32], v: [0.72, 0.0, 0.0, 0.0] }, groups(b.w, 8u32), groups(b.h, 8u32), 1u32)
+        r.gpu.barrier(c)
+    }
+    // --- The screen ---
+    if window != 0u64 {
+        r.gpu.relayout(c, window, app.vk.IMAGE_ASPECT_COLOR, 0u32, app.vk.IMAGE_LAYOUT_GENERAL)
+    }
+    r.gpu.begin(c, [out], 0u64, ow, oh)
+    app.vk.Vk.cmd_bind_pipeline(c, 0u32, r.finish)
+    let sharp = if paths && mix >= 1.0 { 0.0 } else { 1.0 }
+    r.gpu.push(c, Push { frame: frame_at, i: [main, t.blur[0].tex, t.depth.tex, t.steady[shown].tex], v: [sharp, mix, 0.0, 0.0] })
+    app.vk.Vk.cmd_draw(c, 3u32, 1u32, 0u32, 0u32)
+    if !quads.is_empty() {
+        let many = std.num.min(quads.len(), MOST_QUADS)
+        r.turns[k].quads.write(0u64, quads.view_of()[0u64..many])
+        app.vk.Vk.cmd_bind_pipeline(c, 0u32, r.ui)
+        r.gpu.push(c, Push { frame: frame_at, i: [r.atlas, t.blur[2].tex, 0u32, 0u32], v: [ow.to_f32(), oh.to_f32(), unit, 0.0], p: r.turns[k].quads.at })
+        app.vk.Vk.cmd_draw(c, 4u32, many.to_u32(), 0u32, 0u32)
+    }
+    app.vk.Vk.cmd_end_rendering(c)
+    app.vk.Vk.cmd_write_timestamp2(c, 65536u64, r.times, k.to_u32() * 2u32 + 1u32)
+    r.gpu.barrier(c)
+    r.t = .Some(t)
+    r.vp_was = view.vp
+    r.eye_was = view.eye
+    r.fresh = false
+    // Everything back to whom it belongs to.
+    let rest: Vec<app.mesh.Piece> = []
+    try {
+        while all.len() > own {
+            rest.push(all.pop()?)
+        }
+    } catch { std.NotFound { .. } => {} }
+    rest.reverse()
+    things = move rest
+    if !hero.is_empty() {
+        hero[0].pieces = move all
+        hero[0].rest()
+    }
+    c
+}
+/// One thing for the scene that rays meet: how it stands, its number, its kind, and its structure.
+fn instance(m: math.Mat4, number: u32, mask: u32, at: u64) -> [u32; 16] {
+    let bits = [
+        m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x, m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y
+        m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z
+    ]
+    let o: [u32; 16] = [0u32; 16]
+    for i in 0u64..12u64 {
+        o[i] = bits[i].to_bits()
+    }
+    o[12] = number | (mask << 24u32)
+    o[13] = 1u32 << 24u32 // Both sides count.
+    o[14] = (at & 0xffff_ffffu64).to_u32()
+    o[15] = (at >> 32u64).to_u32()
+    o
+}
+fn Renderer.draw_all(mut r: Renderer, c: u64, all: Vec<app.mesh.Piece>, list: Vec<u64>, frame: u64, shade: bool) needs { app.gpu.Card, std.Unsafe } {
+    app.vk.Vk.cmd_bind_pipeline(c, 0u32, if shade { r.programs.mesh_shade } else { r.programs.mesh })
+    for n in 0u64..list.len() {
+        let i = list[n]
+        if blank(all[i]) {
+            continue
+        }
+        r.gpu.push(c, Push { frame, i: [n.to_u32(), 0u32, 0u32, 0u32] })
+        app.vk.Vk.cmd_bind_index_buffer(c, all[i].index.raw, 0u64, 1u32)
+        app.vk.Vk.cmd_draw_indexed(c, all[i].tris * 3u32, 1u32, 0u32, 0i32, 0u32)
+    }
+}
+fn Renderer.strands(mut r: Renderer, c: u64, info: HairInfo, frame: u64, shade: bool) needs { app.gpu.Card, std.Unsafe } {
+    if info.draws.is_empty() {
+        return
+    }
+    app.vk.Vk.cmd_bind_pipeline(c, 0u32, if shade { r.programs.strand_shade } else { r.programs.strand })
+    for d in info.draws {
+        if shade && !d.head {
+            continue
+        }
+        r.gpu.push(c, Push { frame, i: d.i, v: [d.v[0] * (if shade { 2.5 } else { 1.0 }), d.v[1], d.v[2], d.v[3]], w: d.w })
+        app.vk.Vk.cmd_draw(c, d.i[0] * 2u32, if shade { d.strands / 4u32 } else { d.strands }, 0u32, 0u32)
+    }
+}
+fn Renderer.prepare_mane(mut r: Renderer, hair: Option<app.hero.HairOnCard>) needs { app.gpu.Card, std.Unsafe } {
+    let .Some(x) = hair else { return }
+    if r.mane is .Some(m) {
+        if m.guides == x.guides.at {
+            return
+        }
+        for b in [m.points[0], m.points[1], m.index] {
+            r.gpu.free(b)
+        }
+        r.gpu.free_accel(m.accel)
+    }
+    let rows = std.num.min(x.points, 10u32)
+    let count = MANE_STRANDS * rows * 4u32
+    let index: Vec<u32> = []
+    for s in 0u32..MANE_STRANDS {
+        for row in 0u32..(rows - 1u32) {
+            for band in [0u32, 2u32] {
+                let a = (s * rows + row) * 4u32 + band
+                for i in [a, a + 1u32, a + 4u32, a + 1u32, a + 5u32, a + 4u32] {
+                    index.push(i)
+                }
+            }
+        }
+    }
+    let usage = r.gpu.geometry_usage()
+    let bytes = count.to_u64() * 32u64
+    r.mane = .Some(Mane { points: [r.gpu.buffer(bytes, usage, .Card), r.gpu.buffer(bytes, usage, .Card)], index: r.gpu.fixed(index), tris: (index.len() / 3u64).to_u32(), count, rows, accel: app.gpu.Accel {}, guides: x.guides.at })
+}
+fn sun_dir(a: [f32; 3]) -> math.Vec3 { math.Vec3.new(a[0], a[1], a[2]).normalize_or_zero() }
+fn bones_of(v: Vec<f32>) -> [f32; 264] {
+    let o: [f32; 264] = [0.0; 264]
+    for i in 0u64..264u64 {
+        o[i] = v[i]
+    }
+    o
+}
+fn Renderer.about(r: Renderer, view: View, hero: Vec<app.hero.Hero>, w: u32, h: u32, light: Light, k: u64) -> Frame {
+    let f = Frame { vp_flat: view.vp, vp_was: r.vp_was, eye: app.mesh.three(view.eye), eye_was: app.mesh.three(r.eye_was), time: view.time }
+    f.pixel = 2.0 * view.fov_scale / h.to_f32()
+    f.size = [w.to_i32(), h.to_i32()]
+    f.lights = match light { .Fast => 0, .Traced => 1, .Path => 2 }
+    f.frame_slot = k.to_i32()
+    f.skin_tex = r.relief.tex.to_i32()
+    f.shadow_tex = r.shadow.tex.to_i32()
+    f.glare = view.flare
+    let extent: f32 = 24.0
+    let deep: f32 = 60.0
+    if view.place is .Some(n) {
+        let p = PLACES[n % PLACES.len()]
+        f.lamps = p.lamps
+        f.up = p.up
+        f.down = p.down
+        f.back = if r.backdrop is .Some(b) { [b, b, b] } else { p.back }
+        f.exposure = p.exposure
+        extent = 1.25
+        deep = 4.0
+    } else {
+        f.lamps[0] = Lamp { dir: [-0.44, 0.44, -0.86], size: 0.020, color: [2.6, 1.95, 1.35], tall: 0.020 }
+        f.scene = 1
+        f.fog = 0.0075
+        f.exposure = 1.0
+    }
+    for i in 0u64..3u64 {
+        f.lamps[i].dir = app.mesh.three(sun_dir(f.lamps[i].dir))
+    }
+    let sun = sun_dir(f.lamps[0].dir)
+    if sun.y > 0.99 {
+        sun = math.Vec3.new(0.01, 1.0, 0.0).normalize_or_zero()
+    }
+    // Snapped to whole points, so that shadow edges do not crawl.
+    let x = math.Vec3.Y.cross(sun).normalize_or_zero()
+    let y = sun.cross(x)
+    let texel = 2.0 * extent / SHADE.to_f32()
+    let at = x.scale(std.f32.round(x.dot(view.focus) / texel) * texel).add(y.scale(std.f32.round(y.dot(view.focus) / texel) * texel)).add(sun.scale(sun.dot(view.focus)))
+    f.light_vp = math.Mat4.orthographic_rh_zo(-extent, extent, -extent, extent, 0.0, deep * 2.0).mul(math.Mat4.look_at_rh(at.add(sun.scale(deep)), at, y))
+    if hero.is_empty() {
+        return f
+    }
+    f.model = hero[0].pose.model
+    f.model_was = hero[0].model_was
+    f.bones = bones_of(hero[0].pose.bones)
+    f.bones_was = bones_of(hero[0].bones_was)
+    f.guides = if hero[0].hair is .Some(x) { x.guides.at } else { 0u64 }
+    f.brows = hero[0].brows.guides.at
+    f.roots = hero[0].down.at
+    f.body_index = hero[0].body_index.at
+    f.tan = hero[0].tan()
+    f.lip_tint = match hero[0].c.pick(app.pick.LIPS) {
+        "rose" => [0.44, 0.13, 0.15]
+        "nude" => [0.42, 0.20, 0.14]
+        "red" => [0.45, 0.025, 0.03]
+        "plum" => [0.17, 0.03, 0.07]
+        "own" => app.character.light(hero[0].c.dye(app.dye.LIP))
+        _ => [-1.0, -1.0, -1.0]
+    }
+    f.iris = app.character.light(hero[0].c.dye(app.dye.EYE))
+    f.hair_tint = app.character.dyed(hero[0].c.dye(app.dye.HAIR))
+    f.shade_tint = app.character.light(hero[0].c.dye(app.dye.SHADE))
+    f.moles = app.hero.place_in(["none", "one", "some"], hero[0].c.pick(app.pick.MOLES)).to_f32()
+    f.scar = app.hero.place_in(["none", "brow", "cheek", "lip"], hero[0].c.pick(app.pick.SCAR)).to_f32()
+    f.scalp = match hero[0].c.pick(app.pick.HAIR) { "bald" => 0.0, "shaved" => 1.0, _ => 2.0 }
+    f.freckles = hero[0].c.get(app.dial.FRECKLES)
+    f.blush = hero[0].c.get(app.dial.BLUSH)
+    f.stubble = hero[0].c.get(app.dial.STUBBLE)
+    f.brow = hero[0].c.get(app.dial.BROWS)
+    f.pores = hero[0].c.get(app.dial.PORES)
+    f.age = hero[0].c.get(app.dial.AGE)
+    f.oil = hero[0].c.get(app.dial.OIL)
+    f.shade_amount = hero[0].c.get(app.dial.SHADOW)
+    f.liner = hero[0].c.get(app.dial.LINER)
+    f.gloss = hero[0].c.get(app.dial.GLOSS)
+    f.flush = hero[0].c.get(app.dial.FLUSH)
+    f.veins = hero[0].c.get(app.dial.VEINS)
+    f.grain = hero[0].c.get(app.dial.GREY)
+    f.eyes = hero[0].eyes
+    f.gaze = hero[0].mind.gaze
+    f.mood = hero[0].mind.now
+    f.mood_was = hero[0].mind.was
+    f.moody = hero[0].moods[0].at
+    f.moods = hero[0].moods[1].at
+    f.hair_moods = hero[0].moods[2].at
+    f.sway = hero[0].sway.at
+    f.sway_was = hero[0].sway_was.at
+    f.spin = hero[0].sway.spin
+    f.spin_was = hero[0].sway_was.spin
+    f.skull = hero[0].skull
+    f
+}
+fn halton(n: u32, base: u32) -> f32 {
+    let i = n
+    let f: f32 = 1.0
+    let o: f32 = 0.0
+    while i > 0u32 {
+        f /= base.to_f32()
+        o += f * (i % base).to_f32()
+        i /= base
+    }
+    o
+}
+
+@derive(Copy)
+struct Strands { i: [u32; 4], v: [f32; 4], w: [f32; 4], strands: u32, head: bool }
+@derive(Copy)
+struct Fuzz { v: [f32; 4], w: [f32; 4], first: u32, strands: u32 }
+struct HairInfo {
+    draws: Vec<Strands> = []
+    down: Vec<Fuzz> = []
+    points: u32 = 0u32
+    guides: u32 = 0u32
+    spread: f32 = 0.0
+    tip: f32 = 0.0
+    frizz: f32 = 0.0
+    loose: f32 = 0.0
+    ragged: f32 = 0.0
+}
+fn pale(hair: [f32; 3], skin: [f32; 3], k: f32, up: f32) -> [f32; 3] {
+    [(hair[0] * k + skin[0] * (1.0 - k)) * up, (hair[1] * k + skin[1] * (1.0 - k)) * up, (hair[2] * k + skin[2] * (1.0 - k)) * up]
+}
+/// How many strands there are depends on how large the head is on the screen.
+fn HairInfo.new(h: app.hero.Hero, view: View, rows: f32) -> HairInfo {
+    let s = h.style
+    let pixel = 2.0 * view.fov_scale / rows
+    let far = h.at(5u64, math.Vec3.new(0.0, 0.74, 0.0)).distance(view.eye)
+    let size = 0.25 / (std.f32.max(far, 0.2) * pixel)
+    let detail = std.f32.clamp(size / 560.0, 0.08, 1.0) * view.hair
+    let out = HairInfo { spread: s.spread * h.c.get(app.dial.HAIR_BODY), tip: s.tip, frizz: s.frizz * h.c.get(app.dial.CURL), loose: s.loose, ragged: s.ragged }
+    if h.hair is .Some(x) {
+        out.points = x.points
+        out.guides = x.count
+        out.draws.push(Strands { i: [x.points, 0u32, x.count, 0u32], v: [0.000105 / std.f32.pow(detail, 0.7), out.spread, s.tip, out.frizz], w: [s.loose, s.ragged, 1.0, s.rough], strands: (42000.0 * std.f32.pow(detail, 0.8)).to_u32(), head: true })
+    }
+    if size > 40.0 {
+        let f = app.hero.FACE_STYLE
+        let full = h.c.get(app.dial.BROWS)
+        let thin = std.f32.min(size / 300.0, 1.0)
+        let wide = std.f32.pow(thin, 0.7)
+        let w = [f.loose, f.ragged, 0.12, f.rough]
+        let lashes = h.brows.count - h.brow_guides
+        out.draws.push(Strands { i: [h.brows.points, 0u32, h.brow_guides, 3u32], v: [0.00006 * (0.8 + 0.2 * full) / wide, 0.0014 * full, f.tip, f.frizz], w, strands: (h.brow_guides.to_f32() * 5.0 * full * std.f32.sqrt(thin)).to_u32(), head: false })
+        out.draws.push(Strands { i: [h.brows.points, h.brow_guides, lashes, 1u32], v: [0.00005 / wide, 0.0003, f.tip, f.frizz], w, strands: (lashes.to_f32() * 1.6 * thin).to_u32(), head: false })
+    }
+    let tan = h.tan()
+    let hair = app.character.dyed(h.c.dye(app.dye.HAIR))
+    let skin = [0.47 * tan[0], 0.255 * tan[1], 0.175 * tan[2]]
+    // Down is pale and only seen where light grazes it. Each amount is a share of the same roots.
+    let n = (h.down_face.to_f32() * h.c.get(app.dial.DOWN) * std.f32.clamp((size - 260.0) / 500.0, 0.0, 1.0)).to_u32()
+    if n > 0u32 {
+        let t = pale(hair, skin, 0.10, 1.25)
+        out.down.push(Fuzz { v: [0.000015, t[0], t[1], t[2]], w: [0.0, 0.0, 0.10, 0.5], first: 0u32, strands: n })
+    }
+    let near: f32 = 9.0
+    for (bone, p) in [(8u64, math.Vec3.new(0.24, 0.17, 0.05)), (15u64, math.Vec3.new(0.16, -0.58, 0.04)), (3u64, math.Vec3.new(0.0, 0.4, 0.0))] {
+        near = std.f32.min(near, h.at(bone, p).distance(view.eye))
+    }
+    let close = std.f32.clamp((0.25 / (std.f32.max(near, 0.2) * pixel) - 90.0) / 200.0, 0.0, 1.0)
+    let m = (h.down_body.to_f32() * h.c.get(app.dial.BODY_HAIR) * close).to_u32()
+    if m > 0u32 {
+        let t = pale(hair, skin, 0.72, 0.9)
+        out.down.push(Fuzz { v: [0.000024, t[0], t[1], t[2]], w: [0.0, 0.0, 0.16, 0.5], first: h.down_face, strands: m })
+    }
+    out
+}

@@ -242,7 +242,7 @@ impl Character {
     }
 }
 pub fn presets() -> Vec<Character> {
-    let all: Value = serde_json::from_str(include_str!("presets.json")).unwrap();
+    let all: Value = serde_json::from_str(include_str!("../../app/data/presets.json")).unwrap();
     all.as_array().unwrap().iter().map(Character::from_json).collect()
 }
 /// A picture of the sky is brighter than its paint: colors as light, a little darker than they are written.

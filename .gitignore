@@ -8,3 +8,4 @@ native/lib/
 
 # Made by app/tools on this machine
 app/lib/
+app/data/shaders/

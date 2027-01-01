@@ -15,7 +15,7 @@ const ACROSS: usize = 8;
 const SMALL: u32 = 160;
 /// The small pictures of clothes and hair in the creator. See `thumbs`.
 pub fn load_thumbs(g: &G) -> Option<Thumbs> {
-    let data = include_bytes!("../assets/thumbs.png");
+    let data = include_bytes!("../../app/data/thumbs.png");
     let mut r = png::Decoder::new(std::io::Cursor::new(&data[..])).read_info().ok()?;
     let names = r.info().uncompressed_latin1_text.iter().find(|t| t.keyword == "names")?.text.split(' ').map(String::from).collect();
     let mut px = vec![0; r.output_buffer_size()?];

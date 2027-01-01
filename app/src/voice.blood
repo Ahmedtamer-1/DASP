@@ -1,0 +1,73 @@
+/// A few sounds made on the spot, without files.
+namespace app.voice
+
+priv const TAU: f32 = 6.2831855
+@derive(Copy, Eq)
+pub enum Kind { Tone, Triangle, Hush }
+/// A tone that glides, or noise around one pitch.
+@derive(Copy)
+pub struct Voice {
+    kind: Kind
+    from: f32
+    to: f32
+    long: f32
+    loud: f32
+    priv t: f32 = 0.0
+    priv phase: f32 = 0.0
+    priv low: f32 = 0.0
+    priv band: f32 = 0.0
+    priv luck: u32 = 0x9E37_79B9u32
+}
+pub fn tone(from: f32, to: f32, long: f32, loud: f32) -> Voice { Voice { kind: .Tone, from, to, long, loud } }
+pub fn triangle(from: f32, to: f32, long: f32, loud: f32) -> Voice { Voice { kind: .Triangle, from, to, long, loud } }
+pub fn hush(pitch: f32, long: f32, loud: f32) -> Voice { Voice { kind: .Hush, from: pitch, to: pitch, long, loud } }
+
+priv fn Voice.next(mut v: Voice, dt: f32) -> f32 {
+    let u = v.t / v.long
+    v.t += dt
+    if v.kind == .Hush {
+        v.luck ^= v.luck << 13u32
+        v.luck ^= v.luck >> 17u32
+        v.luck ^= v.luck << 5u32
+        let x = (v.luck.to_f32() / 4294967295.0 * 2.0 - 1.0) * (1.0 - u) * (1.0 - u)
+        let f = std.f32.min(2.0 * std.f32.sin(TAU * 0.5 * v.from * dt), 0.9)
+        v.low += f * v.band
+        v.band += f * (x - v.low - v.band)
+        return v.band * v.loud
+    }
+    v.phase += v.from * std.f32.pow(v.to / v.from, u) * dt
+    v.phase -= std.f32.floor(v.phase)
+    let wave = if v.kind == .Triangle { 1.0 - 4.0 * std.f32.abs(v.phase - 0.5) } else { std.f32.sin(v.phase * TAU) }
+    // A short start, so that it does not click.
+    wave * v.loud * std.f32.pow(0.0001 / v.loud, u) * std.f32.min(v.t / 0.003, 1.0)
+}
+/// The next `n` moments of everything that sounds. Voices that have ended are dropped.
+pub fn blend(mut voices: Vec<Voice>, n: u64, rate: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let sum: f32 = 0.0
+        for i in 0u64..voices.len() {
+            if voices[i].t < voices[i].long {
+                sum += voices[i].next(1.0 / rate)
+            }
+        }
+        out.push(std.f32.clamp(sum, -1.0, 1.0))
+    }
+    let left: Vec<Voice> = []
+    for v in voices {
+        if v.t < v.long {
+            left.push(v)
+        }
+    }
+    voices = left
+    out
+}
+test "sounds end and stay within range" {
+    let all = [tone(660.0, 1320.0, 0.25, 0.9), hush(500.0, 0.5, 0.9), triangle(140.0, 200.0, 0.15, 0.9)].to_vec()
+    let loudest: f32 = 0.0
+    for x in blend(mut all, 48000u64, 48000.0) {
+        loudest = std.f32.max(loudest, std.f32.abs(x))
+    }
+    assert all.is_empty()
+    assert loudest > 0.3 && loudest <= 1.0
+}

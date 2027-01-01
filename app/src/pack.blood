@@ -12,6 +12,10 @@ pub struct Pack {
 pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
     try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Trouble { why: "$path could not be read" } }
 }
+/// A file that belongs to the program itself: beside the packs, or while developing in `app/data`.
+pub fn own_file(assets: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
+    try { std.sys.Fs.read("$assets/$name")? } catch { std.sys.IoError { .. } => read_file("app/data/$name")? }
+}
 /// Opens the pack `name` in the folder `assets`.
 pub fn Pack.open(assets: str, name: str) -> Pack needs { std.sys.Fs } fails { Trouble } {
     let raw = read_file("$assets/pack/$name.bin.gz")?

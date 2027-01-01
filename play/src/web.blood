@@ -136,10 +136,9 @@ priv fn write_frame(g: Game, mut out: [f32]) -> u64 {
     p.at
 }
 
-/// Creates a game and returns its handle, or 0 on failure.
-@export("play_new")
-pub fn play_new() -> u64 {
-    let made: Option<Game> = try { .Some(Game.new(16u32, 9u32)?) } catch {
+/// The course, ready to play.
+pub fn new_game() -> Option<Game> {
+    try { .Some(Game.new(16u32, 9u32)?) } catch {
         dasp.DaspError.InvalidEntity => .None
         dasp.DaspError.CycleDetected => .None
         dasp.DaspError.InvalidMesh => .None
@@ -147,7 +146,33 @@ pub fn play_new() -> u64 {
         dasp.DaspError.InvalidTexture => .None
         dasp.DaspError.InvalidDimensions => .None
     }
-    let .Some(g) = made else {
+}
+
+/// See `write_scene`. Call with an empty buffer to measure.
+pub fn Game.scene(g: Game, mut out: [f32]) -> u64 { write_scene(g, mut out) }
+
+/// Advances one display frame, writes what to draw as `write_frame` does, and returns its length in floats.
+/// `buttons` combines jump 1, sprint 2, crouch 4, and walk 8.
+pub fn Game.play(mut g: Game, dt: f32, aspect: f32, buttons: u32, go: [f32; 2], look: [f32; 2], mut out: [f32]) -> u64 {
+    let share: f32 = if (buttons & WALK) != 0u32 { BRISK / JOG } else { 1.0 }
+    let input = dasp.InputState {
+        move_x: go[0] * share
+        move_z: go[1] * share
+        look_dx: look[0]
+        look_dy: look[1]
+        jump: (buttons & JUMP) != 0u32
+        sprint: (buttons & SPRINT) != 0u32
+        crouch: (buttons & CROUCH) != 0u32
+    }
+    g.eng.camera.aspect = aspect
+    g.frame(input, dt)
+    write_frame(g, mut out)
+}
+
+/// Creates a game and returns its handle, or 0 on failure.
+@export("play_new")
+pub fn play_new() -> u64 {
+    let .Some(g) = new_game() else {
         return 0u64
     }
     match std.hot.try_box_new(g) {
@@ -167,26 +192,13 @@ pub fn play_scene(game: u64, mut out: [f32]) -> u32 {
     n.to_u32()
 }
 
-/// Advances one display frame, writes what to draw, and returns its length in floats.
-/// `buttons` combines jump 1, sprint 2, crouch 4, and walk 8.
+/// See `Game.play`.
 @export("play_frame")
 pub fn play_frame(game: u64, dt: f32, aspect: f32, buttons: u32, move_x: f32, move_z: f32, look_x: f32, look_y: f32, mut out: [f32]) -> u32 {
-    let share: f32 = if (buttons & WALK) != 0u32 { BRISK / JOG } else { 1.0 }
-    let input = dasp.InputState {
-        move_x: move_x * share
-        move_z: move_z * share
-        look_dx: look_x
-        look_dy: look_y
-        jump: (buttons & JUMP) != 0u32
-        sprint: (buttons & SPRINT) != 0u32
-        crouch: (buttons & CROUCH) != 0u32
-    }
     let .Some(g) = std.hot.try_box_take<Game>(game) else {
         return 0u32
     }
-    g.eng.camera.aspect = aspect
-    g.frame(input, dt)
-    let n = write_frame(g, mut out)
+    let n = g.play(dt, aspect, buttons, [move_x, move_z], [look_x, look_y], mut out)
     let _ = std.hot.try_box_put<Game>(game, g)
     n.to_u32()
 }

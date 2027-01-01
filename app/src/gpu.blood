@@ -11,7 +11,7 @@ pub struct Trouble { why: str }
 
 /// Where a program gets its window's pictures from.
 pub struct Gpu {
-    pad: app.raw.Pad
+    pub pad: app.raw.Pad
     pub inst: u64 = 0u64
     pub phys: u64 = 0u64
     pub dev: u64 = 0u64
@@ -837,4 +837,33 @@ pub fn Gpu.swap(mut g: Gpu, w: u32, h: u32, sync: bool, move old: Option<Swap>) 
     }
     g.pad.clear()
     .Some(Swap { raw, format: f.format, images, faces, w: size.width, h: size.height })
+}
+/// The number of the next picture of the window. None when the window has changed.
+pub fn Gpu.acquire(mut g: Gpu, swap: u64, raise: u64) -> Option<u64> needs { Card, std.Unsafe } {
+    let out = g.pad.room(8u64)
+    let r = app.vk.Vk.acquire_next_image_khr(g.dev, swap, std.u64.MAX, raise, 0u64, out)
+    if r == app.vk.SUCCESS || r == app.vk.SUBOPTIMAL_KHR { .Some(app.raw.read<u32>(out).to_u64()) } else { .None }
+}
+/// Shows a picture of the window. False when the window should be measured again.
+pub fn Gpu.present(mut g: Gpu, swap: u64, i: u64, wait: u64) -> bool needs { Card, std.Unsafe } {
+    let info = app.vk.PresentInfoKHR { wait_semaphore_count: 1u32, p_wait_semaphores: g.pad.put(wait), swapchain_count: 1u32, p_swapchains: g.pad.put(swap), p_image_indices: g.pad.put(i.to_u32()) }
+    app.vk.Vk.queue_present_khr(g.queue, g.pad.put(info)) == app.vk.SUCCESS
+}
+pub fn Gpu.copy_out(mut g: Gpu, c: u64, im: Image, to: Buffer) needs { Card, std.Unsafe } {
+    app.vk.Vk.cmd_copy_image_to_buffer(c, im.raw, app.vk.IMAGE_LAYOUT_GENERAL, to.raw, 1u32, g.pad.put(whole(im)))
+}
+/// Places for `n` points in time.
+pub fn Gpu.clocks(mut g: Gpu, n: u32) -> u64 needs { Card, std.Unsafe } {
+    let out = g.pad.room(8u64)
+    sure(app.vk.Vk.create_query_pool(g.dev, g.pad.put(app.vk.QueryPoolCreateInfo { query_type: 2u32, query_count: n }), 0u64, out))
+    app.raw.read<u64>(out)
+}
+/// Milliseconds between point `first` and the one after it, if both have passed.
+pub fn Gpu.took(mut g: Gpu, pool: u64, first: u32) -> Option<f32> needs { Card, std.Unsafe } {
+    let out = g.pad.room(16u64)
+    if app.vk.Vk.get_query_pool_results(g.dev, pool, first, 2u32, 16u64, out, 8u64, 1u32) != app.vk.SUCCESS {
+        return .None
+    }
+    let t = app.raw.read<[u64; 2]>(out)
+    .Some(if t[1] > t[0] { (t[1] - t[0]).to_f32() * g.period * 0.000001 } else { 0.0 })
 }

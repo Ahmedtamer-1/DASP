@@ -780,6 +780,8 @@ pub fn Seams.new(at: Vec<math.Vec3>, tris: Vec<u32>) -> Seams {
     }
     Seams { edges, links }
 }
+/// For what is not split.
+pub fn Seams.none() -> Seams { Seams { edges: Map.new(), links: [] } }
 pub fn Seams.count(s: Seams) -> u64 { s.links.len() }
 /// Four triangles for each one.
 pub fn Seams.split(s: Seams, tris: [u32]) -> Vec<u32> {

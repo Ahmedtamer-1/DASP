@@ -1,0 +1,103 @@
+/// Everything that is read from the disk, and the pictures of it on the card. What has been read stays.
+namespace app.library
+
+pub struct Shelf<T> { names: Vec<str>, items: Vec<T> }
+pub fn Shelf.find<T>(s: Shelf<T>, name: str) -> Option<u64> {
+    for i in 0u64..s.names.len() {
+        if s.names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+/// Puts something on the shelf, unless it is there already. Returns where.
+pub fn Shelf.put<T>(mut s: Shelf<T>, name: str, move item: T) -> u64 {
+    if s.find(name) is .Some(i) {
+        return i
+    }
+    s.names.push(name.clone())
+    s.items.push(move item)
+    s.items.len() - 1u64
+}
+
+/// Something that has just been read, by name.
+pub enum Item {
+    Body { name: str, it: app.body.Body }
+    Garment { name: str, it: app.body.Garment }
+    Hair { name: str, it: app.body.Hair }
+    Picture { name: str, it: image.Image }
+}
+pub struct Library {
+    pub assets: str
+    pub bodies: Shelf<app.body.Body>
+    pub garments: Shelf<app.body.Garment>
+    pub hair: Shelf<app.body.Hair>
+    pub pictures: Shelf<image.Image>
+    /// Textures on the card, shared by everyone.
+    pub textures: Shelf<app.gpu.Image>
+}
+pub fn Library.new(assets: str) -> Library {
+    Library { assets: assets.clone(), bodies: Shelf { names: [], items: [] }, garments: Shelf { names: [], items: [] }, hair: Shelf { names: [], items: [] }, pictures: Shelf { names: [], items: [] }, textures: Shelf { names: [], items: [] } }
+}
+pub fn Library.add(mut l: Library, move i: Item) {
+    match move i {
+        .Body { name, it } => { let _ = l.bodies.put(name, it) }
+        .Garment { name, it } => { let _ = l.garments.put(name, it) }
+        .Hair { name, it } => { let _ = l.hair.put(name, it) }
+        .Picture { name, it } => { let _ = l.pictures.put(name, it) }
+    }
+}
+pub fn Library.body(mut l: Library, sex: str) -> u64 needs { std.sys.Fs } fails { app.pack.Trouble } {
+    if l.bodies.find(sex) is .Some(i) {
+        return i
+    }
+    let b = app.body.Body.read(l.assets, sex)?
+    l.bodies.put(sex, b)
+}
+pub fn Library.garment(mut l: Library, name: str, sex: str) -> u64 needs { std.sys.Fs } fails { app.pack.Trouble } {
+    let key = "${name}_$sex"
+    if l.garments.find(key) is .Some(i) {
+        return i
+    }
+    let b = l.body(sex)?
+    let .Some(k) = l.bodies.items[b].find(name) else { fail app.pack.Trouble { why: "there is no garment called $name" } }
+    let g = app.body.Garment.read(l.assets, sex, l.bodies.items[b].garments[k])?
+    l.garments.put(key, g)
+}
+pub fn Library.hair_of(mut l: Library, name: str, sex: str) -> u64 needs { std.sys.Fs } fails { app.pack.Trouble } {
+    let key = "hair_${name}_$sex"
+    if l.hair.find(key) is .Some(i) {
+        return i
+    }
+    let h = app.body.Hair.read(l.assets, key)?
+    l.hair.put(key, h)
+}
+pub fn Library.texture(mut l: Library, mut g: app.gpu.Gpu, name: str) -> u32 needs { app.gpu.Card, std.Unsafe, std.sys.Fs } fails { app.pack.Trouble } {
+    if l.textures.find(name) is .Some(i) {
+        return l.textures.items[i].tex
+    }
+    if l.pictures.find(name) is .None {
+        let p = app.pack.picture(l.assets, name)?
+        let _ = l.pictures.put(name, p)
+    }
+    let k = l.pictures.find(name) ?? 0u64
+    let im = g.texture(l.pictures.items[k].w, l.pictures.items[k].h, app.vk.FORMAT_R8G8B8A8_UNORM, l.pictures.items[k].pixels, .Repeat, true)
+    l.pictures.items[k].pixels = [] // The card has it now.
+    let _ = l.textures.put(name, im)
+    im.tex
+}
+/// Whether everything a character wears has been read, so that dressing it takes no time.
+pub fn Library.ready(l: Library, c: app.character.Character) -> bool {
+    let sex = c.pick(app.pick.BODY)
+    if l.bodies.find(sex) is .None {
+        return false
+    }
+    for n in c.worn() {
+        let .Some(g) = l.garments.find("${n}_$sex") else { return false }
+        let tex = l.garments.items[g].about.tex
+        if tex.len() > 0u64 && l.pictures.find("${tex}_n") is .None {
+            return false
+        }
+    }
+    c.bald() || l.hair.find("hair_${c.pick(app.pick.HAIR)}_$sex") is .Some(_)
+}

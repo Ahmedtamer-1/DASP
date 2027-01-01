@@ -1,0 +1,196 @@
+/// Pictures without a window, for checking and for the documentation:
+/// dasp --shot out.png [--preset N] [--json {..}] [--view face] [--light path] [--samples 64] [--size 1600x900] [--yaw .3]
+namespace app.shots
+
+/// The values of the command line, as in `--size 1600x900`.
+pub struct Given { list: Vec<str> }
+pub fn Given.get(g: Given, name: str) -> Option<str> {
+    for i in 0u64..g.list.len() {
+        if g.list[i] == name && i + 1u64 < g.list.len() {
+            return .Some(g.list[i + 1u64].clone())
+        }
+    }
+    .None
+}
+pub fn Given.number(g: Given, name: str, other: f32) -> f32 {
+    let .Some(t) = g.get(name) else { return other }
+    number_of(t) ?? other
+}
+pub fn presets(assets: str) -> Vec<app.character.Character> needs { std.sys.Fs } fails { app.pack.Trouble } {
+    let raw = app.pack.own_file(assets, "presets.json")?
+    let v = try { std.json.Value.parse_bytes(raw)? } catch { _ => fail app.pack.Trouble { why: "the presets are broken" } }
+    let out: Vec<app.character.Character> = []
+    for i in 0u64..v.len() {
+        if v.at_view(i) is .Some(x) {
+            out.push(app.character.Character.from_json(x))
+        }
+    }
+    out
+}
+pub fn save(path: str, w: u32, h: u32, move pixels: Vec<u8>) needs { std.sys.Fs } fails { app.pack.Trouble } {
+    let data = try { image.png_encode(image.Image { w, h, pixels: move pixels })? } catch { _ => fail app.pack.Trouble { why: "the picture could not be written" } }
+    write(path, data)?
+}
+pub fn write(path: str, move data: Vec<u8>) needs { std.sys.Fs } fails { app.pack.Trouble } {
+    try { std.sys.Fs.write(path, data)? } catch { std.sys.IoError { .. } => fail app.pack.Trouble { why: "$path could not be written" } }
+}
+/// The floor of the studio.
+pub fn ground(mut g: app.gpu.Gpu, place: u64) -> app.mesh.Piece needs { app.gpu.Card, std.Unsafe } {
+    let s: f32 = 4.0
+    let p: Vec<f32> = []
+    for (x, z) in [(-s, -s), (s, -s), (-s, s), (s, s)] {
+        for v in [x, 0.0, z, 0.0, 1.0, 0.0, 0.0, 0.0] {
+            p.push(v)
+        }
+    }
+    app.mesh.Piece.scenery(mut g, p, [0u32, 2u32, 1u32, 1u32, 2u32, 3u32], false, app.mesh.Mesh { mode: 5, tint: app.render.floor_of(place), rough: 0.5 })
+}
+@derive(Copy)
+pub struct Camera { vp: math.Mat4, eye: math.Vec3, half: f32 }
+/// The camera of the creator: what height it looks at, from how far, and from where.
+pub fn camera(height: f32, dist: f32, yaw: f32, pitch: f32, aspect: f32, side: f32) -> Camera {
+    let far = dist * std.f32.max(0.62 / (aspect * (1.0 - side)), 1.0)
+    let to = math.Vec3.new(0.0, height, 0.0)
+    let dir = math.Vec3.new(std.f32.sin(yaw) * std.f32.cos(pitch), std.f32.sin(pitch), -std.f32.cos(yaw) * std.f32.cos(pitch))
+    let eye = to.add(dir.scale(far))
+    eye.y = std.f32.max(eye.y, 0.05)
+    let flat = math.Mat4.perspective_rh_zo(0.44, aspect, 0.05, 40.0)
+    // The figure stands beside the panels.
+    let shift = math.Mat4.from_translation(math.Vec3.new(side, 0.0, 0.0))
+    Camera { vp: shift.mul(flat).mul(math.Mat4.look_at_rh(eye, to, math.Vec3.Y)), eye, half: std.f32.tan(0.22) }
+}
+/// How high and from how far a part is looked at.
+pub fn framing(view: str) -> [f32; 2] {
+    match view {
+        "face" => [1.625, 1.05]
+        "eye" => [1.62, 0.34]
+        "upper" => [1.22, 2.9]
+        "hips" => [0.95, 2.0]
+        "legs" => [0.50, 2.4]
+        "feet" => [0.14, 1.3]
+        _ => [0.86, 5.4]
+    }
+}
+fn held(on: str, key: str) -> f32 { if on.contains(key) { 1.0 } else { 0.0 } }
+struct Key { at: u32, held: str }
+fn keys_of(text: str) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for k in text.split(" ") {
+        let p = k.split(":")
+        if p.len() == 2u64 {
+            out.push(Key { at: (number_of(p[0]) ?? 0.0).to_u32(), held: p[1].clone() })
+        }
+    }
+    out
+}
+/// Plays the course with written-down keys at a steady 60 steps a second, and writes every second frame as plain RGBA:
+/// dasp --film out.raw --keys "0:w 90:wa 150:x" --frames 300 [--from 1.57 --dist 3]
+/// Keys are w a s d, x to walk, r to sprint, c to crouch, _ to jump, and < > to turn the view.
+fn film(mut r: app.render.Renderer, lib: app.library.Library, mut hero: Vec<app.hero.Hero>, g: Given, light: app.render.Light, out: str, w: u32, h: u32) needs { app.gpu.Card, std.Unsafe, std.sys.Fs } fails { app.pack.Trouble } {
+    let keys = keys_of(g.get("--keys") ?? "0:w")
+    let aspect = w.to_f32() / h.to_f32()
+    let skip = g.number("--skip", 0.0).to_u32()
+    let course = app.course.Course.new(mut r.gpu)?
+    course.embody(hero[0])
+    let all: Vec<u8> = []
+    for i in 0u32..g.number("--frames", 120.0).to_u32() {
+        let on = ""
+        for k in keys {
+            if k.at <= i {
+                on = k.held.clone()
+            }
+        }
+        let buttons = 0u32
+        for (c, bit) in [("_", app.course.JUMP), ("r", app.course.SPRINT), ("c", app.course.CROUCH), ("x", app.course.WALK)] {
+            buttons |= if on.contains(c) { bit } else { 0u32 }
+        }
+        course.step(mut r.gpu, lib, mut hero[0], TICK, aspect, buttons, [held(on, "d") - held(on, "a"), held(on, "w") - held(on, "s")], [(held(on, ">") - held(on, "<")) * 9.0, 0.0])
+        if i < skip || i % 2u32 == 1u32 {
+            continue
+        }
+        let v = course.view(light, i.to_f32() / 60.0, false, 0.0)
+        if g.get("--from").is_some() {
+            let c = camera(g.number("--height", 0.95), g.number("--dist", 3.4), g.number("--from", 0.0), 0.03, aspect, 0.0)
+            let at = v.focus.sub(math.Vec3.new(0.0, 0.9, 0.0))
+            v.vp = c.vp.mul(math.Mat4.from_translation(at.neg()))
+            v.eye = c.eye.add(at)
+            v.fov_scale = c.half
+        }
+        v.cut = v.cut || i == skip
+        all.append_move(r.picture(v, mut hero, mut course.things, [], 1.0, w, h, true))
+    }
+    write(out, all)?
+}
+const TICK: f32 = 0.016666668
+pub fn run(assets: str, g: Given) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { app.pack.Trouble, app.gpu.Trouble } {
+    let size = (g.get("--size") ?? "1280x900").split("x")
+    if size.len() != 2u64 {
+        fail app.pack.Trouble { why: "--size needs two numbers, as in 1280x900" }
+    }
+    let w = (number_of(size[0]) ?? 1280.0).to_u32()
+    let h = (number_of(size[1]) ?? 900.0).to_u32()
+    let all = presets(assets)?
+    let c = all[g.number("--preset", 0.0).to_u64() % all.len()].clone()
+    if g.get("--json") is .Some(extra) {
+        c.change(try { std.json.Value.parse(extra)? } catch { _ => fail app.pack.Trouble { why: "--json needs an object" } })
+    }
+    let gpu = app.gpu.open([], false)?
+    gpu.start(0u64, (g.get("--rays") ?? "") == "off")?
+    let r = app.render.Renderer.new(move gpu, assets, app.vk.FORMAT_R8G8B8A8_UNORM)?
+    let lib = app.library.Library.new(assets)
+    let t0 = std.sys.Clock.now()
+    app.hero.gather(mut lib, mut r.gpu, c)?
+    let t1 = std.sys.Clock.now()
+    let hero: Vec<app.hero.Hero> = []
+    hero.push(app.hero.Hero.new(mut lib, mut r.gpu, c, move Option.None<app.hero.Hero>)?)
+    let t2 = std.sys.Clock.now()
+    std.sys.Stdio.eprintln("read ${(t1 - t0) / 1000000u64} ms, dressed ${(t2 - t1) / 1000000u64} ms on ${r.gpu.name}")
+    let light: app.render.Light = match g.get("--light") ?? "" {
+        "rays" => .Traced
+        "path" => .Path
+        _ => .Fast
+    }
+    if g.get("--film") is .Some(out) {
+        film(mut r, lib, mut hero, g, light, out, w, h)?
+        return
+    }
+    let place = g.number("--place", 0.0).to_u64() % app.render.PLACES.len()
+    let frame = framing(g.get("--view") ?? "full")
+    let tall = c.get(app.dial.HEIGHT)
+    let cam = camera(g.number("--height", frame[0] * tall), g.number("--dist", frame[1]), g.number("--yaw", 0.35), g.number("--pitch", 0.04), w.to_f32() / h.to_f32(), 0.0)
+    let speed = g.number("--speed", 0.0)
+    if speed == 0.0 {
+        hero[0].watch = .Some(cam.eye.sub(math.Vec3.new(0.0, 1.62 * tall, 0.0)))
+    }
+    hero[0].feel.speed = speed
+    if g.get("--face") is .Some(list) {
+        // For checking: how strong each expression is, as in `1=.5,9=1`.
+        hero[0].mind.held = true
+        for p in list.split(",") {
+            let kv = p.split("=")
+            if kv.len() == 2u64 {
+                hero[0].mind.pose[(number_of(kv[0]) ?? 0.0).to_u64() % 16u64] = number_of(kv[1]) ?? 0.0
+            }
+        }
+    }
+    for _ in 0u64..g.number("--steps", 90.0).to_u64() {
+        let p = hero[0].rig.walk(TICK, speed, math.Vec3.ZERO)
+        hero[0].step(mut r.gpu, lib, move p, math.Vec3.ZERO)
+    }
+    let things: Vec<app.mesh.Piece> = []
+    things.push(ground(mut r.gpu, place))
+    let n = g.number("--samples", 24.0).to_u32()
+    let px: Vec<u8> = []
+    let t3 = std.sys.Clock.now()
+    for i in 0u32..n {
+        let v = app.render.View { vp: cam.vp, eye: cam.eye, fov_scale: cam.half, light, place: .Some(place), focus: math.Vec3.new(0.0, 0.9, 0.0), time: i.to_f32() / 60.0, still: speed == 0.0, cut: i == 0u32 }
+        px = r.picture(v, mut hero, mut things, [], 1.0, w, h, i + 1u32 == n)
+    }
+    std.sys.Stdio.eprintln("$n frames in ${(std.sys.Clock.now() - t3) / 1000000u64} ms")
+    save(g.get("--shot") ?? "shot.png", w, h, move px)?
+}
+fn number_of(t: str) -> f32 fails { std.Malformed } {
+    // Numbers in the short form that shells like, as in `.3`.
+    let s = if t.starts_with(".") { "0$t" } else if t.starts_with("-.") { "-0${t[1u64..t.len()]}" } else { t.clone() }
+    std.num.parse_f64(s)?.to_f32()
+}

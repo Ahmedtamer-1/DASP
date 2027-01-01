@@ -1,6 +1,23 @@
+/// DASP: a character creator and a parkour course. See app/README.md.
 namespace app
-pub fn main() {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        try { app.compare.run("play/web")? } catch { app.pack.Trouble { why } => std.sys.Stdio.eprintln(why) }
+
+/// The folder with everything that is read: what `DASP_ASSETS` names, `assets` beside the program, or the repository's.
+fn assets() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("DASP_ASSETS") is .Some(a) {
+        return a
+    }
+    if std.sys.Fs.exists("assets/pack") ?? false { "assets" } else { "play/web" }
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, app.gpu.Card } {
+        provide { std.tasks.PoolTasks } {
+            try {
+                app.shots.run(assets(), app.shots.Given { list: std.os.args() })?
+                0u8
+            } catch {
+                app.gpu.Trouble { why } => { std.sys.Stdio.eprintln(why); 1u8 }
+                app.pack.Trouble { why } => { std.sys.Stdio.eprintln(why); 1u8 }
+            }
+        }
     }
 }

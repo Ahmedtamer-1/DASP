@@ -311,6 +311,11 @@ priv fn step_of(d: u64, s: str) -> std.Option<f32> {
 /// Fills in what is missing or unknown, so that saved characters always load, those of the web creator included.
 pub fn Character.from_json(v: std.json.Value) -> Character {
     let c = Character.new()
+    c.change(v)
+    c
+}
+/// Takes over whatever `v` says, and leaves the rest as it is.
+pub fn Character.change(mut c: Character, v: std.json.Value) {
     if app.pack.text(v, "name") is .Some(n) {
         // Cut between letters, each of which begins with a byte that is not a later one of a longer letter.
         let count = 0u64
@@ -342,7 +347,6 @@ pub fn Character.from_json(v: std.json.Value) -> Character {
             }
         }
     }
-    c
 }
 /// Colors as light.
 pub fn light(c: [u8; 3]) -> [f32; 3] {
