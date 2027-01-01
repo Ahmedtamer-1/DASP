@@ -53,8 +53,10 @@ def package(windows):
         shutil.copy(HERE / 'lib/windows/play.dll', out)
     else:
         shutil.copy(HERE / 'target/release/dasp', out / 'dasp')
-    for f in ROOT.glob('tools/characters/CREDITS*'):
-        shutil.copy(f, out)
+    (out / 'credits').mkdir()
+    for f in ('README.md', 'CLOTHES.md', 'MOTION.md'):  # Where everything came from, and under which licence.
+        shutil.copy(ROOT / 'tools/characters' / f, out / 'credits' / f)
+    shutil.copy(HERE / 'assets/Inter-LICENSE.txt', out / 'credits')
     shutil.make_archive(str(out), 'zip' if windows else 'gztar', out.parent, out.name)
     print('packed', out)
 

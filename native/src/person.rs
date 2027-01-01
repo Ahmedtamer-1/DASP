@@ -52,6 +52,7 @@ pub struct Garment {
     bones: Vec<[u8; 8]>,
     normals: Vec<Vec3>,
     waist: f32,
+    sleeves: Vec<(Vec<u32>, Vec<u32>)>, // See `sleeves_of`.
 }
 pub struct Body {
     at: Vec<f32>,
@@ -185,6 +186,13 @@ impl Library {
                     })
                     .collect(),
             };
+            // Short sleeves are open at the end, so the arm inside them has to stay.
+            let short = body.garments.iter().filter(|g| matches!(&*g.0, "tee" | "crop" | "oversized")).fold(0, |b, g| b | g.2);
+            for i in 0..body.hidden.len() {
+                if on_arm(&body.bones[i]) > 0.5 && body.color[i] >> 24 != 4 && body.at[i * 4 + 1] < 0.36 {
+                    body.hidden[i] &= !short;
+                }
+            }
             if sex == "f" {
                 plain_layer(&mut body);
             }
@@ -206,6 +214,7 @@ impl Library {
             let bones = eights(p.ints(&p.head["bones"]));
             untangle(&name, &mut drape, &points, &tris, &bones);
             Ok(Garment {
+                sleeves: if slot == Slot::Top && moving { sleeves_of(&points, &tris, &bones) } else { vec![] },
                 waist: y[(y.len() as f32 * 0.985) as usize],
                 normals: point_normals(&points, &tris),
                 seams: Arc::new(crate::render::Seams::new(&points.iter().map(|p| p.to_array()).collect::<Vec<_>>(), &tris)),
@@ -811,6 +820,14 @@ impl Hero {
                 let out = &mut self.pieces[i + 1].next;
                 out.clear();
                 out.extend_from_slice(&f[at..at + p.g.verts.len() / 6 * 8]);
+                // Thin sleeves end in a few points that flutter on their own. Nobody sees the cloth that would hold them.
+                for _ in 0..3 {
+                    let to: Vec<Vec3> = p.g.sleeves.iter().map(|(_, n)| n.iter().map(|j| Vec3::from_slice(&out[*j as usize * 8..])).sum::<Vec3>() / n.len() as f32).collect();
+                    for ((own, _), to) in p.g.sleeves.iter().zip(to) {
+                        let at = Vec3::from_slice(&out[own[0] as usize * 8..]).lerp(to, 0.5);
+                        own.iter().for_each(|i| out[*i as usize * 8..][..3].copy_from_slice(&at.to_array()));
+                    }
+                }
                 if !p.drift.is_empty() {
                     let m: Vec<Mat3> = pose.bones.chunks_exact(12).map(|b| Mat3::from_cols_array(&[b[0], b[4], b[8], b[1], b[5], b[9], b[2], b[6], b[10]])).collect();
                     out.chunks_exact_mut(8).zip(&p.drift).zip(&p.g.bones).for_each(|((o, d), b)| {
@@ -937,6 +954,38 @@ fn even(at: &mut [f32], wide: usize, tris: &[u32], much: &[[f32; 2]], rounds: us
             }
         }
     }
+}
+/// The places on the sleeves of a simulated top: the points that share each, and a point of every neighbour. At
+/// an open edge only the neighbours along the edge count, so evening it out never shortens the sleeve.
+fn sleeves_of(points: &[Vec3], tris: &[u32], bones: &[[u8; 8]]) -> Vec<(Vec<u32>, Vec<u32>)> {
+    let mut first = HashMap::new();
+    let same: Vec<u32> = points.iter().enumerate().map(|(i, p)| *first.entry(p.to_array().map(|x| (x * 2e4).round() as i32)).or_insert(i as u32)).collect();
+    let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
+    for t in tris.chunks_exact(3) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let (a, b) = (same[a as usize], same[b as usize]);
+            *edges.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
+    let mut next = vec![(vec![], vec![]); points.len()];
+    for ((a, b), n) in &edges {
+        for (a, b) in [(*a, *b), (*b, *a)] {
+            let l = &mut next[a as usize];
+            if *n == 1 { l.1.push(b) } else { l.0.push(b) }
+        }
+    }
+    let mut out = vec![(vec![], vec![]); points.len()];
+    for (i, s) in same.iter().enumerate() {
+        out[*s as usize].0.push(i as u32);
+    }
+    for (i, (inner, edge)) in next.into_iter().enumerate() {
+        out[i].1 = if edge.len() > 1 { edge } else { inner };
+    }
+    // Only near the open end. At the shoulder cloth lies on the skin and has to stay there.
+    let arm = |i: usize| on_arm(&bones[i]) > 0.15;
+    let low = (0..points.len()).filter(|i| arm(*i)).map(|i| points[i].y).fold(f32::MAX, f32::min);
+    out.retain(|(own, next)| !own.is_empty() && !next.is_empty() && arm(own[0] as usize) && points[own[0] as usize].y < low + 0.13);
+    out
 }
 /// Takes out folds where cloth had tangled when it was first hung: the hem of skirts, and sleeves beside the chest.
 fn untangle(name: &str, at: &mut [f32], sewn: &[Vec3], tris: &[u32], bones: &[[u8; 8]]) {

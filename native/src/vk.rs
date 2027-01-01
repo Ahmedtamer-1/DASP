@@ -19,7 +19,6 @@ pub struct Gpu {
     _entry: Entry,
     pub phys: vk::PhysicalDevice,
     pub queue: vk::Queue,
-    pub family: u32,
     pub memory: RefCell<ManuallyDrop<ga::Allocator>>,
     pub rays: Option<Rays>,
     pub name: String,
@@ -48,7 +47,6 @@ pub struct Buffer {
     pub raw: vk::Buffer,
     mem: Option<ga::Allocation>,
     pub at: u64,
-    pub size: u64,
 }
 impl Buffer {
     pub fn bytes(&mut self) -> &mut [u8] {
@@ -72,7 +70,6 @@ pub struct Image {
     pub view: vk::ImageView,
     views: Vec<vk::ImageView>,
     mem: Option<ga::Allocation>,
-    pub format: vk::Format,
     pub w: u32,
     pub h: u32,
     pub tex: u32,
@@ -252,7 +249,6 @@ impl Gpu {
                 _entry: entry,
                 phys,
                 queue,
-                family,
                 memory: RefCell::new(ManuallyDrop::new(memory)),
                 rays,
                 name,
@@ -287,7 +283,7 @@ impl Gpu {
             let mem = self.memory.borrow_mut().allocate(&ga::AllocationCreateDesc { name: "buffer", requirements, location, linear: true, allocation_scheme: ga::AllocationScheme::GpuAllocatorManaged }).expect("graphics memory");
             self.dev.bind_buffer_memory(raw, mem.memory(), mem.offset()).unwrap();
             let at = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw));
-            Buffer { gpu: self.clone(), raw, mem: Some(mem), at, size }
+            Buffer { gpu: self.clone(), raw, mem: Some(mem), at }
         }
     }
     pub fn geometry_usage(&self) -> vk::BufferUsageFlags {
@@ -411,7 +407,7 @@ impl Gpu {
             }
             // Pictures stay in the general layout all their life. Cards of today lose next to nothing by it.
             self.now(|c| self.relayout(c, raw, aspect, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL));
-            Image { gpu: self.clone(), raw, view: views[0], views, mem: Some(mem), format, w, h, tex: slot.0, store: slot.1, mips, layers }
+            Image { gpu: self.clone(), raw, view: views[0], views, mem: Some(mem), w, h, tex: slot.0, store: slot.1, mips, layers }
         }
     }
     /// A texture from pixels, with smaller copies for the distance.
@@ -642,11 +638,11 @@ impl Gpu {
 
 /// The pictures of the window.
 pub struct Swap {
+    pub format: vk::Format,
     pub raw: vk::SwapchainKHR,
     pub images: Vec<(vk::Image, vk::ImageView)>,
     pub w: u32,
     pub h: u32,
-    pub format: vk::Format,
 }
 impl Swap {
     pub fn new(g: &Gpu, w: u32, h: u32, sync: bool, old: Option<Swap>) -> Option<Swap> {

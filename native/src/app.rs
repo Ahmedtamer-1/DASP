@@ -36,6 +36,7 @@ pub struct App {
     stage: Option<Stage>,
     frames: Option<(String, u32)>, // For checks: takes a picture after so many frames, and ends.
     script: Vec<(u32, String)>,
+    size: (f64, f64),
     pub failed: Option<String>,
 }
 struct Stage {
@@ -228,7 +229,7 @@ impl Stage {
         self.sharpness(dt);
         // Everything of the interface fits in the window, however small that is.
         let sf = w.scale_factor() as f32;
-        let unit = sf * (ph as f32 / sf / 700.0).min(pw as f32 / sf / 1180.0).clamp(0.5, 1.0).max(if sf < 1.01 { (ph as f32 / 1250.0).min(2.0) } else { 0.0 });
+        let unit = sf * (ph as f32 / sf / 700.0).min(pw as f32 / sf / 1262.0).clamp(0.5, 1.0).max(if sf < 1.01 { (ph as f32 / 1250.0).min(2.0) } else { 0.0 });
         let input = std::mem::take(&mut self.input);
         let held = input.down;
         let (mouse, pressed) = (input.mouse, input.pressed);
@@ -398,7 +399,7 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        let a = Window::default_attributes().with_title("DASP").with_inner_size(winit::dpi::LogicalSize::new(1440.0, 860.0)).with_min_inner_size(winit::dpi::LogicalSize::new(760.0, 480.0));
+        let a = Window::default_attributes().with_title("DASP").with_inner_size(winit::dpi::LogicalSize::new(self.size.0, self.size.1)).with_min_inner_size(winit::dpi::LogicalSize::new(760.0, 480.0));
         let made = el.create_window(a).map_err(|e| e.to_string()).and_then(|w| {
             let w = Arc::new(w);
             let s = Stage::new(&w)?;
@@ -555,12 +556,13 @@ fn act(s: &mut Stage, w: &Window, line: &str) {
         _ => eprintln!("unknown: {line}"),
     }
 }
-/// Opens the window. `--frames N out.png` and `--do "30 click 100 200"` are for checks.
+/// Opens the window. `--size`, `--frames N out.png`, and `--do "30 click 100 200"` are for checks.
 pub fn run(args: &[String]) -> Result<(), String> {
-    let mut app = App { window: None, stage: None, frames: None, script: vec![], failed: None };
+    let mut app = App { window: None, stage: None, frames: None, script: vec![], size: (1440.0, 860.0), failed: None };
     for (i, a) in args.iter().enumerate() {
         match (a.as_str(), args.get(i + 1)) {
             ("--frames", Some(n)) => app.frames = Some((args.get(i + 2).cloned().ok_or("--frames needs a number and a name")?, n.parse().map_err(|_| "--frames needs a number")?)),
+            ("--size", Some(l)) => app.size = l.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).ok_or("--size needs something like 1280x720")?,
             ("--do", Some(l)) => {
                 let (at, what) = l.split_once(' ').ok_or("--do needs a frame and what to do")?;
                 app.script.push((at.parse().map_err(|_| "--do needs a frame first")?, what.into()));

@@ -233,9 +233,6 @@ impl Creator {
         let (h, d) = framing(view);
         self.goal = [h, d];
     }
-    pub fn jump(&mut self) {
-        [self.height, self.dist] = self.goal;
-    }
     pub fn go(&mut self, tab: Tab) {
         self.tab = tab;
         self.open = 0;
@@ -314,7 +311,7 @@ impl Creator {
         }
 
         // Light and movement.
-        let low = rect(mid - 318.0, ui.h - m - 62.0, 636.0, 62.0);
+        let low = rect((mid - 318.0).min(ui.w - m - 148.0 - 14.0 - 636.0), ui.h - m - 62.0, 636.0, 62.0);
         ui.glass(low, 31.0);
         let names = ["Fast", "Ray traced", "Path traced"];
         if let Some(k) = ui.segments("light", rect(low.x + 12.0, low.y + 12.0, 272.0, 38.0), &names, if rays { store.set.light } else { 0 }) {
