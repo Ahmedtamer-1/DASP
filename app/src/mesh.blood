@@ -161,5 +161,5 @@ pub fn Piece.set_index(mut p: Piece, mut g: app.gpu.Gpu, index: [u32], seams: ap
 }
 test "the card and the program agree on sizes" {
     assert std.mem.size_of<Rest>() == 72u64
-    assert std.mem.size_of<Mesh>() == 264u64
+    assert std.mem.size_of<Mesh>() == 256u64
 }
