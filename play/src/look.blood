@@ -64,6 +64,17 @@ priv fn per_particle(c: dasp.cloth.Cloth, binds: Vec<Bind>) -> Vec<Bind> {
     out
 }
 
+/// How much of a point moves with the arms. Cuffs hang as low as a waist, but are never tucked in.
+priv fn on_arm(b: Bind) -> f32 {
+    let sum = 0.0
+    for k in 0u64..4u64 {
+        if b.bone[k] >= 7u64 && b.bone[k] <= 13u64 && b.bone[k] != 10u64 {
+            sum += b.share[k]
+        }
+    }
+    sum
+}
+
 /// The numbers of STUFF in play/web/person.js.
 priv fn fabric_of(kind: u32) -> Fabric {
     match kind {
@@ -176,6 +187,7 @@ priv fn against(s: dasp.cloth.Skin, p: math.Vec3) -> math.Vec3 {
 /// A tucked top is held flat against the waist.
 pub fn Look.wear(mut l: Look, mesh: dasp.Mesh, held: Vec<bool>, drape: Vec<math.Vec3>, fabric: Fabric, is_top: bool, tucked: bool, binds: Vec<Bind>) fails { dasp.DaspError } {
     let c = dasp.cloth.Cloth.from_mesh(mesh, math.Mat4.IDENTITY, cloth_of(fabric))?
+    let moved_by = per_particle(c, binds)
     let sewn = points_of(c)
     let at = points_of(c)
     if drape.len() == c.vertex_count() {
@@ -195,7 +207,7 @@ pub fn Look.wear(mut l: Look, mesh: dasp.Mesh, held: Vec<bool>, drape: Vec<math.
     }
     if is_top && tucked {
         for i in 0u64..sewn.len() {
-            if sewn[i].y < TUCK_Y {
+            if sewn[i].y < TUCK_Y && on_arm(moved_by[i]) < 0.3 {
                 c.pin(i.to_u32())
                 at[i] = against(l.skin, math.Vec3.new(sewn[i].x, std.f32.max(sewn[i].y, 0.03), sewn[i].z))
                 keep[i] = true
@@ -209,7 +221,6 @@ pub fn Look.wear(mut l: Look, mesh: dasp.Mesh, held: Vec<bool>, drape: Vec<math.
             pins.push((i.to_u32(), at[i]))
         }
     }
-    let moved_by = per_particle(c, binds)
     c.rest_on(rests(moved_by))
     let (swing, hold) = poise(fabric)
     let reach: Vec<f32> = []

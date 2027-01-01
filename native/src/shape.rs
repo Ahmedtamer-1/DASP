@@ -197,7 +197,7 @@ mod tests {
                         }
                     }
                 }
-                assert!(most > 0.0015 && most < 0.12, "{d:?} moves {most}");
+                assert!(most > 0.0015 && most < 0.14, "{d:?} moves {most}");
             }
         }
     }

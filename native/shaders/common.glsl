@@ -71,11 +71,8 @@ mat3x4 bones_of(Rest r, bool was) {
 vec3 through(mat3x4 m, vec4 p) { return vec3(dot(m[0], p), dot(m[1], p), dot(m[2], p)); }
 vec3 place(vec2 uv, float depth) { vec4 p = F.inv * vec4(uv.x * 2. - 1., 1. - uv.y * 2., depth, 1.); return p.xyz / p.w; }
 
-/* The plain fitted tank and shorts that stay on when everything else is off. Negative inside, in metres to the edge. */
-float layer_edge(vec3 at, float arm, int how) {   // 0 his, 1 hers, 2 hers under a top
-  if (arm > .5) return 1.; float x = abs(at.x), shorts = max(at.y - .125, (how > 0 ? -.215 : -.168) - at.y); if (how != 1) return shorts;
-  float strap = max(abs(x - .078) - .021, at.y - .60), chest = max(max(.120 - at.y, at.y - (at.z < .05 ? .445 : .470)), x - .150); return min(shorts, max(min(chest, strap), .120 - at.y));
-}
+/* The plain fitted shorts that stay on when everything else is off. Negative inside, in metres to the edge. */
+float layer_edge(vec3 at, float arm, int hers) { return arm > .5 ? 1. : max(at.y - .125, (hers > 0 ? -.215 : -.168) - at.y); }
 
 // --- Surroundings ------------------------------------------------------------------------------------
 vec3 evening(vec3 d) {

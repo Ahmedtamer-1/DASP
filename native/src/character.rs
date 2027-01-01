@@ -167,6 +167,8 @@ impl Character {
         for p in [Pick::Bottom, Pick::Top] {
             if self.pick(p) != "none" {
                 out.push(self.pick(p));
+            } else if p == Pick::Top && self.female() {
+                out.push("tank"); // Her base layer, in the color of the base layer.
             }
         }
         if self.pick(Pick::Legs) != "bare" && self.can_tights() {
@@ -177,7 +179,7 @@ impl Character {
         }
         out
     }
-    /// Takes everything off except the underwear, which is part of the body.
+    /// Takes everything off except the base layer, which always stays.
     pub fn undress(&mut self) {
         for (p, v) in [(Pick::Top, "none"), (Pick::Bottom, "none"), (Pick::Legs, "bare"), (Pick::Shoes, "bare")] {
             self.choose(p, v);
@@ -268,10 +270,10 @@ mod tests {
         assert_eq!(c.dye(Dye::Skin), [0xe1, 0xaa, 0x90]);
     }
     #[test]
-    fn undressing_leaves_nothing_to_wear() {
+    fn undressing_leaves_only_the_base_layer() {
         for mut p in presets() {
             p.undress();
-            assert!(p.worn().is_empty());
+            assert_eq!(p.worn(), if p.female() { vec!["tank"] } else { vec![] });
         }
     }
 }

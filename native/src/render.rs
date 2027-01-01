@@ -7,7 +7,7 @@ use crate::{
 };
 use ash::vk;
 use glam::{vec3, Mat4, Vec3};
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 pub const BODY: u8 = 1;
 pub const CLOTH: u8 = 2;
@@ -159,19 +159,17 @@ pub struct Piece {
     usage: vk::BufferUsageFlags,
     fine: Option<Fine>,
 }
-/// A rounder copy of a garment. See refine.comp.
-struct Fine {
-    coarse: Buffer,
-    links: Buffer,
+/// How the triangles of a garment are split: a new point on every edge, and the neighbours that shape it.
+pub struct Seams {
     edges: HashMap<(u32, u32), u32>,
-    count: u32, // Points of the coarse garment.
+    links: Vec<[u32; 4]>, // First one for each old point, then one for each edge.
 }
-impl Piece {
-    /// Adds the rounder copy. `at` is where the points are at rest: points in the same place count as one.
-    pub fn refine(&mut self, g: &G, rest: &[crate::person::Rest], index: &[u32], seen: &[u32]) {
+impl Seams {
+    /// Points in the same place count as one.
+    pub fn new(rest: &[[f32; 3]], index: &[u32]) -> Seams {
         let n = rest.len() as u32;
         let mut first = HashMap::new();
-        let same: Vec<u32> = rest.iter().enumerate().map(|(i, r)| *first.entry(r.at.map(|x| (x * 1e5).round() as i32)).or_insert(i as u32)).collect();
+        let same: Vec<u32> = rest.iter().enumerate().map(|(i, r)| *first.entry(r.map(|x| (x * 1e5).round() as i32)).or_insert(i as u32)).collect();
         let key = |a: u32, b: u32| (a.min(b), a.max(b));
         let mut uses: HashMap<(u32, u32), u32> = HashMap::new();
         for t in index.chunks_exact(3) {
@@ -185,7 +183,7 @@ impl Piece {
             next.entry(a).or_default().push(b);
             next.entry(b).or_default().push(a);
         }
-        let at = |i: u32| Vec3::from(rest[i as usize].at);
+        let at = |i: u32| Vec3::from(rest[i as usize]);
         let beyond = |a: u32, b: u32| {
             let l = next.get(&a)?;
             let c = *l.iter().find(|c| **c != b).filter(|_| l.len() == 2)?;
@@ -203,16 +201,30 @@ impl Piece {
                 });
             }
         }
-        self.count = n + links.len() as u32;
         let ends = |i: u32| {
             let l = next.get(&same[i as usize]).filter(|l| l.len() == 2)?;
             let (p, a, b) = (at(i), at(l[0]), at(l[1]));
             ((p - a).normalize_or_zero().dot((b - p).normalize_or_zero()) > 0.5).then_some((l[0], l[1]))
         };
         let all: Vec<[u32; 4]> = (0..n).map(|i| ends(i).map_or([i, i, u32::MAX, u32::MAX], |(a, b)| [i, i, a, b])).chain(links.iter().copied()).collect();
+        Seams { edges, links: all }
+    }
+}
+/// A rounder copy of a garment. See refine.comp.
+struct Fine {
+    coarse: Buffer,
+    links: Buffer,
+    seams: Arc<Seams>,
+    count: u32, // Points of the coarse garment.
+}
+impl Piece {
+    /// Adds the rounder copy.
+    pub fn refine(&mut self, g: &G, rest: &[crate::person::Rest], seams: &Arc<Seams>, seen: &[u32]) {
+        let n = rest.len() as u32;
+        self.count = n + seams.edges.len() as u32;
         self.live = [0, 1].map(|_| g.buffer(self.count as u64 * 32, self.usage, false));
-        self.fine = Some(Fine { coarse: g.buffer(n as u64 * 32, self.usage, false), links: g.fixed(&all), edges, count: n });
-        self.reshape(g, rest, &links);
+        self.fine = Some(Fine { coarse: g.buffer(n as u64 * 32, self.usage, false), links: g.fixed(&seams.links), seams: seams.clone(), count: n });
+        self.reshape(g, rest, &seams.links[n as usize..]);
         self.set_index(g, seen);
     }
     fn reshape(&mut self, g: &G, rest: &[crate::person::Rest], links: &[[u32; 4]]) {
@@ -246,9 +258,8 @@ impl Piece {
         match &self.fine {
             // The patterns stay where they were, so only the pose of fixed pieces needs the new shape.
             Some(f) => {
-                let mut links = vec![[0; 4]; f.edges.len()];
-                f.edges.iter().for_each(|(k, i)| links[(*i - f.count) as usize] = [k.0, k.1, 0, 0]);
-                self.reshape(g, rest, &links);
+                let (seams, n) = (f.seams.clone(), f.count as usize);
+                self.reshape(g, rest, &seams.links[n..]);
             }
             None => self.rest = g.fixed(rest),
         }
@@ -257,7 +268,7 @@ impl Piece {
         let split: Vec<u32>;
         let mut index = index;
         if let Some(f) = &self.fine {
-            let e = |a: u32, b: u32| f.edges[&(a.min(b), a.max(b))];
+            let e = |a: u32, b: u32| f.seams.edges[&(a.min(b), a.max(b))];
             split = index
                 .chunks_exact(3)
                 .flat_map(|t| {
@@ -750,7 +761,7 @@ impl Renderer {
                 continue;
             }
             let (n, to) = p.fine.as_ref().map_or((p.count, p.live[now].at), |f| (f.count, f.coarse.at));
-            g.dispatch(c, self.programs.pose, &Push { i: [n, if p.sim { 2 } else { 0 }, 0, 0], v: [p.mesh.pull, 0.0, 0.0, 0.0], p: p.rest.at, q: to, r: from, ..push }, n.div_ceil(64), 1, 1);
+            g.dispatch(c, self.programs.pose, &Push { i: [n, if p.sim { 2 } else { 0 }, 0, 0], v: [p.mesh.pull, if p.mask == CLOTH && p.mesh.cut >= 30 { p.mesh.tuck } else { -9.0 }, 0.0, 0.0], p: p.rest.at, q: to, r: from, ..push }, n.div_ceil(64), 1, 1);
         }
         g.barrier(c);
         for (p, _) in &list {

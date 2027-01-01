@@ -11,7 +11,7 @@ layout(location = 0) out vec4 outBase; layout(location = 1) out vec4 outN; layou
 float grid(vec2 p) { vec2 f = max(fwidth(p), 1e-4), g = abs(fract(p - .5) - .5) / f; return (1. - min(min(g.x, g.y), 1.)) * (1. - smoothstep(.1, .5, max(f.x, f.y))); }
 void main() {
   Mesh m = F.meshes.v[P.a];
-  if (m.mode == 1 || m.mode == 2) if (m.sheer <= 0. && (m.cut < 20 || m.cut >= 30) && home.y < m.tuck && (m.cut >= 30 ? abs(home.x) < .205 : info.x < .5)) discard;
+  if (m.mode == 1 || m.mode == 2) if (m.sheer <= 0. && (m.cut < 20 || m.cut >= 30) && home.y < m.tuck && (m.cut >= 30 ? info.w < .3 : info.x < .5)) discard;
   if (SHADE == 1) { if (wear.y > .11 || m.sheer > 0.) discard; return; }
   vec3 N = normalize(n + vec3(0, 1e-6, 0)), V = normalize(F.eye - world); bool back = dot(N, V) < 0.; if (back) N = -N; vec3 G = N; Look l;
   if (m.mode == 0) {

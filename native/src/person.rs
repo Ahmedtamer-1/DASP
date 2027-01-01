@@ -44,6 +44,7 @@ pub struct Garment {
     bit: u32,
     moving: bool,
     pub tex: Option<String>,
+    pub seams: Arc<crate::render::Seams>,
     verts: Vec<f32>,
     drape: Vec<f32>,
     tris: Vec<u32>,
@@ -149,7 +150,7 @@ impl Library {
                 "shoes" => Some(Slot::Shoes),
                 _ => None,
             };
-            Ok(Body {
+            let mut body = Body {
                 at: p.floats(&h["at"]),
                 normal: p.ints(&h["normal"]).chunks_exact(3).map(|n| vec3(n[0] as f32, n[1] as f32, n[2] as f32).normalize_or_zero()).collect(),
                 color: packed(p.ints(&h["color"])),
@@ -183,7 +184,11 @@ impl Library {
                         Some((name.to_string(), slot, 1 << g["bit"].as_u64().unwrap(), moving, g["tex"].as_str().map(String::from)))
                     })
                     .collect(),
-            })
+            };
+            if sex == "f" {
+                plain_layer(&mut body);
+            }
+            Ok(body)
         })
     }
     pub fn garment(&self, name: &str, sex: &str) -> Result<Arc<Garment>, String> {
@@ -197,12 +202,16 @@ impl Library {
             let mut y: Vec<f32> = verts.chunks_exact(6).map(|v| v[1]).collect();
             y.sort_by(f32::total_cmp);
             let points: Vec<Vec3> = verts.chunks_exact(6).map(Vec3::from_slice).collect();
+            let mut drape = p.floats(&p.head["drape"]);
+            let bones = eights(p.ints(&p.head["bones"]));
+            untangle(&name, &mut drape, &points, &tris, &bones);
             Ok(Garment {
                 waist: y[(y.len() as f32 * 0.985) as usize],
                 normals: point_normals(&points, &tris),
+                seams: Arc::new(crate::render::Seams::new(&points.iter().map(|p| p.to_array()).collect::<Vec<_>>(), &tris)),
                 seen: p.head["seen"].is_array().then(|| p.whole(&p.head["seen"])),
-                drape: p.floats(&p.head["drape"]),
-                bones: eights(p.ints(&p.head["bones"])),
+                drape,
+                bones,
                 name,
                 slot,
                 bit,
@@ -463,6 +472,7 @@ impl Wardrobe {
 impl Hero {
     /// Dresses a character. Clothes it shares with `from` are handed over as they hang, so nothing jumps.
     pub fn new(gpu: &G, lib: &Library, wardrobe: &Wardrobe, c: &Character, mut from: Option<&mut Hero>) -> Result<Hero, String> {
+        let known = from.is_some(); // Seen already: a shorter wait is worth more than clothes that hang at once.
         let sex = c.pick(Pick::Body);
         let body = lib.body(sex)?;
         let eyes = body.eyes.map(|e| vec3(e[0], e[1], e[2]));
@@ -507,7 +517,7 @@ impl Hero {
             let seen = g.seen.as_ref().unwrap_or(&g.tris);
             let mut piece = Piece::new(gpu, bytemuck::cast_slice(&rest), n as u32, seen, sim.is_some(), mask, mesh);
             if g.slot != Slot::Legs {
-                piece.refine(gpu, &rest, &g.tris, seen);
+                piece.refine(gpu, &rest, &g.seams, seen);
             }
             piece.keep = a.into_iter().chain(b).collect();
             pieces.push(piece);
@@ -561,7 +571,7 @@ impl Hero {
         if p.steps > 0 {
             p.records = p.records[(p.steps - 1) * RECORD..].to_vec();
             p.steps = 1;
-            for _ in 0..if fresh { 3 } else { 1 } {
+            for _ in 0..if fresh && !known { 3 } else { 1 } {
                 h.clothe(&p, [0.0; 3]);
             }
         }
@@ -587,11 +597,12 @@ impl Hero {
     /// Changes what needs no new clothes: colors, prints, and the face.
     pub fn paint(&mut self, c: &Character) {
         self.c = c.clone();
-        let (tucked, over, has_top) = (c.tucked(), !c.tucked() && !matches!(c.pick(Pick::Top), "shirt" | "none"), c.pick(Pick::Top) != "none");
+        let (tucked, base_top, has_top) = (c.tucked(), c.pick(Pick::Top) == "none", c.pick(Pick::Top) != "none" || c.female());
+        let over = !tucked && has_top && !base_top && c.pick(Pick::Top) != "shirt";
         let waist = self.parts.iter().find(|p| p.g.slot == Slot::Bottom).map(|p| p.g.waist);
         let base = &mut self.pieces[0].mesh;
         base.tint = dyed(c.dye(Dye::Base));
-        base.flags = if !c.female() { 0 } else if has_top { 2 } else { 1 };
+        base.flags = c.female() as i32;
         base.behind = if c.is_skirt() {
             0.115
         } else if over {
@@ -602,7 +613,7 @@ impl Hero {
         for (i, p) in self.parts.iter().enumerate() {
             let m = &mut self.pieces[i + 1].mesh;
             m.tint = match p.g.slot {
-                Slot::Top => dyed(c.dye(Dye::Top)),
+                Slot::Top => dyed(c.dye(if base_top { Dye::Base } else { Dye::Top })),
                 Slot::Bottom => dyed(c.dye(Dye::Bottom)),
                 Slot::Shoes => dyed(c.dye(Dye::Shoes)),
                 Slot::Legs => [0.018, 0.016, 0.022],
@@ -686,7 +697,7 @@ impl Hero {
             let tuck = self.pieces[i + 1].mesh.tuck;
             if p.sim.is_none() && tuck > -9.0 && p.g.slot == Slot::Top {
                 let v = &p.g.verts;
-                let keep: Vec<u32> = p.g.seen.as_ref().unwrap_or(&p.g.tris).chunks_exact(3).filter(|t| t.iter().any(|i| v[*i as usize * 6 + 1] > tuck)).flatten().copied().collect();
+                let keep: Vec<u32> = p.g.seen.as_ref().unwrap_or(&p.g.tris).chunks_exact(3).filter(|t| t.iter().any(|i| v[*i as usize * 6 + 1] > tuck || on_arm(&p.g.bones[*i as usize]) > 0.3)).flatten().copied().collect();
                 self.pieces[i + 1].set_index(&self.gpu, &keep);
             }
         }
@@ -818,7 +829,7 @@ impl Hero {
                     t.extend(self.look.triangles(k, true, p.g.tris.len()));
                     let tuck = self.pieces[i + 1].mesh.tuck;
                     if p.g.slot == Slot::Top && tuck > -9.0 {
-                        t = t.chunks_exact(3).filter(|t| t.iter().any(|i| p.g.verts[*i as usize * 6 + 1] > tuck)).flatten().copied().collect();
+                        t = t.chunks_exact(3).filter(|t| t.iter().any(|i| p.g.verts[*i as usize * 6 + 1] > tuck || on_arm(&p.g.bones[*i as usize]) > 0.3)).flatten().copied().collect();
                     }
                     self.pieces[i + 1].set_index(&self.gpu, &t);
                 }
@@ -893,6 +904,10 @@ fn rest_of_body(b: &Body, s: &Shape) -> Vec<Rest> {
         })
         .collect()
 }
+/// How much of a point moves with the arms.
+fn on_arm(k: &[u8; 8]) -> f32 {
+    (0..4).filter(|i| matches!(k[*i], 7..=9 | 11..=13)).map(|i| k[i + 4] as f32 / 255.0).sum()
+}
 fn rest_of(g: &Garment, s: &Shape) -> Vec<Rest> {
     (0..g.bones.len())
         .into_par_iter()
@@ -900,9 +915,76 @@ fn rest_of(g: &Garment, s: &Shape) -> Vec<Rest> {
             let (v, k) = (&g.verts[i * 6..i * 6 + 6], g.bones[i]);
             let at = Vec3::from_slice(v);
             let (bone, share) = ([k[0], k[1], k[2], k[3]], [k[4], k[5], k[6], k[7]]);
-            Rest { at: at.into(), arm: if g.tex.is_some() && g.slot == Slot::Top { v[5] } else { 0.0 }, info: [v[3], v[4], v[5], 0.0], dye: 0, marks: 0, bone, share, shaped: bend(s, at, &k).into(), nrm: s.bend_normal(at, g.normals[i], bone, shares(&k)).into() }
+            Rest { at: at.into(), arm: if g.tex.is_some() && g.slot == Slot::Top { v[5] } else { 0.0 }, info: [v[3], v[4], v[5], on_arm(&k)], dye: 0, marks: 0, bone, share, shaped: bend(s, at, &k).into(), nrm: s.bend_normal(at, g.normals[i], bone, shares(&k)).into() }
         })
         .collect()
+}
+/// Evens out part of a surface. `much` is how much each point takes part, from 0 to 1, sideways and in height.
+fn even(at: &mut [f32], wide: usize, tris: &[u32], much: &[[f32; 2]], rounds: usize) {
+    let mut next = vec![vec![]; much.len()];
+    for t in tris.chunks_exact(3) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            next[a as usize].push(b as usize);
+            next[b as usize].push(a as usize);
+        }
+    }
+    for _ in 0..rounds {
+        let was = at.to_vec();
+        for (i, m) in much.iter().enumerate().filter(|(i, m)| m[0] > 0.0 && !next[*i].is_empty()) {
+            for a in 0..3 {
+                let mean = next[i].iter().map(|j| was[j * wide + a]).sum::<f32>() / next[i].len() as f32;
+                at[i * wide + a] += (mean - was[i * wide + a]) * m[(a == 1) as usize];
+            }
+        }
+    }
+}
+/// Takes out folds where cloth had tangled when it was first hung: the hem of skirts, and sleeves beside the chest.
+fn untangle(name: &str, at: &mut [f32], sewn: &[Vec3], tris: &[u32], bones: &[[u8; 8]]) {
+    let low = at.chunks_exact(3).map(|p| p[1]).fold(f32::MAX, f32::min);
+    let much: Vec<[f32; 2]> = match name {
+        // Edges keep their height, or the hem would creep upwards.
+        "midi" | "skirt" | "mini" => at.chunks_exact(3).map(|p| ((low + 0.22 - p[1]) / 0.10).clamp(0.0, 1.0)).map(|k| [k * 0.6, k * 0.15]).collect(),
+        "oversized" | "tee" | "crop" => bones.iter().map(|k| ((on_arm(k) - 0.15) * 3.0).clamp(0.0, 1.0)).map(|k| [k * 0.6, k * 0.3]).collect(),
+        _ => return,
+    };
+    // Back to how it was sewn there, which has no folds at all. The midi skirt keeps its own.
+    if name != "midi" {
+        for (i, m) in much.iter().enumerate() {
+            let p = Vec3::from_slice(&at[i * 3..]).lerp(sewn[i], (m[0] / 0.6).min(1.0));
+            at[i * 3..i * 3 + 3].copy_from_slice(&p.to_array());
+        }
+    }
+    even(at, 3, tris, &much, if name == "midi" { 80 } else { 4 });
+}
+/// Her base layer is the fitted tank, see `Character::worn`, and plain shorts, which are drawn on the body, see
+/// `layer_edge` in common.glsl. What they cover is as smooth as fitted cloth would be.
+fn plain_layer(b: &mut Body) {
+    let n = b.color.len();
+    let old = |i: u32| b.color[i as usize] >> 24 == 4;
+    b.tris = b.tris.chunks_exact(3).filter(|t| !t.iter().all(|i| old(*i) && b.at[*i as usize * 4 + 1] < 0.15)).flatten().copied().collect();
+    // Points in the same place move together.
+    let mut first = HashMap::new();
+    let same: Vec<u32> = (0..n).map(|i| *first.entry([0, 1, 2].map(|a| (b.at[i * 4 + a] * 2e4).round() as i32)).or_insert(i as u32)).collect();
+    let tris: Vec<u32> = b.tris.iter().map(|i| same[*i as usize]).collect();
+    let much: Vec<[f32; 2]> = (0..n)
+        .map(|i| {
+            let (y, arm) = (b.at[i * 4 + 1], b.at[i * 4 + 3]);
+            let up = |a: f32, b: f32| ((y - a) / (b - a)).clamp(0.0, 1.0);
+            [0.6 * up(-0.20, -0.16) * up(0.125, 0.09) * (arm < 0.3) as u32 as f32; 2]
+        })
+        .collect();
+    even(&mut b.at, 4, &tris, &much, 60);
+    let points: Vec<Vec3> = b.at.chunks_exact(4).map(Vec3::from_slice).collect();
+    let fresh = point_normals(&points, &tris);
+    for i in 0..n {
+        let k = same[i] as usize;
+        for a in 0..3 {
+            b.at[i * 4 + a] = points[k][a];
+        }
+        if much[k][0] > 0.02 {
+            b.normal[i] = fresh[k];
+        }
+    }
 }
 /// What the simulation needs to know of a garment: where it is sewn, what is held, and how it hangs at rest.
 fn hang(g: &Garment, s: &Shape) -> Vec<f32> {
