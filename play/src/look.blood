@@ -32,6 +32,7 @@ pub struct Piece {
     /// Where every particle hangs on the standing body, and how far it may get from there.
     priv hung: Vec<math.Vec3> = []
     priv reach: Vec<f32> = []
+    priv hold: f32 = 0.0
     priv binds: Vec<Bind> = []
     /// Particles sewn to the body: a waistband, a collar, or a hem tucked in, and where that is.
     priv held: Vec<(u32, math.Vec3)> = []
@@ -90,6 +91,21 @@ priv fn feel(fabric: Fabric) -> [f32; 7] {
         .Jersey => [0.17, 0.0020, 0.350, 1.4, 0.0030, 0.06, 0.12]
         .Nylon => [0.11, 0.00020, 0.250, 1.0, 0.0030, 0.03, 0.0]
         .Crepe => [0.16, 0.0010, 1.200, 1.0, 0.0035, 0.0, 0.0]
+    }
+}
+
+/// How far a fabric swings away from the body compared with a T-shirt, and the share of the way back to
+/// its cut that it makes in a step. This is what makes denim solid: a leg of it moves as one piece.
+priv fn poise(fabric: Fabric) -> (f32, f32) {
+    match fabric {
+        .Denim => (0.50, 0.10)
+        .Twill => (0.65, 0.055)
+        .Fleece => (0.75, 0.040)
+        .Wool => (0.85, 0.025)
+        .Poplin => (0.95, 0.010)
+        .Jersey => (1.0, 0.0)
+        .Nylon => (1.1, 0.0)
+        .Crepe => (1.4, 0.0)
     }
 }
 
@@ -195,6 +211,7 @@ pub fn Look.wear(mut l: Look, mesh: dasp.Mesh, held: Vec<bool>, drape: Vec<math.
     }
     let moved_by = per_particle(c, binds)
     c.rest_on(rests(moved_by))
+    let (swing, hold) = poise(fabric)
     let reach: Vec<f32> = []
     if !drape.is_empty() {
         let low = std.f32.INFINITY
@@ -203,10 +220,10 @@ pub fn Look.wear(mut l: Look, mesh: dasp.Mesh, held: Vec<bool>, drape: Vec<math.
         }
         for p in at {
             // Tops may billow. Trousers and skirts swing more towards the hem.
-            reach.push(if is_top { 0.035 + 0.03 * smooth(0.45, 0.1, p.y) } else { 0.04 + 0.16 * smooth(-0.1, std.f32.min(low, -0.4), p.y) })
+            reach.push(swing * if is_top { 0.035 + 0.03 * smooth(0.45, 0.1, p.y) } else { 0.04 + 0.16 * smooth(-0.1, std.f32.min(low, -0.4), p.y) })
         }
     }
-    l.pieces.push(Piece { binds: moved_by, held: pins, cloth: c, is_top, was: at.clone(), hung: at, reach, sewn })
+    l.pieces.push(Piece { binds: moved_by, held: pins, cloth: c, is_top, was: at.clone(), hung: at, reach, hold, sewn })
 }
 
 /// One step of the clothes on the pose in `record`, see `dasp.anim.Animator.record`.
@@ -240,7 +257,9 @@ priv fn look_step(mut l: Look, record: Vec<f32>, wind: math.Vec3) {
         }
         if !l.pieces[k].reach.is_empty() {
             let homes = follow_all(record, l.pieces[k].binds, l.pieces[k].hung)
-            l.pieces[k].cloth.leash(homes, l.pieces[k].reach)
+            let hold = l.pieces[k].hold
+            let reach = l.pieces[k].reach.clone()
+            l.pieces[k].cloth.leash(homes, reach, hold)
         }
         for (i, home) in l.pieces[k].loose {
             l.pieces[k].cloth.carry(i, follow(record, l.pieces[k].binds[i.to_u64()], home))

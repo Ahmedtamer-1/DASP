@@ -1406,9 +1406,14 @@ pub fn Cloth.scraps(c: Cloth) -> Vec<u32> {
 }
 
 /// Keeps every free particle within its `reach` of its place in `homes`, and stops it at the limit. Worn
-/// cloth would otherwise ride up a little with every stride.
-pub fn Cloth.leash(mut c: Cloth, homes: Vec<math.Vec3>, reach: Vec<f32>) {
+/// cloth would otherwise ride up a little with every stride. `hold` is the share of the way home that
+/// cloth with a shape of its own, such as denim, goes back in a call. Torn cloth has lost it.
+pub fn Cloth.leash(mut c: Cloth, homes: Vec<math.Vec3>, reach: Vec<f32>, hold: f32) {
+    let firm = if c.snapped.is_empty() { std.f32.clamp(hold, 0.0, 1.0) } else { 0.0 }
     for i in 0u64..std.num.min(c.pos.len(), std.num.min(homes.len(), reach.len())) {
+        if firm > 0.0 && c.inv_mass[i] > 0.0 {
+            c.pos[i] = c.pos[i].lerp(homes[i], firm)
+        }
         let away = c.pos[i].sub(homes[i])
         let far_sq = away.length_sq()
         if c.inv_mass[i] <= 0.0 || far_sq <= reach[i] * reach[i] {

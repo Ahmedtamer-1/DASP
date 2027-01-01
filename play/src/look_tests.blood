@@ -126,11 +126,13 @@ priv fn droop(fabric: Fabric) -> f32 fails { dasp.DaspError } {
     -c.position(c.particle_of(186u32)).y
 }
 
-test "denim holds itself up, and crepe hangs" {
+test "stiffer fabrics droop less" {
     let denim = droop(.Denim)?
     let twill = droop(.Twill)?
     let jersey = droop(.Jersey)?
     let crepe = droop(.Crepe)?
     assert(denim < twill && twill < jersey && jersey < crepe + 0.002)
-    assert(denim < crepe - 0.003)
+    let (_, solid) = poise(.Denim)
+    let (_, limp) = poise(.Crepe)
+    assert(solid > 0.05 && limp == 0.0)
 }

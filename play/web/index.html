@@ -64,7 +64,7 @@ button:focus-visible{outline:3px solid #fff;outline-offset:3px}
 {
 const $ = id => document.getElementById(id);
 const canvas = $('view');
-const gl = canvas.getContext('webgl2', { stencil: true, antialias: true, powerPreference: 'high-performance' });
+const gl = canvas.getContext('webgl2', {alpha: false,  stencil: true, antialias: true, powerPreference: 'high-performance' });
 const SUN = [.44, -.44, .86].map((x, _, a) => x / Math.hypot(...a)); // Direction sunlight travels.
 const SHADOW = 2048, EXTENT = 24, HEADER = 32;
 

@@ -74,6 +74,7 @@ This builds what is missing (with [Blood](#quickstart)), serves it on this compu
 | `E` or click | Dash |
 | `R` | Restart |
 | `V` | Change character |
+| `L` | Lens flare on or off |
 
 ### Character creator
 
@@ -94,12 +95,13 @@ Open it from the game's menu or with `python3 play/web/start.py creator`. Pick a
 | Tops | T-shirt, oversized tee, long sleeve, hoodie, shirt, striped shirt, field jacket, suit and tie, cropped tee, tank |
 | Details | Prints, tucked in or out, ripped knees, sheer or opaque tights, sneakers, boots, leather shoes, barefoot |
 | Hair | Bob, curly, long, ponytail, bun, shaved |
+| Face | Eye color, freckles, moles, blush, scars, brows, stubble, lips |
 
 Every color can be changed. **Save** keeps a character in this browser, **Copy link** shares it, and **Play as this character** takes it into the game, where slides and hard landings rip the trousers and `R` mends them.
 
 ![The creator page](docs/assets/creator.jpg)
 
-Trousers, skirts, tees, and hoodies are simulated by `dasp.cloth`. Each was hung on the body once until it settled, and that shape is stored, so characters appear already dressed. Most garments are MakeHuman models released under CC0; [`CLOTHES.md`](tools/characters/CLOTHES.md) lists all sources and how to rebuild them. `node play/web/verify_creator.cjs` wears every garment on both bodies while standing, running, dashing, falling, and ripped.
+Trousers, skirts, tees, and hoodies are simulated by `dasp.cloth`. Each was hung on the body once until it settled, and that shape is stored, so characters appear already dressed. Each fabric has its own weight, stiffness, and weave: denim moves as one heavy piece, crepe flutters. Hair is drawn as strands. Most garments are MakeHuman models released under CC0; [`CLOTHES.md`](tools/characters/CLOTHES.md) lists all sources and how to rebuild them, and [`MOTION.md`](tools/characters/MOTION.md) does the same for the movement. `node play/web/verify_creator.cjs` wears every garment on both bodies while standing, running, dashing, falling, and ripped.
 
 ### Fabric lab
 
@@ -185,7 +187,7 @@ blood build dasp_demo.main -o dasp_demo
 ./dasp_demo
 ```
 
-The workspace currently passes **188/188** unit and integration tests with **0 lint warnings**.
+The workspace currently passes **198/198** unit and integration tests with **0 lint warnings**.
 
 ---
 

@@ -88,7 +88,7 @@ function openBody(file) {
 }
 function addGarment(clothes, file) {
   const g = clothes.garments[file.head.name]; if (g.verts) return g;
-  g.drape = file.floats(file.head.drape); g.tris = Uint32Array.from(file.ints(file.head.tris)); g.bones = file.ints(file.head.bones); g.verts = file.floats(file.head.verts); g.n = g.verts.length / 6;
+  g.drape = file.floats(file.head.drape); g.tris = Uint32Array.from(file.ints(file.head.tris)); g.seen = file.head.seen ? Uint32Array.from(file.ints(file.head.seen)) : g.tris; g.bones = file.ints(file.head.bones); g.verts = file.floats(file.head.verts); g.n = g.verts.length / 6;
   // How high a waistband reaches, for tucking tops into it.
   if (g.slot === 'bottom') { const y = Array.from({ length: g.n }, (_, i) => g.verts[i * 6 + 1]).sort((a, b) => a - b); g.waist = y[Math.floor(g.n * .985)]; }
   return g;
@@ -457,11 +457,11 @@ class Hero extends Person {
     this.sole = c.shoes === 'bare' ? 0 : clothes.sole; rig.resize(c.height, this.sole);
     this.drape = new Drape(stage.wasm, clothes, names, { tuck: tucked(c), shoes: c.shoes !== 'bare', rig, from: from?.drape });
     this.parts = names.map(name => {
-      const g = clothes.garments[name], piece = this.drape.pieces.findIndex(p => p.g === g), vao = this.array(), part = { g, piece, vao, n: g.tris.length, cut: CUTS[name] ?? 0, stuff: stuffOf(name), look: pictures[g.tex], creases: pictures[g.tex + '_n'] };
+      const g = clothes.garments[name], piece = this.drape.pieces.findIndex(p => p.g === g), vao = this.array(), part = { g, piece, vao, n: g.seen.length, cut: CUTS[name] ?? 0, stuff: stuffOf(name), look: pictures[g.tex], creases: pictures[g.tex + '_n'] };
       const fixed = this.data(g.verts); this.point(4, 3, 24, 0); this.point(5, 3, 24, 12);
       if (piece < 0) { gl.bindBuffer(gl.ARRAY_BUFFER, fixed); this.point(0, 3, 24, 0); this.data(g.normals ??= pointNormals(g.verts, 6, g.tris)); this.point(1, 3, 12, 0); if (g.tex && g.slot === 'top') { gl.bindBuffer(gl.ARRAY_BUFFER, fixed); this.point(3, 1, 24, 20); } this.bonesFrom(this.data(g.bones)); }
       else { part.stream = this.data(g.n * 32, gl.ARRAY_BUFFER, gl.DYNAMIC_DRAW); this.point(0, 3, 32, 0); this.point(1, 3, 32, 12); this.point(6, 2, 32, 24); }
-      part.ib = this.data(g.tris, gl.ELEMENT_ARRAY_BUFFER, piece < 0 ? gl.STATIC_DRAW : gl.DYNAMIC_DRAW);
+      part.ib = this.data(g.seen, gl.ELEMENT_ARRAY_BUFFER, piece < 0 ? gl.STATIC_DRAW : gl.DYNAMIC_DRAW);
       return part;
     });
     gl.bindVertexArray(null); this.paint(c); this.torn = 0; this.version = 0; this.cover();
@@ -480,7 +480,7 @@ class Hero extends Person {
     const torn = f[2] > 0, changed = f[3] !== this.version; this.version = f[3];
     for (const p of this.parts) if (p.piece >= 0) {
       const s = this.drape.pieces[p.piece]; gl.bindBuffer(gl.ARRAY_BUFFER, p.stream); gl.bufferSubData(gl.ARRAY_BUFFER, 0, f, s.at, s.n * 8);
-      if (changed) { const a = this.drape.triangles(p.piece, 0), b = this.drape.triangles(p.piece, 1), all = new Uint32Array(a.length + b.length); all.set(a); all.set(b, a.length); p.n = all.length; gl.bindVertexArray(p.vao); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, all, gl.DYNAMIC_DRAW); gl.bindVertexArray(null); }
+      if (changed && p.g.seen === p.g.tris) { const a = this.drape.triangles(p.piece, 0), b = this.drape.triangles(p.piece, 1), all = new Uint32Array(a.length + b.length); all.set(a); all.set(b, a.length); p.n = all.length; gl.bindVertexArray(p.vao); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, all, gl.DYNAMIC_DRAW); gl.bindVertexArray(null); }
     }
     if (torn !== !!this.torn) { this.torn = +torn; this.cover(); }
   }

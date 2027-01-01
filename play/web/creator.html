@@ -160,7 +160,7 @@ for (const n of ['pointerup', 'pointercancel']) canvas.addEventListener(n, e => 
 canvas.addEventListener('wheel', e => { e.preventDefault(); zoom(Math.exp(e.deltaY * .001)); }, { passive: false });
 
 // --- Drawing -------------------------------------------------------------------------------------
-const gl = canvas.getContext('webgl2', { antialias: true, powerPreference: 'high-performance' });
+const gl = canvas.getContext('webgl2', {alpha: false,  antialias: true, powerPreference: 'high-performance' });
 const HEAD = `#version 300 es
 precision highp float; precision highp sampler2DShadow;
 const vec3 KEY = normalize(vec3(-.50, .80, -.75));

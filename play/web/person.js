@@ -158,7 +158,7 @@ void main() {
   float through = pow(max(dot(-V, KEY), 0.), 6.) * (1. - facts.z), lum = dot(base, vec3(.3, .5, .2));
   vec3 c = base * (KEY_LIGHT * sqrt(max(1. - tl * tl, 0.)) * wrap * s * open * .95 + ambient(N) * mix(.22, 1., open * open));
   c += glint * min(1., dot(KEY + V, KEY + V) * .5) * KEY_LIGHT * s * open * smoothstep(-.15, .45, nl) * (vec3(.085) * one * (.5 + dice) + (base * 1.5 + .012) * two * .62);
-  c += KEY_LIGHT * base * through * 1.6 * s + glint * mirror(normalize(N + t * (dice - .5) * .7)) * (.018 + .05 * pow(1. - abs(dot(t, V)), 2.) * (.4 + dice)) * open;
+  c += KEY_LIGHT * base * min(through, .6) * .30 * s + glint * mirror(normalize(N + t * (dice - .5) * .7)) * (.018 + .05 * pow(1. - abs(dot(t, V)), 2.) * (.4 + dice)) * open;
   color = vec4(finish(c, world, V), cover);
 }`;
 const DEEP_FS = `#version 300 es

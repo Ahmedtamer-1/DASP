@@ -56,6 +56,24 @@ def rig(sex):
         if name in ('shape', 'worn_tights', 'worn_skirt', 'worn_tank'): k.head['skins'][name] = k.add(get(head['skins'][name], 'u1').reshape(-1, 8))
     k.write(f'rig_{sex}')
 
+def beneath(p, n, verts, tris, away=.10, margin=.035, same=False):
+    """Which points lie under a garment, `margin` or more from its edges. `same`: the points are the garment's own inner layers."""
+    a, b, c = (verts[tris[:, i]] for i in range(3)); m = np.cross(b - a, c - a); m /= np.maximum(np.linalg.norm(m, axis=1, keepdims=True), 1e-12)
+    w = np.array([[i, j, 6 - i - j] for i in range(7) for j in range(7 - i)]) / 6; spots = np.einsum('kw,wnc->knc', w, np.stack([a, b, c])).reshape(-1, 3); turned = np.tile(m, (len(w), 1))
+    # Comparing directions too finds the outside of a jacket, not its lining.
+    tree = cKDTree(np.c_[spots, turned * .006]); covered = np.zeros(len(p), bool)
+    for d in np.arange(.003 if same else 0, away, .004):                                        # Walk outwards until the garment is met.
+        i = np.flatnonzero(~covered); dist, j = tree.query(np.c_[p[i] + n[i] * d, n[i] * .006], distance_upper_bound=.0055); hit = np.isfinite(dist); j = np.minimum(j, len(spots) - 1)
+        off = spots[j] - p[i]; hit &= (turned[j] * n[i]).sum(1) > .3
+        if same: hit &= (off * n[i]).sum(1) > .002
+        covered[i[hit]] = True
+    if not same:                                                                               # Bare spots that do not reach the neck, a hand or the waist are folds of an armpit.
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+        i = np.flatnonzero(~covered); e = cKDTree(p[i]).query_pairs(.012, output_type='ndarray'); _, part = connected_components(coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), (len(i),) * 2), directed=False)
+        size = np.bincount(part); far = np.zeros(len(size)); np.maximum.at(far, part, cKDTree(p[covered]).query(p[i])[0]); covered[i[(size[part] < 260) & (far[part] < .04)]] = True
+    bare = p[~covered]; return covered & (cKDTree(bare).query(p)[0] > margin if len(bare) else True)
+
 def body(sex):
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
@@ -78,17 +96,41 @@ def body(sex):
         off = p[iris] - mid; k.head['eyes'].append(dict(at=mid.round(5).tolist(), look=look.round(4).tolist(), iris=round(float(np.linalg.norm(off - (off @ look)[:, None] * look, axis=1).max()), 5), r=round(float(np.sqrt(x[3] + x[:3] @ x[:3])), 5)))
     k.head['at'] = k.floats(np.c_[p, arms][ids]); k.head['normal'] = k.add(np.round(np.clip(n[ids], -1, 1) * 127).astype('i1'))
     k.head['color'] = k.add(np.c_[c[ids, :3], kind[ids]].astype('u1')); k.head['marks'] = k.add(np.round(np.c_[lip, ao, scalp, brow][ids] * 255).astype('u1'))
-    k.head['tris'] = k.add(tris.reshape(-1, 3).astype('u2')); k.head['hidden'] = k.add(np.array(get(head['hidden'], '<u4'))[ids])
+    hidden = np.array(get(head['hidden'], '<u4')); q = np.flatnonzero(kind[:count] == 0)
+    for g in head['garments']:
+        if g['slot'] == 'top' and 'bit' in g:
+            v = get(g['verts'], '<f4').reshape(-1, 6)[:, :3].astype(float); on = beneath(p[q].astype(float), n[q].astype(float), v, get(g['tris'], '<u2').reshape(-1, 3).astype(int)) & (p[q, 1] > v[:, 1].min() + .08)
+            old = (hidden[q] >> g['bit'] & 1).sum(); hidden[q[on]] |= np.uint32(1 << g['bit']); print(sex, g['name'], 'hides', old, '->', (hidden[q] >> g['bit'] & 1).sum())
+    k.head['tris'] = k.add(tris.reshape(-1, 3).astype('u2')); k.head['hidden'] = k.add(hidden[ids])
     k.head["skin"] = k.floats(get(head['skin']['verts'], '<f4').reshape(-1, 4)); k.head['skinTris'] = k.add(get(head['skin']['tris'], '<u4').reshape(-1, 3))
     k.head['garments'] = [{a: g[a] for a in g if a not in ('verts', 'drape', 'tris')} for g in head['garments']]
     joints, bones = read_rig(sex); held = np.zeros((len(p), 8), 'u1'); held[:, 0] = 5; held[:, 4] = 255; b = bones(joints['skins']['body'], 'u1').reshape(-1, 8); held[:len(b)] = b; k.head['bones'] = k.add(held[ids])
     print(sex, 'eyes', k.head['eyes'][0], 'verts', len(ids)); k.write(f'body_{sex}')
 
+def soft_bones(v, t, bones, rounds=10):
+    """Bone weights that change gradually over a garment, and are the same on both sides of a seam: else the seams open."""
+    from scipy.sparse import coo_matrix, diags
+    one = np.unique(np.round(v, 5), axis=0, return_inverse=True)[1].ravel(); n = one.max() + 1; at = np.zeros((n, 3)); at[one] = v; W = np.zeros((n, 22)); count = np.bincount(one)
+    for i in range(4): np.add.at(W, (one, bones[:, i]), bones[:, 4 + i] / 255.)
+    W /= count[:, None]; e = one[np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])]; near = cKDTree(at).query_pairs(.006, output_type='ndarray'); e = np.concatenate([e, near])
+    A = coo_matrix((np.ones(len(e) * 2), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])), (n, n)).tocsr(); A.data[:] = 1; A = diags(1 / np.maximum(np.asarray(A.sum(1)).ravel(), 1)) @ A
+    for _ in range(rounds): W = .5 * W + .5 * (A @ W)
+    top = np.argsort(-W, axis=1)[:, :4]; w = np.take_along_axis(W, top, 1); w /= w.sum(1, keepdims=True); q = np.round(w * 255).astype(int); q[:, 0] += 255 - q.sum(1)
+    return np.concatenate([top, q], 1).astype('u1')[one]
+
 def clothes(sex):
     head, get = read_clothes(sex); joints, bones = read_rig(sex)
     for g in head['garments']:
         if g['slot'] == 'hair': continue
-        k = Pack(name=g['name']); k.head['verts'] = k.floats(get(g['verts'], '<f4').reshape(-1, 6)); k.head['drape'] = k.floats(get(g['drape'], '<f4').reshape(-1, 3)); k.head['tris'] = k.add(get(g['tris'], '<u2').reshape(-1, 3)); k.head['bones'] = k.add(bones(joints['skins'][g['name']], 'u1').reshape(-1, 8)); k.write(f"{g['name']}_{sex}")
+        k = Pack(name=g['name']); k.head['verts'] = k.floats(get(g['verts'], '<f4').reshape(-1, 6)); k.head['drape'] = k.floats(get(g['drape'], '<f4').reshape(-1, 3)); k.head['tris'] = k.add(get(g['tris'], '<u2').reshape(-1, 3)); b = bones(joints['skins'][g['name']], 'u1').reshape(-1, 8)
+        if g['slot'] in ('top', 'bottom') and g['name'] != 'tank': b = soft_bones(get(g['verts'], '<f4').reshape(-1, 6)[:, :3].astype(float), get(g['tris'], '<u2').reshape(-1, 3).astype(int), b)
+        k.head['bones'] = k.add(b)
+        if g['name'] in ('jacket', 'suit'):
+            # The shirt under it is simulated, but only its visible part is drawn.
+            v = get(g['verts'], '<f4').reshape(-1, 6)[:, :3].astype(float); t = get(g['tris'], '<u2').reshape(-1, 3).astype(int); one = np.unique(np.round(v, 4), axis=0, return_inverse=True)[1].ravel(); m = np.zeros((one.max() + 1, 3)); face = np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]])
+            for i in range(3): np.add.at(m, one[t[:, i]], face)
+            under = beneath(v, unit(m)[one], v, t, .06, .02, same=True); seen = t[~under[t].all(1)]; k.head['seen'] = k.add(seen.astype('u2')); print(sex, g['name'], 'draws', len(seen), 'of', len(t))
+        k.write(f"{g['name']}_{sex}")
 
 # --- Hair ----------------------------------------------------------------------------------------
 def unit(v): return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-9)

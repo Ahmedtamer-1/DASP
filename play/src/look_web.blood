@@ -81,19 +81,22 @@ pub fn look_carry(to: u64, from: u64, piece: u32) -> bool {
         return false
     }
     let taken: Vec<Piece> = []
+    let found = false
     if piece.to_u64() < old.pieces.len() {
-        try { taken.push(old.pieces.remove(piece.to_u64())?) } catch {
-            std.NotFound { .. } => {}
+        found = try {
+            taken.push(old.pieces.remove(piece.to_u64())?)
+            true
+        } catch {
+            std.NotFound { .. } => false
         }
     }
     let _ = std.hot.try_box_put<Look>(from, old)
     let .Some(l) = std.hot.try_box_take<Look>(to) else {
         return false
     }
-    let done = !taken.is_empty()
     l.pieces.append_move(move taken)
     let _ = std.hot.try_box_put<Look>(to, l)
-    done
+    found
 }
 
 /// Floats needed by `look_frame`.
