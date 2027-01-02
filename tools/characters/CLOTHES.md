@@ -54,6 +54,8 @@ node play/web/verify_creator.cjs
 node play/web/verify_fabric.cjs
 ```
 
+`underarm.py` has already opened the underarms of the packed hoodies, where `styles.py` had closed the gap between sleeve and body. Run it again after `pack.py` packs them anew.
+
 `styles.py` fits every garment to both bodies. `bake_clothes.cjs` then lets the cloth simulation hang each one on the standing body for eight seconds and stores where it came to rest, so characters load already dressed. The same simulation keeps running in the creator and the game.
 
 ## Fabrics

@@ -147,6 +147,9 @@ pub struct Hero {
     priv look: dasp_play.Look
     priv out: Vec<f32>
     priv hung: bool
+    /// Whether the trousers have a tear, and whether the skin under it is there to be seen.
+    priv torn: bool
+    priv torn_shown: bool
     priv parts: Vec<Part>
     /// The body, and then one for each part.
     pub pieces: Vec<app.mesh.Piece>
@@ -221,7 +224,8 @@ priv fn drawn_in(at: Vec<math.Vec3>, tris: Vec<u32>, hidden: Vec<u32>, tops: u32
             // A shirt moves most over the chest.
             low[k] = 0.004 + 0.005 * app.shape.smooth(0.24, 0.32, at[i].y)
         } else if hidden[i] & bottoms != 0u32 {
-            low[k] = std.f32.max(low[k], 0.003)
+            // Legs push forward into loose trousers whenever a knee bends.
+            low[k] = std.f32.max(low[k], 0.003 + 0.006 * app.shape.smooth(-0.05, -0.18, at[i].y))
         }
         // Underwear sits tight and presses in a little.
         if hidden[i] & unders != 0u32 {
@@ -656,6 +660,59 @@ priv fn cut_guides(h: app.body.Hair, s: app.shape.Shape, c: app.character.Charac
     }
     out
 }
+/// Lays long hair over the tops in `worn`, which are thicker than the bare body that it was combed on.
+priv fn over_tops(mut guides: Vec<[f32; 4]>, points: u64, lib: app.library.Library, worn: Vec<u64>, s: app.shape.Shape) needs { std.tasks.Tasks } {
+    let on: Vec<math.Vec3> = []
+    let out: Vec<math.Vec3> = []
+    for w in worn {
+        if lib.garments.items[w].about.slot != app.body.TOP {
+            continue
+        }
+        let at = followed(if lib.garments.items[w].about.moving { lib.garments.items[w].drape } else { lib.garments.items[w].at }, lib.garments.items[w].holds, s.cloth())
+        let n = app.body.point_normals(at, lib.garments.items[w].tris)
+        for i in 0u64..at.len() {
+            if at[i].y > 0.10 {
+                on.push(at[i])
+                out.push(n[i])
+            }
+        }
+    }
+    if on.is_empty() || points < 2u64 {
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut guides.view_of_mut(), points * 8u64) { _, mut part =>
+        for g in 0u64..(part.len / points) {
+            // From the tip up, so that a strand leaves the neck in a curve and not with a step.
+            let more = math.Vec3.ZERO
+            for up in 1u64..points {
+                let k = g * points + points - up
+                let p = math.Vec3.new(part[k][0], part[k][1], part[k][2])
+                more = more.scale(0.7)
+                if p.y > 0.62 {
+                    continue
+                }
+                let near = 0.0049f32
+                let best = on.len()
+                for i in 0u64..on.len() {
+                    let d = on[i].distance_sq(p)
+                    if d < near {
+                        near = d
+                        best = i
+                    }
+                }
+                if best < on.len() {
+                    let lack = CLEAR - p.sub(on[best]).dot(out[best])
+                    if lack > more.length() {
+                        more = out[best].scale(lack)
+                    }
+                }
+                part[k] = [p.x + more.x, p.y + more.y, p.z + more.z, part[k][3]]
+            }
+        }
+    }
+}
+/// How far hair stays from cloth. Strands spread around their guide, and heads turn.
+priv const CLEAR: f32 = 0.026
 /// The second part is where expressions take the lashes. The third buffer is `grow_brows`' to fill.
 priv fn moods_of(mut g: app.gpu.Gpu, b: app.body.Body, rest: Vec<app.mesh.Rest>, s: app.shape.Shape) -> ([app.gpu.Buffer; 3], Vec<app.face.Shift>) needs { app.gpu.Card, std.Unsafe, std.tasks.Tasks } {
     let shaped: Vec<math.Vec3> = Vec.with_capacity(rest.len())
@@ -847,11 +904,12 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
     let hair: Option<HairOnCard> = .None
     if hair_from is .Some(k) {
         let guides = cut_guides(lib.hair.items[k], shape, c)
+        over_tops(mut guides, lib.hair.items[k].points, lib, worn, shape)
         hair = .Some(HairOnCard { guides: g.fixed(guides), points: lib.hair.items[k].points.to_u32(), count: lib.hair.items[k].guides.to_u32() })
     }
     let sway = if known && old[0].c.has(app.pick.HAIR, hair_name) { old[0].sway } else { Sway {} }
     let h = Hero {
-        c: c.clone(), body: b, rig, look, out: [], hung: true, parts, pieces
+        c: c.clone(), body: b, rig, look, out: [], hung: true, torn: keep && old[0].torn, torn_shown: false, parts, pieces
         body_index: g.fixed(lib.bodies.items[b].tris)
         tissue: if same { old[0].tissue } else { [Tissue {}, Tissue {}] }
         bones_was: pose.bones.clone(), model_was: pose.model, sway, sway_was: sway, style: style_of(hair_name), hair, hair_from, brows: HairOnCard { guides: app.gpu.Buffer {}, points: 0u32, count: 0u32 }, lashes
@@ -1022,6 +1080,7 @@ pub fn Hero.sculpt(mut h: Hero, lib: app.library.Library, mut g: app.gpu.Gpu, c:
         if h.hair is .Some(x) && h.hair_from is .Some(k) {
             g.free(x.guides)
             let guides = cut_guides(lib.hair.items[k], h.shape, c)
+            over_tops(mut guides, lib.hair.items[k].points, lib, h.parts.map { p => p.g }, h.shape)
             h.hair = .Some(HairOnCard { guides: g.fixed(guides), ..x })
         }
     }
@@ -1117,7 +1176,21 @@ priv fn Hero.cover(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library) ne
             }
         }
     }
-    let open_legs = h.c.can_rip() && !h.c.has(app.pick.BOTTOM, "none")
+    h.torn_shown = h.torn
+    // Whole trousers show the skin in them only from below. Further up it could stick through when they move.
+    // No tear reaches higher than the middle of the thigh.
+    let legs = -0.24f32
+    if !h.torn && h.c.can_rip() && !h.c.has(app.pick.BOTTOM, "none") {
+        let low = 0.0f32
+        for p in h.parts {
+            if p.slot == app.body.BOTTOM {
+                for v in lib.garments.items[p.g].at {
+                    low = std.f32.min(low, v.y)
+                }
+            }
+        }
+        legs = std.f32.min(legs, low + 0.25)
+    }
     let loose = if h.c.has(app.pick.TOP, "shirt") || h.c.tucked() { 0u32 } else { swinging }
     // The packed underwear is a separate set of triangles.
     let original_top = h.c.has(app.pick.BASE_STYLE, "original") && tops == 0u32
@@ -1137,7 +1210,7 @@ priv fn Hero.cover(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library) ne
             let i = lib.bodies.items[b].tris[t * 3u64 + k].to_u64()
             let y = lib.bodies.items[b].at[i].y
             // A moving top brushes against the body. Skin higher up would show through it, and can't be seen from below.
-            let open = (if lib.bodies.items[b].arm[i] < 0.5 && y < hem + 0.09 { loose } else { 0u32 }) | (if y < -0.24 || open_legs && y < -0.12 { bottoms } else { 0u32 })
+            let open = (if lib.bodies.items[b].arm[i] < 0.5 && y < hem + 0.09 { loose } else { 0u32 }) | (if y < legs { bottoms } else { 0u32 })
             all &= lib.bodies.items[b].hidden[i] & bits & ~open
         }
         if all == 0u32 {
@@ -1340,6 +1413,9 @@ priv fn Hero.clothe(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library, r
     if !h.moves() {
         return
     }
+    if h.torn != h.torn_shown {
+        h.cover(mut g, lib)
+    }
     let size = h.look.floats()
     if h.out.len() != size {
         h.out = Vec.filled(size, 0.0)
@@ -1412,7 +1488,12 @@ priv fn Hero.moves(h: Hero) -> bool {
     false
 }
 pub fn Hero.rip(mut h: Hero, slide: bool, side: f32, size: f32) -> u32 {
-    if h.c.can_rip() && h.moves() { h.look.rip(slide, side, size) } else { 0u32 }
+    if !h.c.can_rip() || !h.moves() {
+        return 0u32
+    }
+    let n = h.look.rip(slide, side, size)
+    h.torn = h.torn || n > 0u32
+    n
 }
 /// Sliding wears trousers through, and a hard landing splits a knee. Returns the threads that broke.
 pub fn Hero.strain(mut h: Hero, sliding: bool, landed: f32, dt: f32) -> u32 {
@@ -1433,9 +1514,10 @@ pub fn Hero.freshen(mut h: Hero) {
         return
     }
     h.look.freshen()
+    h.torn = false
     if h.c.has(app.pick.RIPS, "knees") && h.c.can_rip() {
-        let _ = h.look.rip(false, 1.0, 0.030)
-        let _ = h.look.rip(false, -1.0, 0.024)
+        let _ = h.rip(false, 1.0, 0.030)
+        let _ = h.rip(false, -1.0, 0.024)
     }
 }
 /// The color of the skin, against that of the painted skin.

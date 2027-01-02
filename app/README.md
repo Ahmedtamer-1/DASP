@@ -25,7 +25,7 @@ app/out/dasp --film out.raw --keys "0:w 90:wa 150:x" --frames 300 --size 640x360
 app/out/dasp --thumbs thumbs.png
 ```
 
-In the course: W A S D or the left stick moves, Space jumps or climbs, Shift sprints, X changes between walk and jog, Ctrl crouches or slides, R starts over, holding T lets time run, L switches the lens flare, F2 keeps a picture, F11 fills the screen, and Esc pauses. The cathedral stands east of where you start, with its town around it. A day takes 16 minutes: the sun and the full moon cross the sky, lamps and candles are lit at dusk, the bells ring the hours, and the people open the market, go to prayers, and go home.
+In the course: W A S D or the left stick moves, Space jumps or climbs, Shift sprints, V changes between walk and jog, X moves the camera to the other shoulder, the wheel zooms, Ctrl crouches or slides, R starts over, holding T lets time run, L switches the lens flare, F2 keeps a picture, F11 fills the screen, and Esc pauses. The cathedral stands east of where you start, with its town around it. A day takes 16 minutes: the sun and the full moon cross the sky, lamps and candles are lit at dusk, the bells ring the hours, and the people open the market, go to prayers, and go home.
 
 In the creator: drag to turn, the wheel for nearer and farther, Ctrl+Z and Ctrl+Y, and H hides the panels.
 
