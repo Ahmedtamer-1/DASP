@@ -231,7 +231,7 @@ blood build dasp_demo.main -o dasp_demo
 ./dasp_demo
 ```
 
-The workspace currently passes **273/273** unit and integration tests. Build the app once before testing it, so that its shaders exist.
+The workspace currently passes **283/283** unit and integration tests. Build the app once before testing it, so that its shaders exist.
 
 ---
 

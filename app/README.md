@@ -25,7 +25,7 @@ app/out/dasp --film out.raw --keys "0:w 90:wa 150:x" --frames 300 --size 640x360
 app/out/dasp --thumbs thumbs.png
 ```
 
-In the course: W A S D or the left stick moves, Space jumps or climbs, Shift sprints, X changes between walk and jog, Ctrl crouches or slides, R starts over, L switches the lens flare, F2 keeps a picture, F11 fills the screen, and Esc pauses. In the creator: drag to turn, the wheel for nearer and farther, Ctrl+Z and Ctrl+Y, and H hides the panels.
+In the course: W A S D or the left stick moves, Space jumps or climbs, Shift sprints, V changes between walk and jog, X moves the camera to the other shoulder, the wheel zooms, Ctrl crouches or slides, R starts over, L switches the lens flare, F2 keeps a picture, F11 fills the screen, and Esc pauses. In the creator: drag to turn, the wheel for nearer and farther, Ctrl+Z and Ctrl+Y, and H hides the panels.
 
 Saved characters, settings and pictures are kept in `%APPDATA%\DASP` on Windows and `~/.local/share/dasp` on Linux; `DASP_HOME` names another folder. `DASP_RAYS=off` makes the window behave as on a card without ray tracing.
 

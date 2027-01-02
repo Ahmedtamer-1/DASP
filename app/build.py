@@ -16,7 +16,7 @@ MINGW = pathlib.Path('/usr/x86_64-w64-mingw32/lib')
 # System libraries the program is linked against. Those named in package.blood are added to these.
 LINUX = ['vulkan']
 WINDOWS = 'kernel32 user32 gdi32 winmm xinput imm32 dwmapi shcore ole32 shell32 advapi32 ws2_32 bcrypt ntdll synchronization dbghelp userenv psapi'.split()
-CREDITS = ['tools/characters/README.md', 'tools/characters/CLOTHES.md', 'tools/characters/MOTION.md', 'tools/characters/SKIN_AND_SHAPE.md', 'tools/characters/MHR-LICENSE.txt', 'app/data/fonts/Inter-LICENSE.txt']
+CREDITS = ['tools/characters/README.md', 'tools/characters/CLOTHES.md', 'tools/characters/MOTION.md', 'tools/characters/SKIN_AND_SHAPE.md', 'tools/characters/MHR-LICENSE.txt', 'tools/characters/STAYSTILL-LICENSE.txt', 'app/data/fonts/Inter-LICENSE.txt']
 
 
 def run(*cmd, **kw):
