@@ -124,6 +124,7 @@ fn key_at(code: u32) -> Option<u64> {
         46u32 => .Some(app.input.C)
         45u32 => .Some(app.input.X)
         47u32 => .Some(app.input.V)
+        20u32 => .Some(app.input.T)
         19u32 => .Some(app.input.R)
         38u32 => .Some(app.input.L)
         25u32 => .Some(app.input.P)
@@ -186,7 +187,7 @@ priv fn same_key(a: u32, b: u32) -> bool {
 /// The window is no longer the one typed into: nothing stays held.
 fn Window.let_go(mut w: Window, mut s: app.input.State) {
     w.held = []
-    s.keys = [false; 25]
+    s.keys = [false; 26]
     s.button(false)
 }
 

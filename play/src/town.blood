@@ -1,0 +1,605 @@
+/// Who lives around the cathedral, and what the hour is. People rise, work, go to the market and to evening prayer, and
+/// sleep. Birds fly by day, bats and glowing beetles by night, and the bells tell the hours.
+namespace dasp_play
+
+/// Seconds that an hour lasts.
+pub const HOUR: f32 = 40.0
+/// Where the sun stands at an hour, in late spring as far north as Amiens. Its front looks west, into the evening sun.
+const NORTHERN: f32 = 0.8709
+pub fn sun_at(hour: f32) -> math.Vec3 { on_the_sky(hour, 0.24) }
+/// The moon is full: it rises while the sun sets.
+pub fn moon_at(hour: f32) -> math.Vec3 { on_the_sky(hour + 11.3, 0.10) }
+fn on_the_sky(hour: f32, tilt: f32) -> math.Vec3 {
+    let h = (hour - 12.0) / 24.0 * std.f32.TAU
+    let (s, c) = (std.f32.sin(NORTHERN), std.f32.cos(NORTHERN))
+    let (a, b) = (std.f32.sin(tilt), std.f32.cos(tilt))
+    let up = s * a + c * b * std.f32.cos(h)
+    let north = c * a - s * b * std.f32.cos(h)
+    math.Vec3.new(-b * std.f32.sin(h), up, -north)
+}
+test "the sun rises in the east, stands in the south at noon, and sets in the west" {
+    let morning = sun_at(7.0)
+    assert morning.x > 0.5 && morning.y > 0.0
+    let noon = sun_at(12.0)
+    assert noon.z > 0.5 && noon.y > 0.7 && std.f32.abs(noon.x) < 0.01
+    let evening = sun_at(18.0)
+    assert evening.x < -0.5 && evening.y > 0.0
+    assert sun_at(0.0).y < -0.3 && moon_at(0.0).y > 0.3
+    assert std.f32.abs(sun_at(9.3).length() - 1.0) < 1e-4
+}
+/// Lamps are lit when the sun is nearly down, `0..1`.
+pub fn lamps_at(hour: f32) -> f32 { smooth_step(0.09, 0.0, sun_at(hour).y) }
+
+/// Where people go, and how those places are joined.
+const SPOTS: [[f32; 2]; 20] = [
+    [18.0, 36.0], [42.0, 36.0], [68.0, 36.0], [18.0, 15.0], [42.0, 15.0], [68.0, 15.0], [68.0, 1.5], [78.5, 1.2], [92.0, 1.0], [106.0, 0.9]
+    [68.0, -18.0], [58.0, -24.5], [78.0, -32.0], [94.0, -46.0], [118.0, -44.5], [-10.0, 35.0], [-32.0, 35.0], [36.0, 4.0], [140.0, -44.0], [78.0, 30.0]
+]
+const WAYS: [(u64, u64); 20] = [(0u64, 1u64), (1u64, 2u64), (0u64, 3u64), (3u64, 4u64), (4u64, 5u64), (2u64, 5u64), (5u64, 6u64), (6u64, 7u64), (7u64, 8u64), (8u64, 9u64), (6u64, 10u64), (10u64, 11u64), (10u64, 12u64), (12u64, 13u64), (13u64, 14u64), (0u64, 15u64), (15u64, 16u64), (4u64, 17u64), (14u64, 18u64), (2u64, 19u64)]
+/// The way from one place to another: the places in between, found by spreading out from the goal.
+fn way(from: u64, to: u64) -> Vec<u64> {
+    let next: [u64; 20] = [99u64; 20]
+    next[to] = to
+    let edge: Vec<u64> = [to]
+    while !edge.is_empty() && next[from] == 99u64 {
+        let more: Vec<u64> = []
+        for at in edge {
+            for (a, b) in WAYS {
+                let other = if a == at { b } else if b == at { a } else { continue }
+                if next[other] == 99u64 {
+                    next[other] = at
+                    more.push(other)
+                }
+            }
+        }
+        edge = more
+    }
+    let out: Vec<u64> = []
+    let at = from
+    while at != to && next[at] != 99u64 {
+        at = next[at]
+        out.push(at)
+    }
+    out
+}
+test "every place can be reached" {
+    for i in 0u64..SPOTS.len() {
+        for j in 0u64..SPOTS.len() {
+            let w = way(i, j)
+            assert i == j || w[w.len() - 1u64] == j
+            assert w.len() < 14u64
+        }
+    }
+}
+/// The height of the ground, up the steps and into the church.
+fn floor_at(x: f32) -> f32 { if x < 74.54 { -0.03 } else if x < 74.96 { 0.18 } else if x < 75.38 { 0.36 } else if x < 76.5 { 0.54 } else { DOORS.y } }
+
+@derive(Copy, Eq)
+enum Trade { Merchant, Neighbour, Monk, Watch }
+struct Person {
+    entity: dasp.EntityId
+    face: dasp.EntityId
+    lamp: dasp.EntityId
+    trade: Trade
+    home: u64
+    work: u64
+    /// Which of those with the same trade.
+    number: u32
+    at: math.Vec3
+    yaw: f32 = 0.0
+    stride: f32 = 0.0
+    spot: u64
+    goal: u64
+    path: Vec<u64> = []
+    /// Nobody is seen who is at home.
+    home_now: bool = false
+}
+@derive(Copy)
+struct Flyer { entity: dasp.EntityId, kind: u32, number: u32 }
+pub struct Town {
+    /// The hour of the day, `0..24`.
+    pub hour: f32 = 15.6
+    pub glows: Vec<Glow> = []
+    /// Strokes of the bell that are due, and the time to the next one.
+    pub rings: u32 = 0u32
+    /// Strokes of this frame: the hour bell, and the one that calls to prayer.
+    pub struck: [bool; 2] = [false, false]
+    wait: f32 = 0.0
+    call: u32 = 0u32
+    people: Vec<Person> = []
+    flyers: Vec<Flyer> = []
+    /// What each drawn thing is made of.
+    kinds: Vec<(dasp.EntityId, u64)> = []
+    /// How much faster time goes, while somebody wants that.
+    pub haste: f32 = 1.0
+}
+
+/// Where somebody wants to be.
+fn Person.wants(p: Person, hour: f32) -> u64 {
+    let late = (p.number % 5u32).to_f32() * 0.17
+    let h = hour - late
+    match p.trade {
+        .Merchant => if h > 6.3 && h < 17.6 { p.work } else if h >= 17.6 && h < 18.9 && p.number % 2u32 == 0u32 { 9u64 } else { p.home }
+        .Neighbour => {
+            if h < 7.0 || h > 19.1 {
+                return p.home
+            }
+            if h > 17.5 {
+                return 8u64 + (p.number % 2u32).to_u64()
+            }
+            let round: [u64; 7] = [4u64, 17u64, 7u64, 13u64, 11u64, 8u64, 15u64]
+            round[((h * 0.8).to_u32() + p.number * 3u32).to_u64() % 7u64]
+        }
+        .Monk => if h < 4.5 || h > 19.8 { p.home } else if h > 9.0 && h < 11.5 || h > 14.0 && h < 16.5 { if p.number % 2u32 == 0u32 { 14u64 } else { 18u64 } } else { 9u64 }
+        .Watch => {
+            if h > 5.6 && h < 18.6 {
+                return p.home
+            }
+            let round: [u64; 6] = [3u64, 7u64, 12u64, 11u64, 2u64, 15u64]
+            round[((h + 24.0) * 1.5).to_u64() % 6u64]
+        }
+    }
+}
+/// Where exactly somebody stands at a place, so that they do not stand in each other.
+fn Person.stand(p: Person, spot: u64) -> math.Vec3 {
+    let s = SPOTS[spot]
+    let a = p.number.to_f32() * 2.4 + 0.7
+    let r = 0.8 + 0.35 * (p.number % 4u32).to_f32()
+    if spot == p.work && p.trade == .Merchant {
+        return v(26.0 + 6.2 * (p.number % 5u32).to_f32(), floor_at(26.0), 22.9)
+    }
+    if spot == 9u64 || spot == 8u64 {
+        // In the nave they stand along the middle.
+        return v(s[0] - 4.0 + 0.9 * p.number.to_f32(), DOORS.y, if p.number % 2u32 == 0u32 { 1.0f32 } else { -1.0 })
+    }
+    let x = s[0] + std.f32.cos(a) * r
+    v(x, floor_at(x), s[1] + std.f32.sin(a) * r)
+}
+fn turn_to(from: f32, to: f32, most: f32) -> f32 {
+    let d = to - from
+    d -= std.f32.TAU * std.f32.round(d / std.f32.TAU)
+    from + std.f32.clamp(d, -most, most)
+}
+fn Person.step(mut p: Person, hour: f32, dt: f32, near: math.Vec3) {
+    let goal = p.wants(hour)
+    if goal != p.goal {
+        p.goal = goal
+        if p.path.is_empty() {
+            p.path = way(p.spot, goal)
+        } else {
+            // In the middle of a street: on to its end, or back if that is the way.
+            let next = p.path[0]
+            let rest = way(next, goal)
+            if !rest.is_empty() && rest[0] == p.spot {
+                p.spot = next
+                p.path = move rest
+            } else {
+                p.path = [next]
+                p.path.append_copy(rest)
+            }
+        }
+    }
+    let to = if p.path.is_empty() { p.stand(p.goal) } else {
+        let s = SPOTS[p.path[0]]
+        // Everybody keeps a little to one side.
+        let o = ((p.number % 4u32).to_f32() - 1.5) * 0.45
+        v(s[0] + o, floor_at(s[0] + o), s[1] + o * 0.5)
+    }
+    let d = math.Vec3.new(to.x - p.at.x, 0.0, to.z - p.at.z)
+    let far = d.length()
+    let you = near.sub(p.at)
+    let close = v(you.x, 0.0, you.z).length() < 1.5 && std.f32.abs(you.y) < 2.0
+    p.home_now = p.path.is_empty() && p.goal == p.home && far < 0.6
+    if far < 0.6 && !p.path.is_empty() {
+        p.spot = p.path[0]
+        p.path = p.path.slice(1u64, p.path.len())
+    }
+    if far > 0.12 && !close {
+        let pace = std.f32.min((1.15 + 0.07 * (p.number % 5u32).to_f32()) * dt, far)
+        let way = d.normalize_or_zero()
+        p.at = p.at.add(way.scale(pace))
+        p.at.y += (floor_at(p.at.x) - p.at.y) * std.f32.min(dt * 9.0, 1.0)
+        p.yaw = turn_to(p.yaw, std.f32.atan2(-way.x, -way.z), 4.0 * dt)
+        p.stride += pace
+    } else {
+        // Somebody who comes close is looked at. Otherwise they face what they came for.
+        let face = if close { v(you.x, 0.0, you.z) } else if p.goal == 8u64 || p.goal == 9u64 { v(1.0, 0.0, 0.0) } else if p.goal == p.work && p.trade == .Merchant { v(0.0, 0.0, -1.0) } else { v(SPOTS[p.goal][0] - p.at.x, 0.0, SPOTS[p.goal][1] - p.at.z) }
+        p.yaw = turn_to(p.yaw, std.f32.atan2(-face.x, -face.z), 2.5 * dt)
+    }
+}
+fn Person.place(p: Person, time: f32) -> dasp.Transform3D {
+    if p.home_now {
+        return dasp.Transform3D { pos: p.at, rot: math.Quat.IDENTITY, scale: math.Vec3.ZERO }
+    }
+    // A robe hides the legs: a step shows as a rise and a sway.
+    let a = p.stride * std.f32.TAU / 1.35
+    let breath = std.f32.sin(time * 1.3 + p.number.to_f32()) * 0.004
+    let rot = math.Quat.from_rotation_y(p.yaw + std.f32.sin(a) * 0.05).mul(math.Quat.from_rotation_z(std.f32.sin(a) * 0.022)).mul(math.Quat.from_rotation_x(-0.03))
+    dasp.Transform3D { pos: p.at.add(v(0.0, std.f32.abs(std.f32.cos(a)) * 0.030 + breath, 0.0)), rot, scale: math.Vec3.splat(0.94 + 0.025 * (p.number % 5u32).to_f32()) }
+}
+
+fn drop_solid(mut w: dasp.ecs.World, s: Solid) {
+    let id = w.spawn("solid", dasp.Transform3D.from_pos_rot(s.at, math.Quat.from_rotation_y(s.yaw)))
+    let shape: dasp.Collider = if s.round { .Capsule { radius: s.half.x, half_height: std.f32.max(s.half.y - s.half.x, 0.01) } } else { .Box { half_extents: s.half } }
+    let _ = w.set_collider(id, .Some(shape))
+}
+fn draw_thing(mut g: Game, mut t: Town, name: str, kind: u64, mesh: dasp.MeshId, material: dasp.MaterialId, at: dasp.Transform3D) -> dasp.EntityId {
+    let id = g.eng.world.spawn(name, at)
+    let _ = g.eng.world.set_renderable(id, .Some(dasp.Renderable { mesh, material }))
+    t.kinds.push((id, kind))
+    g.drawn.push(id)
+    id
+}
+fn plain(mut w: dasp.ecs.World, r: f32, g: f32, b: f32, rough: f32) -> dasp.MaterialId {
+    let m = dasp.Material.matte(color.Rgb.new(r, g, b))
+    m.roughness = rough
+    m.double_sided = true
+    w.add_material(m)
+}
+fn mesh_of(mut w: dasp.ecs.World, mut h: Heap) -> dasp.MeshId {
+    let vertices = std.mem.take(mut h.vertices)
+    let bounds = dasp.geom.compute_aabb(vertices.view_of())
+    w.add_mesh(dasp.Mesh { vertices: move vertices, indices: std.mem.take(mut h.indices), bounds })
+}
+/// What each stuff looks like from far away, and to light that bounces off it.
+const LOOKS: [[f32; 4]; 19] = [
+    [0.5, 0.5, 0.5, 0.8], [0.54, 0.48, 0.385, 0.86], [0.36, 0.33, 0.285, 0.72], [0.135, 0.165, 0.055, 0.95], [0.05, 0.06, 0.09, 0.15], [0.125, 0.14, 0.165, 0.50]
+    [0.155, 0.090, 0.050, 0.70], [0.020, 0.045, 0.045, 0.06], [0.085, 0.145, 0.035, 0.60], [0.15, 0.20, 0.06, 0.80], [0.66, 0.59, 0.46, 0.90], [0.34, 0.125, 0.065, 0.80]
+    [0.135, 0.105, 0.08, 0.92], [0.035, 0.034, 0.036, 0.45], [0.62, 0.40, 0.13, 0.32], [0.05, 0.06, 0.07, 0.12], [0.9, 0.55, 0.22, 0.3], [0.9, 0.5, 0.2, 0.5], [0.42, 0.10, 0.07, 0.9]
+]
+
+/// A hooded figure in a long cloak. Its front is to `-Z`.
+fn figure(mut m: Mason) {
+    let o = math.Vec3.ZERO
+    m.turned(0u64, o, [(0.02, 0.0), (0.30, 0.02), (0.285, 0.10), (0.235, 0.55), (0.185, 1.00), (0.205, 1.22), (0.235, 1.36), (0.190, 1.45), (0.10, 1.50), (0.085, 1.53)], 18u32, false, 0.0)
+    // The hood, open in front.
+    let hood: [(f32, f32, f32); 7] = [(0.135, 1.44, 0.02), (0.150, 1.52, 0.02), (0.150, 1.60, 0.015), (0.140, 1.68, 0.01), (0.112, 1.745, 0.02), (0.065, 1.785, 0.04), (0.004, 1.80, 0.06)]
+    for k in 1u64..7u64 {
+        let (r0, y0, z0) = hood[k - 1u64]
+        let (r1, y1, z1) = hood[k]
+        for i in 0u32..14u32 {
+            let open: f32 = if k < 5u64 { 0.72 } else { 0.0 }
+            let a = open + (std.f32.TAU - 2.0 * open) * i.to_f32() / 14.0
+            let b = open + (std.f32.TAU - 2.0 * open) * (i + 1u32).to_f32() / 14.0
+            let d = v(std.f32.sin(a), 0.0, -std.f32.cos(a))
+            let e = v(std.f32.sin(b), 0.0, -std.f32.cos(b))
+            m.quad(0u64, d.scale(r0).add(v(0.0, y0, z0)), e.scale(r0).add(v(0.0, y0, z0)), e.scale(r1).add(v(0.0, y1, z1)), d.scale(r1).add(v(0.0, y1, z1)))
+        }
+    }
+    // Sleeves, which meet in front.
+    for s in [-1.0f32, 1.0] {
+        m.rope(0u64, [v(s * 0.185, 1.36, 0.0), v(s * 0.265, 1.20, -0.02), v(s * 0.265, 1.05, -0.08), v(s * 0.16, 0.99, -0.21), v(s * 0.06, 1.00, -0.245)], v(0.0, 0.2, -1.0), 0.072, 0.082, 10u32)
+    }
+    // Face and hands.
+    m.turned(1u64, v(0.0, 1.49, -0.025), [(0.045, -0.06), (0.05, 0.0), (0.082, 0.045), (0.094, 0.11), (0.090, 0.17), (0.06, 0.225), (0.003, 0.245)], 14u32, false, 0.0)
+    m.turned(1u64, v(0.0, 1.575, -0.118), [(0.014, -0.012), (0.017, 0.0), (0.006, 0.045)], 6u32, false, 0.0)
+    m.turned(1u64, v(0.0, 0.965, -0.255), [(0.01, 0.0), (0.045, 0.02), (0.045, 0.06), (0.01, 0.08)], 8u32, false, 0.0)
+}
+/// A bird is a body and two wings. How far out on a wing a point is, is kept for the flapping.
+fn winged(size: f32, back: f32, beat: f32) -> Mason {
+    let m = Mason.new()
+    for s in [-1.0f32, 1.0] {
+        let p: [[f32; 4]; 7] = [[0.0, 0.0, -0.30, 0.0], [0.0, 0.04, -0.02, 0.0], [0.0, 0.0, 0.34, 0.0], [0.42, 0.0, -0.10, 0.45], [0.40, 0.0, 0.10, 0.45], [1.0, 0.0, back, 1.0], [0.05, -0.03, 0.02, 0.0]]
+        for (a, b, c) in [(0u64, 1u64, 6u64), (1u64, 2u64, 6u64), (1u64, 3u64, 4u64), (6u64, 3u64, 4u64), (3u64, 4u64, 5u64)] {
+            let first = m.heaps[0].vertices.len().to_u32()
+            for k in [a, b, c] {
+                let q = p[k]
+                let _ = m.point(0u64, v(s * q[0] * size, q[1] * size, q[2] * size), v(s * q[3] * 0.2, 1.0, 0.0), q[3], beat)
+            }
+            m.corner(0u64, first, first + 1u32, first + 2u32)
+        }
+    }
+    move m
+}
+/// Where a flying animal is at a moment.
+fn Flyer.at(f: Flyer, t: f32) -> math.Vec3 {
+    let n = f.number.to_f32()
+    let a = n * 2.399
+    match f.kind {
+        // Swifts race around the towers.
+        0u32 => {
+            let w = t * (0.50 + 0.03 * n) + a
+            v(84.0 + std.f32.cos(w) * (17.0 + 6.0 * std.f32.sin(n * 1.7 + t * 0.21)), 47.0 + 11.0 * std.f32.sin(w * 0.63 + n) + n * 0.5, std.f32.sin(w) * (22.0 + 7.0 * std.f32.cos(n + t * 0.13)))
+        }
+        // Crows sail over the churchyard and the gorge.
+        1u32 => {
+            let w = t * 0.14 + a
+            v(90.0 + std.f32.cos(w) * (58.0 + n * 4.0), 27.0 + 5.0 * std.f32.sin(w * 1.7 + n), -58.0 + std.f32.sin(w) * 30.0)
+        }
+        // Bats hunt low around the lanterns.
+        2u32 => {
+            let w = t * 1.1 + a
+            v(58.0 + std.f32.cos(w * 0.31 + n) * 26.0 + 2.5 * std.f32.sin(w * 2.3), 6.5 + 2.5 * std.f32.sin(w * 1.9 + n) + n * 0.25, std.f32.sin(w * 0.27 + n * 2.0) * 19.0 + 2.0 * std.f32.cos(w * 2.7))
+        }
+        // Beetles drift over the grass.
+        _ => {
+            let w = t * 0.22 + a
+            let side: f32 = if f.number % 2u32 == 0u32 { 34.0 } else { -44.0 }
+            v(116.0 + std.f32.cos(a * 3.1) * 24.0 + 1.6 * std.f32.sin(w * 1.3), 0.75 + 0.5 * std.f32.sin(w * 2.1 + n) + 0.05 * n % 0.6, side + std.f32.sin(a * 1.9) * 9.0 + 1.6 * std.f32.cos(w))
+        }
+    }
+}
+/// How many of a kind are about at an hour, `0..1`.
+fn about(kind: u32, hour: f32) -> f32 {
+    let sun = sun_at(hour).y
+    match kind {
+        0u32 | 1u32 => smooth_step(-0.02, 0.14, sun)
+        2u32 => smooth_step(0.01, -0.10, sun)
+        _ => smooth_step(-0.02, -0.14, sun)
+    }
+}
+fn Flyer.place(f: Flyer, t: f32, hour: f32) -> dasp.Transform3D {
+    let p = f.at(t)
+    let count: f32 = match f.kind { 0u32 => 18.0, 1u32 => 6.0, 2u32 => 9.0, _ => 30.0 }
+    if f.number.to_f32() + 0.5 > about(f.kind, hour) * count {
+        return dasp.Transform3D { pos: p, rot: math.Quat.IDENTITY, scale: math.Vec3.ZERO }
+    }
+    if f.kind == 3u32 {
+        return dasp.Transform3D.from_pos(p)
+    }
+    let d = f.at(t + 0.05).sub(p)
+    let e = f.at(t + 0.30).sub(f.at(t + 0.25))
+    let yaw = std.f32.atan2(-d.x, -d.z)
+    let turn = turn_to(0.0, std.f32.atan2(-e.x, -e.z) - yaw, 1.0)
+    let pitch = std.f32.atan2(d.y, std.f32.hypot(d.x, d.z))
+    dasp.Transform3D.from_pos_rot(p, math.Quat.from_rotation_y(yaw).mul(math.Quat.from_rotation_x(pitch * 0.7)).mul(math.Quat.from_rotation_z(turn * 1.6)))
+}
+
+/// Everything that stands still, as one mesh for each stuff.
+fn raise_town(mut g: Game, mut t: Town) {
+    let m = Mason.new()
+    m.earth()
+    m.cathedral(mut t.glows)
+    m.town(mut t.glows)
+    for s in m.solids {
+        drop_solid(mut g.eng.world, s)
+    }
+    for k in 1u64..HEAPS {
+        let l = LOOKS[k]
+        let mat = plain(mut g.eng.world, l[0], l[1], l[2], l[3])
+        let mesh = mesh_of(mut g.eng.world, mut m.heaps[k])
+        let _ = draw_thing(mut g, mut t, "town", k, mesh, mat, dasp.Transform3D {})
+    }
+}
+fn settle(mut g: Game, mut t: Town) {
+    let m = Mason.new()
+    figure(mut m)
+    let cloak = mesh_of(mut g.eng.world, mut m.heaps[0])
+    let skin = mesh_of(mut g.eng.world, mut m.heaps[1])
+    let face = plain(mut g.eng.world, 0.46, 0.27, 0.18, 0.6)
+    m.turned(0u64, math.Vec3.ZERO, [(0.05, 0.0), (0.085, 0.02), (0.085, 0.18), (0.03, 0.24), (0.01, 0.32)], 8u32, false, 0.0)
+    let lantern = mesh_of(mut g.eng.world, mut m.heaps[0])
+    let flame = plain(mut g.eng.world, 0.9, 0.55, 0.22, 0.3)
+    let dyes: [dasp.MaterialId; 6] = [plain(mut g.eng.world, 0.20, 0.10, 0.06, 0.9), plain(mut g.eng.world, 0.08, 0.13, 0.22, 0.9), plain(mut g.eng.world, 0.26, 0.19, 0.10, 0.9), plain(mut g.eng.world, 0.11, 0.17, 0.09, 0.9), plain(mut g.eng.world, 0.30, 0.07, 0.06, 0.9), plain(mut g.eng.world, 0.045, 0.042, 0.045, 0.9)]
+    let homes: [u64; 6] = [0u64, 1u64, 2u64, 11u64, 16u64, 15u64]
+    for i in 0u32..20u32 {
+        let (trade, number) = if i < 5u32 { (Trade.Merchant, i) } else if i < 14u32 { (Trade.Neighbour, i - 5u32) } else if i < 18u32 { (Trade.Monk, i - 14u32) } else { (Trade.Watch, i - 18u32) }
+        let home = if trade == .Monk { 18u64 } else { homes[(i * 5u32 + i / 6u32).to_u64() % 6u64] }
+        let mat = if trade == .Monk || trade == .Watch { dyes[5] } else { dyes[(i * 3u32 + number).to_u64() % 5u64] }
+        let nowhere = dasp.Transform3D {}
+        t.people.push(Person {
+            entity: draw_thing(mut g, mut t, "person", CLOAK, cloak, mat, nowhere), face: draw_thing(mut g, mut t, "face", 0u64, skin, face, nowhere), lamp: draw_thing(mut g, mut t, "lamp", LAMP, lantern, flame, nowhere)
+            trade, home, work: if trade == .Merchant { 4u64 } else { 9u64 }, number, at: math.Vec3.ZERO, spot: home, goal: home
+        })
+    }
+    for (kind, count, size, back, beat) in [(0u32, 18u32, 0.34f32, 0.22f32, 40.0f32), (1u32, 6u32, 0.58f32, 0.06f32, 17.0f32), (2u32, 9u32, 0.20f32, 0.12f32, 55.0f32)] {
+        let b = winged(size, back, beat)
+        let mesh = mesh_of(mut g.eng.world, mut b.heaps[0])
+        let dark = plain(mut g.eng.world, 0.03, 0.03, 0.035, 0.7)
+        for number in 0u32..count {
+            t.flyers.push(Flyer { entity: draw_thing(mut g, mut t, "bird", WING, mesh, dark, dasp.Transform3D {}), kind, number })
+        }
+    }
+    let spark = g.eng.world.add_mesh(dasp.geom.uv_sphere(0.022, 5u32, 7u32))
+    let green = plain(mut g.eng.world, 0.5, 0.8, 0.15, 0.5)
+    for number in 0u32..30u32 {
+        t.flyers.push(Flyer { entity: draw_thing(mut g, mut t, "beetle", SPARK, spark, green, dasp.Transform3D {}), kind: 3u32, number })
+    }
+}
+/// Sets the hour, with everybody where they are then.
+pub fn Town.set_hour(mut t: Town, hour: f32) {
+    t.hour = hour - 24.0 * std.f32.floor(hour / 24.0)
+    t.rings = 0u32
+    t.call = 0u32
+    for i in 0u64..t.people.len() {
+        let goal = t.people[i].wants(t.hour)
+        t.people[i].goal = goal
+        t.people[i].spot = goal
+        t.people[i].path = []
+        t.people[i].at = t.people[i].stand(goal)
+    }
+}
+fn show_town(mut w: dasp.ecs.World, t: Town, time: f32) {
+    let lit = lamps_at(t.hour)
+    for p in t.people {
+        let at = p.place(time)
+        let _ = w.set_local_transform(p.entity, at)
+        let _ = w.set_local_transform(p.face, at)
+        let lamp = at
+        lamp.pos = at.pos.add(at.rot.mul_vec3(v(0.12, 0.66, -0.30)))
+        if lit < 0.3 || !p.carries() {
+            lamp.scale = math.Vec3.ZERO
+        }
+        let _ = w.set_local_transform(p.lamp, lamp)
+    }
+    for f in t.flyers {
+        let _ = w.set_local_transform(f.entity, f.place(time, t.hour))
+    }
+}
+/// Whether somebody takes a lantern along after dark.
+fn Person.carries(p: Person) -> bool { p.trade == .Watch || p.number % 2u32 == 0u32 }
+fn Town.step(mut t: Town, near: math.Vec3) {
+    let was = t.hour
+    let dt = STEP * t.haste
+    t.hour += dt / HOUR
+    if t.hour >= 24.0 {
+        t.hour -= 24.0
+    }
+    if std.f32.floor(was) != std.f32.floor(t.hour) {
+        let h = t.hour.to_u32() % 12u32
+        t.rings = if h == 0u32 { 12u32 } else { h }
+    }
+    for h in [5.75f32, 11.7, 17.3] {
+        // Before prayers a lighter bell calls.
+        if was < h && t.hour >= h {
+            t.call = 14u32
+        }
+    }
+    t.struck = [false, false]
+    t.wait -= STEP
+    if t.wait <= 0.0 && t.haste < 2.0 {
+        if t.rings > 0u32 {
+            t.rings -= 1u32
+            t.struck[0] = true
+            t.wait = 1.9
+        } else if t.call > 0u32 {
+            t.call -= 1u32
+            t.struck[1] = true
+            t.wait = 0.95
+        }
+    }
+    if t.haste >= 2.0 {
+        t.rings = 0u32
+        t.call = 0u32
+    }
+    for i in 0u64..t.people.len() {
+        t.people[i].step(t.hour, dt, near)
+    }
+}
+/// The lights nearest to a place, at most sixteen. The farthest of them fade, so that none jumps in or out.
+pub fn Town.near(t: Town, eye: math.Vec3) -> Vec<Glow> {
+    let lit = lamps_at(t.hour)
+    let all: Vec<(f32, Glow)> = []
+    for g in t.glows {
+        if g.always || lit > 0.01 {
+            all.push((g.at.distance(eye), g))
+        }
+    }
+    if lit > 0.3 {
+        for p in t.people {
+            if p.carries() && !p.home_now {
+                let at = p.at.add(v(-std.f32.sin(p.yaw) * 0.42, 0.95, -std.f32.cos(p.yaw) * 0.42))
+                all.push((at.distance(eye), Glow { at, color: [2.6, 1.4, 0.5], inside: indoors(at) > 0.5 }))
+            }
+        }
+    }
+    let out: Vec<Glow> = []
+    while out.len() < 17u64 && !all.is_empty() {
+        let best = 0u64
+        for i in 1u64..all.len() {
+            if all[i].0 < all[best].0 {
+                best = i
+            }
+        }
+        out.push(all[best].1)
+        try { let _ = all.swap_remove(best)? } catch { std.NotFound { .. } => {} }
+    }
+    let edge: f32 = if out.len() == 17u64 { out[16].at.distance(eye) } else { 90.0 }
+    out.truncate(16u64)
+    for i in 0u64..out.len() {
+        let k = (if out[i].always { 1.0f32 } else { lit }) * smooth_step(edge, edge * 0.72, out[i].at.distance(eye))
+        out[i].color = [out[i].color[0] * k, out[i].color[1] * k, out[i].color[2] * k]
+    }
+    out
+}
+
+/// The course with the cathedral and its town beside it. The player starts on the square, before its front.
+pub fn Game.grand(width: u32, height: u32) -> Game fails { dasp.DaspError } {
+    let g = Game.new(width, height)?
+    let t = Town {}
+    raise_town(mut g, mut t)
+    settle(mut g, mut t)
+    t.set_hour(t.hour)
+    let home = v(17.0, 0.0, 0.0)
+    g.spawn = home
+    g.checkpoints.append_copy([home, v(60.0, 0.0, 0.0), hall(8.0, 0.0, 0.0), hall(60.0, 0.0, 0.0), v(100.0, 0.0, -36.0), v(120.0, 0.0, 36.0), v(-20.0, 0.0, 30.0)])
+    g.eng.characters[g.player].mover.teleport(home)
+    g.eng.characters[g.player].mover.pose.yaw = std.f32.PI * 0.5
+    g.chase.yaw = std.f32.PI * 0.5
+    g.chase.pitch = 0.04
+    show_town(mut g.eng.world, t, 0.0)
+    g.town.push(move t)
+    g.eng.world.update_transforms()
+    remember(mut g)
+    g
+}
+/// What a drawn thing is made of, or 0 when it belongs to the course.
+pub fn Game.stuff(g: Game, i: u64) -> u64 {
+    if g.town.is_empty() {
+        return 0u64
+    }
+    for (id, kind) in g.town[0].kinds {
+        if id == g.drawn[i] {
+            return kind
+        }
+    }
+    0u64
+}
+
+test "the whole town fits into what the card can hold, and its stuffs are all there" {
+    let g = Game.grand(16u32, 9u32)?
+    assert g.drawn.len() < 480u64
+    let corners = 0u64
+    for i in 0u64..g.eng.world.mesh_count() {
+        let .Some(m) = g.eng.world.mesh_view(dasp.MeshId { raw: i.to_u32() }) else { continue }
+        corners += m.vertices.len()
+        for p in m.vertices {
+            assert p.pos.is_finite() && p.normal.is_finite()
+        }
+        for k in m.indices {
+            assert k.to_u64() < m.vertices.len()
+        }
+    }
+    assert corners > 200000u64 && corners < 4000000u64
+    for k in 1u64..HEAPS {
+        let found = false
+        for i in 0u64..g.drawn.len() {
+            found = found || g.stuff(i) == k
+        }
+        assert found
+    }
+}
+test "somebody can walk from the square through the doors to the altar" {
+    let g = Game.grand(16u32, 9u32)?
+    g.eng.cloths = []
+    g.cloth_before = []
+    // Around the well, in through the middle door, and up the nave between the benches.
+    for (x, z) in [(40.0f32, 4.2f32), (52.0, 4.2), (70.0, 0.0), (140.0, 0.0), (160.0, 0.0)] {
+        for _ in 0u32..1500u32 {
+            let feet = g.eng.characters[g.player].mover.feet
+            let d = v(x - feet.x, 0.0, z - feet.z)
+            if d.length() < 0.6 {
+                break
+            }
+            g.chase.yaw = std.f32.atan2(d.x, -d.z)
+            g.frame(dasp.InputState { move_z: 1.0, sprint: true }, STEP)
+            assert !g.respawned
+        }
+    }
+    let feet = g.eng.characters[g.player].mover.feet
+    assert std.f32.abs(feet.x - 160.0) < 1.0
+    assert feet.y > 0.6 && feet.y < 1.2
+    assert indoors(feet.add(v(0.0, 1.0, 0.0))) == 1.0
+}
+test "a day passes: people leave their houses, and come home" {
+    let g = Game.grand(16u32, 9u32)?
+    g.town[0].set_hour(3.0)
+    let far = v(0.0, -500.0, 0.0)
+    let out_at: [u32; 3] = [0u32, 0u32, 0u32]
+    g.town[0].haste = 30.0
+    let seen = 0u64
+    for stop in [3.5f32, 10.0, 23.9] {
+        while g.town[0].hour < stop {
+            g.town[0].step(far)
+        }
+        for p in g.town[0].people {
+            if !p.home_now && p.trade != .Watch {
+                out_at[seen] += 1u32
+            }
+        }
+        seen += 1u64
+    }
+    assert out_at[0] == 0u32
+    assert out_at[1] >= 15u32
+    assert out_at[2] <= 2u32
+}

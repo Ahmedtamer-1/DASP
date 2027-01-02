@@ -41,6 +41,7 @@ layout(buffer_reference, scalar) readonly buffer Frame {
   vec3 tan; float freckles; vec3 lipTint; float moles; vec3 iris; float blush; vec3 hairTint; float scar;
   vec4 eyes[2]; vec2 gaze; float scalp, stubble; float brow, pores, age, oil; vec3 shadeTint; float shadeAmount; float liner, gloss, flush, veins;
   vec3 sway[2]; vec3 swayWas[2]; vec3 skull[2]; float spin, spinWas; float still, grain; int skinTex, shadowTex; float floorY, glare; float mood[16], moodWas[16]; vec4 motion[2]; vec4 skinControls;
+  vec4 air[32], sun, moon, day; vec3 airUp; float pad0; vec3 airDown; int glowCount; vec3 sunlit; float pad1; vec4 glows[32]; mat4 lightVpFar; ivec4 shadowFar;   // day: the hour, lamps, stars, how used the eye is to the dark. glows: place and reach, color and whether inside.
 };
 layout(push_constant, scalar) uniform Push { Frame F; uint a, b, c, d; vec4 v, w; uint64_t p, q, r; } P;
 #define F P.F
@@ -91,10 +92,9 @@ vec2 irisCoord(vec3 at, vec4 eye) {
   return q + axis * dot(axis, q) * min(.18, dot(gaze, gaze) * .22);
 }
 // --- Surroundings ------------------------------------------------------------------------------------
-vec3 evening(vec3 d) {
-  float up = clamp(d.y, -1., 1.); vec3 c = mix(vec3(.95,.50,.24), vec3(.17,.16,.46), smoothstep(0., .6, up)); c = mix(c, vec3(.52,.22,.22), smoothstep(0., -.6, up));
-  float s = max(dot(d, F.lamps[0].dir), 0.); return c + vec3(1.,.72,.42) * (pow(s, 8.) * .3 + pow(s, 60.) * .5);
-}
+#include "world.glsl"
+vec3 evening(vec3 d) { return haze(d); }
+float within = 0.;   // How much the place that is lit is inside of the cathedral.
 /* How much of a lamp is seen in a direction. */
 float lamp_seen(Lamp l, vec3 d, float soft) {
   float z = dot(d, l.dir); if (z <= 0.) return 0.; vec3 r = normalize(cross(vec3(0,1,0), l.dir) + 1e-5), u = cross(l.dir, r); vec2 q = abs(vec2(dot(d, r), dot(d, u)) / z) - vec2(l.size, l.tall);
@@ -102,19 +102,17 @@ float lamp_seen(Lamp l, vec3 d, float soft) {
 }
 /* Light that comes from everywhere. `lamps` also shows the lamps, for reflections. */
 vec3 around(vec3 d, bool lamps, float rough) {
-  if (F.scene == 1) return evening(d) * .8;
+  if (F.scene == 1) return mix(mix(evening(d), mix(F.airDown, F.airUp, .7), smoothstep(.05, .6, rough)) * .8, (F.airUp * .16 + vec3(.05,.027,.011) * F.day.y) * (.5 + .9 * smoothstep(-.1, .8, d.y)), within);
   vec3 c = mix(F.down, F.up, smoothstep(-1., 1., d.y));
   if (lamps) for (int i = 0; i < 3; i++) { Lamp l = F.lamps[i]; float area = max(4. * l.size * l.tall, .003); c += l.color * min(PI / area, 14.) * lamp_seen(l, d, .02 + rough * .5); }
   return c;
 }
-vec3 ambient(vec3 n) { return F.scene == 1 ? mix(vec3(.34,.20,.17), vec3(.27,.27,.50), n.y * .5 + .5) : mix(F.down, F.up, n.y * .5 + .5); }
-vec3 sky(vec3 d) {
-  vec3 c = evening(d), sun = F.lamps[0].dir; c += vec3(6.,4.4,2.8) * smoothstep(.9988, .9993, dot(d, sun));
-  if (abs(d.y) > .015) {
-    vec2 q = d.xz / abs(d.y) * (d.y > 0. ? .9 : 1.6) + F.time * .012; float n = 0., a = .5; for (int i = 0; i < 5; i++) { n += a * noise(q); q *= 2.1; a *= .5; }
-    float m = smoothstep(.45, .8, n) * smoothstep(.015, .25, abs(d.y)) * (d.y > 0. ? .55 : .8); c = mix(c, vec3(1.,.74,.62) + .4 * pow(max(dot(d, sun), 0.), 4.), m);
-  }
-  return c;
+vec3 ambient(vec3 n) { return F.scene == 1 ? mix(F.airDown, F.airUp, n.y * .5 + .5) : mix(F.down, F.up, n.y * .5 + .5); }
+vec3 sky(vec3 d) { return heavens(d); }
+/* Whether the sun or moon reaches a place, by the near shadow map, or around it by the far one. */
+float lit_at(vec3 p) {
+  vec4 l = F.lightVp * vec4(p, 1.); vec2 uv = l.xy * vec2(.5, -.5) + .5; if (all(lessThan(abs(uv - .5), vec2(.499)))) return step(l.z - .001, textureLod(tex[F.shadowTex], uv, 0.).r);
+  l = F.lightVpFar * vec4(p, 1.); uv = l.xy * vec2(.5, -.5) + .5; return all(lessThan(abs(uv - .5), vec2(.499))) ? step(l.z - .0008, textureLod(tex[F.shadowFar.x], uv, 0.).r) : 1. - indoors(p);
 }
 /* What the camera sees behind everything. */
 vec3 backdrop(vec3 d, vec2 uv) {

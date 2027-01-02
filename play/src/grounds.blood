@@ -1,0 +1,418 @@
+/// What lies around the cathedral: a hill over a gorge, a square with a well and a market, houses, a graveyard, and trees.
+namespace dasp_play
+
+/// A cell of random height per whole number, blended between them.
+@overflow(wrap)
+fn rough_at(x: u32, z: u32) -> f32 {
+    let h = x * 374761393u32 + z * 668265263u32
+    h = (h ^ (h >> 13u32)) * 1274126177u32
+    ((h ^ (h >> 16u32)) & 0xffffu32).to_f32() / 65535.0
+}
+fn rolling(x: f32, z: f32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fz = std.f32.floor(z)
+    let a = x - fx
+    let b = z - fz
+    a = a * a * (3.0 - 2.0 * a)
+    b = b * b * (3.0 - 2.0 * b)
+    let i = (fx + 100000.0).to_u32()
+    let j = (fz + 100000.0).to_u32()
+    let low = rough_at(i, j) * (1.0 - a) + rough_at(i + 1u32, j) * a
+    let far = rough_at(i, j + 1u32) * (1.0 - a) + rough_at(i + 1u32, j + 1u32) * a
+    low * (1.0 - b) + far * b
+}
+fn smooth_step(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+/// The flat top of the hill: two boxes, `[west, east, north, south]`.
+const TOPS: [[f32; 4]; 2] = [[-62.0, 45.0, -13.0, 84.0], [45.0, 218.0, -74.0, 84.0]]
+const WATER_AT: f32 = -23.0
+/// How high the land is. The course crosses a gorge with a river in it, north of the plaza.
+fn land(x: f32, z: f32) -> f32 {
+    let d: f32 = 9999.0
+    for t in TOPS {
+        let dx = std.f32.max(std.f32.max(t[0] - 4.0 - x, x - t[1] - 4.0), 0.0)
+        let dz = std.f32.max(std.f32.max(t[2] - 4.0 - z, z - t[3] - 4.0), 0.0)
+        d = std.f32.min(d, std.f32.hypot(dx, dz))
+    }
+    let bumps = (rolling(x * 0.045, z * 0.045) - 0.5) * 9.0 + (rolling(x * 0.13, z * 0.13) - 0.5) * 3.0
+    let north = smooth_step(20.0, -40.0, z) * smooth_step(120.0, 40.0, x)
+    let slope = smooth_step(0.0, 62.0 - 42.0 * north, d)
+    let hills = (rolling(x * 0.008 + 3.0, z * 0.008) * 0.75 + rolling(x * 0.021, z * 0.021 + 9.0) * 0.25) * 92.0 - 14.0
+    let far = smooth_step(150.0, 520.0, d)
+    let river = std.f32.abs(z + 62.0 + 26.0 * std.f32.sin(x * 0.011))
+    let bed = smooth_step(95.0, 14.0, river) * smooth_step(4.0, 40.0, d)
+    let y = -0.06 - slope * (17.0 - bumps) + far * hills
+    y * (1.0 - bed) + (WATER_AT - 4.0) * bed
+}
+fn spread(i: u32, n: u32, wide: f32) -> f32 {
+    let t = i.to_f32() / n.to_f32() * 2.0 - 1.0
+    t * (0.30 + 0.70 * t * t) * wide
+}
+fn Mason.earth(mut m: Mason) {
+    let n = 190u32
+    let first = m.heaps[LAND].vertices.len().to_u32()
+    for j in 0u32..(n + 1u32) {
+        for i in 0u32..(n + 1u32) {
+            let x = 70.0 + spread(i, n, 900.0)
+            let z = 10.0 + spread(j, n, 900.0)
+            let e: f32 = 1.0
+            let normal = v(land(x - e, z) - land(x + e, z), 2.0 * e, land(x, z - e) - land(x, z + e)).normalize_or_zero()
+            let _ = m.point(LAND, v(x, land(x, z), z), normal, x, z)
+        }
+    }
+    for j in 0u32..n {
+        for i in 0u32..n {
+            let a = first + j * (n + 1u32) + i
+            m.corner(LAND, a, a + 1u32, a + n + 2u32)
+            m.corner(LAND, a, a + n + 2u32, a + n + 1u32)
+        }
+    }
+    m.quad(WATER, v(-830.0, WATER_AT, -500.0), v(970.0, WATER_AT, -500.0), v(970.0, WATER_AT, 260.0), v(-830.0, WATER_AT, 260.0))
+    for t in TOPS {
+        m.solid(v((t[0] + t[1]) * 0.5, -2.06, (t[2] + t[3]) * 0.5), v((t[1] - t[0]) * 0.5 + 2.0, 2.0, (t[3] - t[2]) * 0.5 + 2.0), 0.0)
+    }
+    // The square is paved, and so are the ways around the church.
+    for (x0, x1, z0, z1) in [(14.0f32, 76.0f32, -12.9f32, 38.5f32), (46.0, 76.0, -27.0, -12.9), (-44.0, 14.0, 32.0, 38.5), (-20.0, 14.0, 13.0, 32.0)] {
+        m.quad(PAVING, v(x0, -0.03, z0), v(x1, -0.03, z0), v(x1, -0.03, z1), v(x0, -0.03, z1))
+    }
+    // A low wall where the hill falls off into the gorge, and the town wall on the other sides.
+    for (ax, az, bx, bz) in [(-62.0f32, -13.2f32, -14.4f32, -13.2f32), (14.4, -13.2, 45.0, -13.2), (45.0, -13.2, 45.0, -74.0), (45.0, -74.0, 218.0, -74.0)] {
+        m.rampart(v(ax, 0.0, az), v(bx, 0.0, bz), 1.05, 0.26)
+    }
+    for (ax, az, bx, bz) in [(218.0f32, -74.0f32, 218.0f32, 84.0f32), (218.0, 84.0, -62.0, 84.0), (-62.0, 84.0, -62.0, -13.2)] {
+        m.rampart(v(ax, 0.0, az), v(bx, 0.0, bz), 5.2, 0.8)
+    }
+    for (x, z) in [(218.0f32, -74.0f32), (218.0, 84.0), (110.0, 84.0), (20.0, 84.0), (-62.0, 84.0), (-62.0, 30.0)] {
+        m.turned(STONE, v(x, -3.0, z), [(3.6, 0.0), (3.3, 12.0), (3.9, 12.6), (3.9, 14.2)], 20u32, false, 0.0)
+        m.turned(TILE, v(x, 11.2, z), [(4.3, 0.0), (0.05, 6.0)], 20u32, false, 0.0)
+        m.solids.push(Solid { at: v(x, 4.0, z), half: v(3.5, 7.0, 0.0), round: true })
+    }
+}
+fn Mason.rampart(mut m: Mason, a: math.Vec3, b: math.Vec3, tall: f32, thick: f32) {
+    let d = b.sub(a)
+    let mid = a.lerp(b, 0.5).add(v(0.0, tall * 0.5 - 0.5, 0.0))
+    let yaw = std.f32.atan2(-d.z, d.x)
+    m.slab(STONE, mid, v(d.length() * 0.5 + thick, tall * 0.5 + 0.5, thick), yaw)
+    m.box_at(STONE, a.lerp(b, 0.5).add(v(0.0, tall, 0.0)), v(d.length() * 0.5 + thick, 0.09, thick + 0.08), yaw)
+    if tall > 2.0 {
+        let n = (d.length() / 2.2).to_u32()
+        for i in 0u32..n {
+            m.box_at(STONE, a.lerp(b, (i.to_f32() + 0.5) / n.to_f32()).add(v(0.0, tall + 0.5, 0.0)), v(0.6, 0.5, 0.25), yaw)
+        }
+    }
+}
+
+/// A timber framed house over a stone ground floor. Its front faces `yaw`, where 0 is to `+Z`.
+fn Mason.house(mut m: Mason, at: math.Vec3, wide: f32, deep: f32, floors: u32, yaw: f32) {
+    let out = v(std.f32.sin(yaw), 0.0, std.f32.cos(yaw))
+    let along = v(std.f32.cos(yaw), 0.0, -std.f32.sin(yaw))
+    let h = wide * 0.5
+    let storey: f32 = 2.9
+    let jut: f32 = 0.28
+    m.box_at(STONE, at.add(v(0.0, 1.4, 0.0)), v(h, 1.6, deep * 0.5), yaw)
+    let top: f32 = 3.0
+    for k in 1u32..floors {
+        let more = jut * k.to_f32()
+        let y0 = top
+        let y1 = top + storey
+        let d = deep * 0.5 + more
+        m.box_at(PLASTER, at.add(v(0.0, (y0 + y1) * 0.5, 0.0)), v(h - 0.02, storey * 0.5, d), yaw)
+        for s in [1.0f32, -1.0] {
+            let f = Face { o: at.add(out.scale(s * (d + 0.03))), along: along.scale(s), out: out.scale(s) }
+            m.beam(TIMBER, f.at(-h, y0 + 0.1, 0.0), f.at(h, y0 + 0.1, 0.0), f.out, 0.05, 0.13)
+            m.beam(TIMBER, f.at(-h, y1 - 0.1, 0.0), f.at(h, y1 - 0.1, 0.0), f.out, 0.05, 0.11)
+            m.beam(TIMBER, f.at(-h, y0 + 1.0, 0.0), f.at(h, y0 + 1.0, 0.0), f.out, 0.04, 0.07)
+            let n = std.num.max((wide / 1.15).to_u32(), 3u32)
+            let w = wide / n.to_f32()
+            for i in 0u32..(n + 1u32) {
+                let x = -h + 0.08 + (wide - 0.16) * i.to_f32() / n.to_f32()
+                m.beam(TIMBER, f.at(x, y0, 0.0), f.at(x, y1, 0.0), f.out, 0.05, 0.08)
+                if i == n {
+                    continue
+                }
+                let c = -h + w * (i.to_f32() + 0.5)
+                if (i + k) % 2u32 == 1u32 || n == 3u32 && i == 1u32 {
+                    m.casement(f, c, y0 + 1.1, w * 0.36, 1.25)
+                } else {
+                    let lean = if i * 2u32 < n { 1.0f32 } else { -1.0 }
+                    m.beam(TIMBER, f.at(c - lean * w * 0.42, y0 + 0.1, 0.0), f.at(c + lean * w * 0.42, y1 - 0.1, 0.0), f.out, 0.035, 0.06)
+                }
+            }
+        }
+        top = y1
+    }
+    // The ground floor: a door, and a window on each side of it.
+    let f = Face { o: at.add(out.scale(deep * 0.5)), along, out }
+    let door = h * 0.30 * (if m.any() < 0.5 { -1.0f32 } else { 1.0 })
+    m.box_at(TIMBER, f.at(door, 1.1, 0.03), v(0.52, 1.12, 0.06), yaw)
+    m.rope(STONE, outline(f, Gap { c: door, w: 0.58, sill: 0.0, spring: 1.9, rise: 0.62 }, 0.0, 0.03, true), out, 0.12, 0.1, 4u32)
+    m.box_at(STONE, f.at(door, 0.02, 0.35), v(0.75, 0.08, 0.35), yaw)
+    for x in [-h * 0.62, h * 0.62] {
+        if std.f32.abs(x - door) > 1.2 {
+            m.casement(f, x, 1.1, 0.55, 1.1)
+        }
+    }
+    // The roof runs along the street or faces it with its gable.
+    let d = deep * 0.5 + jut * (floors - 1u32).to_f32() + 0.35
+    let high = top + (h + 0.3) * 1.25
+    let (a, b, c) = (at.add(out.scale(d)), at.sub(out.scale(d)), along.scale(h + 0.3))
+    let eave = v(0.0, top - 0.35, 0.0)
+    for s in [1.0f32, -1.0] {
+        let p = [a.add(c.scale(s)).add(eave), b.add(c.scale(s)).add(eave), b.add(v(0.0, high, 0.0)), a.add(v(0.0, high, 0.0))]
+        m.quad(TILE, p[0], p[1], p[2], p[3])
+        let e = v(0.0, -0.16, 0.0)
+        m.quad(TIMBER, p[0].add(e), p[1].add(e), p[2].add(e), p[3].add(e))
+        m.quad(TILE, p[0], p[1], p[1].add(e), p[0].add(e))
+    }
+    for s in [1.0f32, -1.0] {
+        let g = Face { o: at.add(out.scale(s * (d - 0.33))), along, out: out.scale(s) }
+        m.tri(PLASTER, g.at(-h, top, 0.0), g.at(h, top, 0.0), g.at(0.0, high - 0.3, 0.0))
+        m.beam(TIMBER, g.at(-h, top - 0.2, 0.3), g.at(0.0, high - 0.1, 0.3), g.out, 0.05, 0.13)
+        m.beam(TIMBER, g.at(h, top - 0.2, 0.3), g.at(0.0, high - 0.1, 0.3), g.out, 0.05, 0.13)
+        m.beam(TIMBER, g.at(0.0, top, 0.03), g.at(0.0, high - 0.3, 0.03), g.out, 0.05, 0.08)
+        m.casement(g, 0.0, top + 0.5, 0.42, 0.95)
+    }
+    let x = h * 0.5 * (if m.any() < 0.5 { -1.0f32 } else { 1.0 })
+    let stack = at.add(along.scale(x)).sub(out.scale(deep * 0.18))
+    m.box_at(STONE, stack.add(v(0.0, high - 0.5, 0.0)), v(0.38, 1.8, 0.38), yaw)
+    m.box_at(STONE, stack.add(v(0.0, high + 1.35, 0.0)), v(0.47, 0.1, 0.47), yaw)
+    m.solid(at.add(v(0.0, 4.0, 0.0)), v(h, 5.0, deep * 0.5), yaw)
+}
+fn Mason.casement(mut m: Mason, f: Face, x: f32, y: f32, w: f32, tall: f32) {
+    m.pane(f.at(x - w, y, 0.045), f.at(x + w, y, 0.045), f.at(x + w, y + tall, 0.045), f.at(x - w, y + tall, 0.045))
+    for s in [-1.0f32, 1.0] {
+        m.beam(TIMBER, f.at(x + s * w, y - 0.05, 0.05), f.at(x + s * w, y + tall + 0.05, 0.05), f.out, 0.05, 0.05)
+    }
+    m.beam(TIMBER, f.at(x, y, 0.05), f.at(x, y + tall, 0.05), f.out, 0.035, 0.03)
+    for h in [0.0f32, tall] {
+        m.beam(TIMBER, f.at(x - w - 0.06, y + h, 0.06), f.at(x + w + 0.06, y + h, 0.06), f.out, 0.07, 0.05)
+    }
+}
+
+/// A tree with boughs, and its leaves as small cards in clouds around them.
+fn Mason.tree(mut m: Mason, at: math.Vec3, tall: f32) {
+    let lean = v(m.between(-0.06, 0.06), 1.0, m.between(-0.06, 0.06))
+    let fork = at.add(lean.scale(tall * 0.38))
+    m.stem(at.sub(v(0.0, 0.3, 0.0)), fork, tall * 0.034, tall * 0.024)
+    m.turned(BARK, at.sub(v(0.0, 0.3, 0.0)), [(tall * 0.055, 0.0), (tall * 0.036, 0.7)], 9u32, false, 0.0)
+    m.solids.push(Solid { at: at.add(v(0.0, 2.0, 0.0)), half: v(tall * 0.04, 2.5, 0.0), round: true })
+    let n = 7u32
+    for i in 0u32..n {
+        let a = (i.to_f32() + m.between(-0.3, 0.3)) / (n - 1u32).to_f32() * std.f32.TAU
+        let up = if i == n - 1u32 { 1.0f32 } else { m.between(0.45, 0.85) }
+        let out = if i == n - 1u32 { 0.05f32 } else { m.between(0.5, 0.8) }
+        let d = v(std.f32.cos(a) * out, up, std.f32.sin(a) * out).normalize_or_zero()
+        let from = at.add(lean.scale(tall * m.between(0.30, 0.38)))
+        let tip = from.add(d.scale(tall * m.between(0.30, 0.42)))
+        m.stem(from, tip, tall * 0.015, tall * 0.004)
+        let r = tall * m.between(0.17, 0.23)
+        for _ in 0u32..80u32 {
+            let z = m.between(-0.75, 1.0)
+            let b = m.between(0.0, std.f32.TAU)
+            let q = std.f32.sqrt(1.0 - z * z)
+            let way = v(q * std.f32.cos(b), z * 0.85, q * std.f32.sin(b))
+            let p = tip.add(way.scale(r * std.f32.pow(m.any(), 0.35)))
+            m.card(LEAF, p, way, m.between(0.34, 0.60))
+        }
+    }
+}
+fn Mason.stem(mut m: Mason, a: math.Vec3, b: math.Vec3, r0: f32, r1: f32) {
+    let t = b.sub(a).normalize_or_zero()
+    let s = t.cross(if std.f32.abs(t.y) > 0.9 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero()
+    let u = s.cross(t)
+    let first = 0u32
+    for i in 0u32..8u32 {
+        let w = i.to_f32() / 7.0 * std.f32.TAU
+        let n = s.scale(std.f32.cos(w)).add(u.scale(std.f32.sin(w)))
+        let p = m.point(BARK, a.add(n.scale(r0)), n, 0.0, 0.0)
+        let _ = m.point(BARK, b.add(n.scale(r1)), n, 0.0, 1.0)
+        if i == 0u32 {
+            first = p
+        } else {
+            let q = first + i * 2u32 - 2u32
+            m.corner(BARK, q, q + 2u32, q + 3u32)
+            m.corner(BARK, q, q + 3u32, q + 1u32)
+        }
+    }
+}
+/// A card turned by chance. Its normal is that of the cloud it is in, which gives a tree its roundness.
+fn Mason.card(mut m: Mason, kind: u64, at: math.Vec3, n: math.Vec3, half: f32) {
+    let a = v(m.between(-1.0, 1.0), m.between(-1.0, 1.0), m.between(-1.0, 1.0)).normalize_or_zero()
+    let b = a.cross(v(m.between(-1.0, 1.0), 0.9, m.between(-1.0, 1.0))).normalize_or_zero()
+    let i = m.point(kind, at.sub(a.scale(half)).sub(b.scale(half)), n, 0.0, 0.0)
+    let _ = m.point(kind, at.add(a.scale(half)).sub(b.scale(half)), n, 1.0, 0.0)
+    let _ = m.point(kind, at.add(a.scale(half)).add(b.scale(half)), n, 1.0, 1.0)
+    let _ = m.point(kind, at.sub(a.scale(half)).add(b.scale(half)), n, 0.0, 1.0)
+    m.corner(kind, i, i + 1u32, i + 2u32)
+    m.corner(kind, i, i + 2u32, i + 3u32)
+}
+/// A churchyard yew: a dark flame of leaves.
+fn Mason.yew(mut m: Mason, at: math.Vec3, tall: f32) {
+    m.stem(at.sub(v(0.0, 0.2, 0.0)), at.add(v(0.0, tall * 0.6, 0.0)), 0.16, 0.04)
+    for _ in 0u32..260u32 {
+        let t = m.any()
+        let a = m.between(0.0, std.f32.TAU)
+        let r = tall * 0.17 * std.f32.sin(std.f32.PI * std.f32.pow(0.06 + 0.94 * t, 0.62)) * m.between(0.75, 1.0)
+        let d = v(std.f32.cos(a), 0.25, std.f32.sin(a))
+        m.card(LEAF, at.add(v(d.x * r, 0.35 + t * (tall - 0.4), d.z * r)), d, 0.22)
+    }
+    m.solids.push(Solid { at: at.add(v(0.0, 1.5, 0.0)), half: v(tall * 0.09, 2.0, 0.0), round: true })
+}
+/// Grass that stands up, over a stretch of meadow.
+fn Mason.meadow(mut m: Mason, x0: f32, x1: f32, z0: f32, z1: f32, much: f32) {
+    let n = ((x1 - x0) * (z1 - z0) * much * 2.2).to_u32()
+    for _ in 0u32..n {
+        let x = m.between(x0, x1)
+        let z = m.between(z0, z1)
+        if rolling(x * 0.35, z * 0.35) < 0.38 {
+            continue
+        }
+        let a = m.between(0.0, std.f32.PI)
+        let d = v(std.f32.cos(a), 0.0, std.f32.sin(a)).scale(m.between(0.16, 0.30))
+        let up = v(m.between(-0.05, 0.05), m.between(0.16, 0.38), m.between(-0.05, 0.05))
+        let p = v(x, -0.08, z)
+        let i = m.point(TUFT, p.sub(d), math.Vec3.Y, 0.0, 0.0)
+        let _ = m.point(TUFT, p.add(d), math.Vec3.Y, 1.0, 0.0)
+        let _ = m.point(TUFT, p.add(d).add(up), math.Vec3.Y, 1.0, 1.0)
+        let _ = m.point(TUFT, p.sub(d).add(up), math.Vec3.Y, 0.0, 1.0)
+        m.corner(TUFT, i, i + 1u32, i + 2u32)
+        m.corner(TUFT, i, i + 2u32, i + 3u32)
+    }
+}
+/// A lantern on a post.
+fn Mason.lantern(mut m: Mason, mut glows: Vec<Glow>, at: math.Vec3) {
+    m.turned(IRON, at, [(0.16, 0.0), (0.16, 0.12), (0.07, 0.22), (0.05, 2.7), (0.10, 2.75), (0.04, 2.85)], 8u32, false, 0.0)
+    m.turned(LAMP, at.add(v(0.0, 2.88, 0.0)), [(0.09, 0.0), (0.16, 0.36)], 4u32, true, 0.785)
+    m.turned(IRON, at.add(v(0.0, 3.24, 0.0)), [(0.22, 0.0), (0.05, 0.18), (0.02, 0.30)], 4u32, true, 0.785)
+    for i in 0u32..4u32 {
+        let a = 0.785 + i.to_f32() * std.f32.PI * 0.5
+        let d = v(std.f32.cos(a), 0.0, std.f32.sin(a))
+        m.beam(IRON, at.add(d.scale(0.095)).add(v(0.0, 2.86, 0.0)), at.add(d.scale(0.165)).add(v(0.0, 3.26, 0.0)), d, 0.012, 0.012)
+    }
+    m.solids.push(Solid { at: at.add(v(0.0, 1.3, 0.0)), half: v(0.1, 1.5, 0.0), round: true })
+    glows.push(Glow { at: at.add(v(0.0, 3.05, 0.0)), color: [8.5, 4.6, 1.75], inside: false })
+}
+/// A stall with a striped roof of cloth and its goods in boxes.
+fn Mason.stall(mut m: Mason, at: math.Vec3, yaw: f32) {
+    let out = v(std.f32.sin(yaw), 0.0, std.f32.cos(yaw))
+    let along = v(std.f32.cos(yaw), 0.0, -std.f32.sin(yaw))
+    let f = Face { o: at, along, out }
+    for x in [-1.5f32, 1.5] {
+        m.beam(TIMBER, f.at(x, 0.0, 0.9), f.at(x, 2.25, 0.9), out, 0.05, 0.05)
+        m.beam(TIMBER, f.at(x, 0.0, -0.9), f.at(x, 2.75, -0.9), out, 0.05, 0.05)
+    }
+    m.quad(CLOAK, f.at(-1.75, 2.15, 1.35), f.at(1.75, 2.15, 1.35), f.at(1.75, 2.85, -1.05), f.at(-1.75, 2.85, -1.05))
+    m.box_at(TIMBER, f.at(0.0, 0.85, 0.55), v(1.5, 0.04, 0.45), yaw)
+    m.box_at(TIMBER, f.at(0.0, 0.42, 0.9), v(1.5, 0.40, 0.03), yaw)
+    for i in 0u32..4u32 {
+        let c = f.at(-1.1 + 0.73 * i.to_f32(), 0.96, 0.58)
+        m.box_at(TIMBER, c, v(0.30, 0.07, 0.34), yaw)
+        for _ in 0u32..9u32 {
+            let p = c.add(along.scale(m.between(-0.22, 0.22))).add(out.scale(m.between(-0.26, 0.26))).add(v(0.0, 0.07, 0.0))
+            m.turned(if i % 2u32 == 0u32 { TILE } else { GILT }, p, [(0.02, -0.02), (0.065, 0.03), (0.055, 0.08), (0.005, 0.11)], 7u32, false, 0.0)
+        }
+    }
+    m.solid(f.at(0.0, 0.55, 0.55), v(1.5, 0.6, 0.45), yaw)
+}
+fn Mason.well(mut m: Mason, at: math.Vec3) {
+    m.turned(STONE, at, [(3.3, 0.0), (3.3, 0.16), (2.9, 0.17), (2.9, 0.30), (2.55, 0.31), (2.5, 0.95), (2.62, 1.0), (2.62, 1.12), (2.25, 1.12), (2.25, 0.5)], 8u32, true, std.f32.PI / 8.0)
+    m.turned(STONE, at, [(0.55, 0.3), (0.38, 0.6), (0.34, 1.9), (0.5, 2.1), (1.15, 2.35), (1.2, 2.45), (1.0, 2.45), (0.3, 2.2), (0.24, 3.2), (0.4, 3.3)], 16u32, false, 0.0)
+    m.pinnacle(at.add(v(0.0, 3.3, 0.0)), 0.24, 0.7, 1.9)
+    for (r, y) in [(2.3f32, 0.86f32), (1.05, 2.42)] {
+        for i in 0u32..16u32 {
+            let a = i.to_f32() / 16.0 * std.f32.TAU
+            let b = (i + 1u32).to_f32() / 16.0 * std.f32.TAU
+            m.tri(WATER, at.add(v(0.0, y, 0.0)), at.add(v(std.f32.cos(a) * r, y, std.f32.sin(a) * r)), at.add(v(std.f32.cos(b) * r, y, std.f32.sin(b) * r)))
+        }
+    }
+    m.solids.push(Solid { at: at.add(v(0.0, 0.0, 0.0)), half: v(2.6, 1.1, 0.0), round: true })
+}
+fn Mason.grave(mut m: Mason, at: math.Vec3) {
+    let yaw = m.between(-0.12, 0.12) + std.f32.PI * 0.5
+    let tall = m.between(0.6, 1.1)
+    let out = v(std.f32.sin(yaw), 0.0, std.f32.cos(yaw))
+    let along = v(std.f32.cos(yaw), m.between(-0.06, 0.06), -std.f32.sin(yaw))
+    let f = Face { o: at, along, out }
+    if m.any() < 0.3 {
+        m.beam(STONE, f.at(0.0, -0.1, 0.0), f.at(0.0, tall + 0.5, 0.0), out, 0.07, 0.09)
+        m.beam(STONE, f.at(-0.32, tall + 0.1, 0.0), f.at(0.32, tall + 0.1, 0.0), out, 0.07, 0.09)
+        m.rope(STONE, ring_line(f, 0.0, tall + 0.1, 0.2, 0.0, 12u32), out, 0.04, 0.05, 4u32)
+    } else {
+        m.beam(STONE, f.at(0.0, -0.1, 0.0), f.at(0.0, tall, 0.0), out, 0.06, 0.28)
+        let a = pointed(0.28, 0.32, 5u64)
+        for i in 1u64..a.len() {
+            let (xa, ya) = a[i - 1u64]
+            let (xb, yb) = a[i]
+            for z in [0.06f32, -0.06] {
+                m.quad(STONE, f.at(xa, tall, z), f.at(xb, tall, z), f.at(xb, tall + yb, z), f.at(xa, tall + ya, z))
+            }
+            m.quad(STONE, f.at(xa, tall + ya, 0.06), f.at(xb, tall + yb, 0.06), f.at(xb, tall + yb, -0.06), f.at(xa, tall + ya, -0.06))
+        }
+    }
+    m.solid(at.add(v(0.0, tall * 0.5, 0.0)), v(0.28, tall * 0.5 + 0.1, 0.10), yaw)
+}
+
+/// Where the front doors of houses are, for those who live in them.
+fn Mason.town(mut m: Mason, mut glows: Vec<Glow>) {
+    let x: f32 = -42.0
+    while x < 72.0 {
+        let w = m.between(5.6, 8.2)
+        let floors = if m.any() < 0.45 { 4u32 } else { 3u32 }
+        m.house(v(x + w * 0.5, 0.0, 44.0), w, 9.0, floors, std.f32.PI)
+        let back = m.between(6.0, 8.0)
+        m.house(v(x + w * 0.5, 0.0, 64.0 + m.between(-2.0, 2.0)), back, 8.0, 3u32, 0.0)
+        x += w + 0.75
+    }
+    let z: f32 = -6.0
+    while z < 30.0 {
+        let w = m.between(5.6, 7.6)
+        m.house(v(-52.0, 0.0, z + w * 0.5), w, 9.0, 3u32, std.f32.PI * 0.5)
+        z += w + 0.7
+    }
+    x = 47.0
+    while x < 70.0 {
+        let w = m.between(5.8, 7.2)
+        m.house(v(x + w * 0.5, 0.0, -32.5), w, 9.0, if m.any() < 0.5 { 4u32 } else { 3u32 }, 0.0)
+        x += w + 0.7
+    }
+    m.well(v(46.0, -0.03, 0.0))
+    for i in 0u32..5u32 {
+        m.stall(v(26.0 + 6.2 * i.to_f32(), -0.03, 22.0), std.f32.PI)
+    }
+    for (a, b) in [(20.0f32, -7.0f32), (20.0, 7.0), (35.0, -9.0), (35.0, 9.5), (57.0, -9.0), (57.0, 9.5), (71.0, -7.5), (71.0, 7.5), (24.0, 33.0), (42.0, 33.0), (60.0, 33.0), (70.0, 24.0), (-10.0, 30.0), (-30.0, 30.0), (62.0, -24.0), (88.0, -34.0), (110.0, -42.0), (134.0, -42.0), (92.0, 32.0), (116.0, 36.0), (140.0, 36.0), (192.0, 0.0), (186.0, 28.0)] {
+        m.lantern(mut glows, v(a, -0.03, b))
+    }
+    // Trees around the square and in the garden south of the church, and behind it.
+    for (a, b, t) in [(18.0f32, -10.5f32, 8.5f32), (27.0, -10.6, 9.0), (-24.0, 20.0, 11.0), (-32.0, 8.0, 12.0), (-38.0, 24.0, 10.0), (-28.0, -6.0, 11.5), (96.0, 40.0, 12.0), (106.0, 30.0, 10.0), (114.0, 46.0, 13.0), (126.0, 29.0, 9.5), (132.0, 44.0, 12.5), (146.0, 32.0, 11.0), (156.0, 46.0, 13.0), (170.0, 34.0, 12.0), (184.0, 42.0, 11.0), (200.0, 30.0, 13.0), (206.0, 10.0, 12.0), (198.0, -12.0, 11.0), (208.0, -30.0, 13.0), (192.0, -46.0, 12.0), (176.0, -60.0, 13.0), (154.0, -64.0, 11.5), (56.0, -64.0, 12.0), (70.0, -56.0, 11.0), (54.0, -48.0, 10.0), (86.0, 70.0, 12.0), (104.0, 66.0, 11.0), (128.0, 68.0, 13.0), (150.0, 66.0, 12.0), (176.0, 64.0, 11.0), (200.0, 62.0, 13.0), (20.0, 74.0, 11.0), (-20.0, 76.0, 12.0), (48.0, 75.0, 11.0)] {
+        m.tree(v(a, -0.06, b), t)
+    }
+    for i in 0u32..70u32 {
+        // More of them on the slopes and across the river.
+        let a = m.between(0.0, std.f32.TAU)
+        let r = m.between(150.0, 330.0)
+        let p = v(80.0 + std.f32.cos(a) * r, 0.0, 10.0 + std.f32.sin(a) * r)
+        let y = land(p.x, p.z)
+        if y > WATER_AT + 1.5 && i % 7u32 != 0u32 && (p.x < -70.0 || p.x > 226.0 || p.z > 92.0 || p.z < -82.0) {
+            m.tree(v(p.x, y, p.z), m.between(9.0, 15.0))
+        }
+    }
+    // The churchyard lies to the north.
+    for i in 0u32..7u32 {
+        for j in 0u32..4u32 {
+            if m.any() < 0.86 {
+                let a = m.between(-0.5, 0.5)
+                let b = m.between(-0.4, 0.4)
+                m.grave(v(98.0 + 5.2 * i.to_f32() + a, -0.06, -60.0 + 4.6 * j.to_f32() + b))
+            }
+        }
+    }
+    for (a, b) in [(92.0f32, -66.0f32), (92.0, -50.0), (92.0, -40.0), (138.0, -66.0), (138.0, -50.0), (115.0, -67.0)] {
+        m.yew(v(a, -0.06, b), 6.5)
+    }
+    m.meadow(80.0, 190.0, -70.0, -24.0, 1.5)
+    m.meadow(80.0, 190.0, 24.0, 58.0, 1.5)
+    m.meadow(184.0, 214.0, -40.0, 40.0, 1.0)
+    m.meadow(-44.0, -16.0, -12.0, 28.0, 1.5)
+}

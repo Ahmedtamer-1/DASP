@@ -1,0 +1,194 @@
+/// The sky over the course at any hour: what sunlight becomes on its way through the air, after Nishita and with the
+/// numbers for air that Hillaire gives (2020), and how bright that is to an eye that has got used to it.
+namespace app.air
+
+@derive(Copy)
+pub struct Air {
+    /// Light from the sky: eight heights from the horizon up, each at four turns away from the sun.
+    table: [[f32; 4]; 32] = [[0.0; 4]; 32]
+    sun: [f32; 4] = [0.0, 1.0, 0.0, 0.0]
+    moon: [f32; 4] = [0.0, 1.0, 0.0, 0.0]
+    /// The hour, how far lamps are lit, how clear stars are, and how much the eye has got used to the dark inside.
+    day: [f32; 4] = [0.0; 4]
+    up: [f32; 3] = [0.0; 3]
+    down: [f32; 3] = [0.0; 3]
+    /// Where most light comes from, and its color.
+    from: [f32; 3] = [0.0, 1.0, 0.0]
+    light: [f32; 3] = [0.0; 3]
+    exposure: f32 = 1.0
+    /// Lights nearby: place and reach, color and whether it is inside.
+    glows: [[f32; 4]; 32] = [[0.0; 4]; 32]
+    count: u32 = 0u32
+}
+const GROUND: f32 = 6360.0
+const TOP: f32 = 6460.0
+const RAYLEIGH: [f32; 3] = [0.005802, 0.013558, 0.033100]
+const OZONE: [f32; 3] = [0.000650, 0.001881, 0.000085]
+const HAZE: f32 = 0.003996
+const HAZE_LOSS: f32 = 0.008396
+
+/// How much air, haze, and ozone there is at a height in km.
+fn thick(h: f32) -> [f32; 3] { [std.f32.exp(-h / 8.0), std.f32.exp(-h / 1.2), std.f32.max(1.0 - std.f32.abs(h - 25.0) / 15.0, 0.0)] }
+fn to_top(p: math.Vec3, d: math.Vec3) -> f32 {
+    let b = p.dot(d)
+    -b + std.f32.sqrt(std.f32.max(b * b - p.length_sq() + TOP * TOP, 0.0))
+}
+fn passed(depth: [f32; 3]) -> [f32; 3] {
+    let o: [f32; 3] = [0.0; 3]
+    for c in 0u64..3u64 {
+        o[c] = std.f32.exp(-(RAYLEIGH[c] * depth[0] + HAZE_LOSS * depth[1] + OZONE[c] * depth[2]))
+    }
+    o
+}
+/// What is left of sunlight at a place.
+fn sunlight(p: math.Vec3, sun: math.Vec3) -> [f32; 3] {
+    let b = p.dot(sun)
+    if b < 0.0 && p.sub(sun.scale(b)).length() < GROUND {
+        return [0.0; 3]
+    }
+    let long = to_top(p, sun)
+    let depth: [f32; 3] = [0.0; 3]
+    let was: f32 = 0.0
+    for i in 1u32..11u32 {
+        let t = long * std.f32.pow(i.to_f32() / 10.0, 2.0)
+        let a = thick(std.f32.max(p.add(sun.scale((t + was) * 0.5)).length() - GROUND, 0.0))
+        for c in 0u64..3u64 {
+            depth[c] += a[c] * (t - was)
+        }
+        was = t
+    }
+    passed(depth)
+}
+/// Light that the air sends here from one direction.
+fn seen(d: math.Vec3, sun: math.Vec3) -> [f32; 3] {
+    let p = math.Vec3.new(0.0, GROUND + 0.1, 0.0)
+    let long = to_top(p, d)
+    let c = d.dot(sun)
+    let air = 0.0596831 * (1.0 + c * c)
+    let g: f32 = 0.55
+    let haze = 0.0795775 * (1.0 - g * g) / std.f32.pow(1.0 + g * g - 2.0 * g * c, 1.5)
+    let depth: [f32; 3] = [0.0; 3]
+    let o: [f32; 3] = [0.0; 3]
+    let was: f32 = 0.0
+    for i in 1u32..19u32 {
+        let t = long * std.f32.pow(i.to_f32() / 18.0, 2.0)
+        let q = p.add(d.scale((t + was) * 0.5))
+        let a = thick(std.f32.max(q.length() - GROUND, 0.0))
+        for k in 0u64..3u64 {
+            depth[k] += a[k] * (t - was)
+        }
+        let left = passed(depth)
+        let lit = sunlight(q, sun)
+        for k in 0u64..3u64 {
+            // The last part stands for light that was scattered more than once.
+            o[k] += left[k] * lit[k] * (t - was) * (RAYLEIGH[k] * a[0] * (air + 0.040) + HAZE * a[1] * (haze + 0.040))
+        }
+        was = t
+    }
+    o
+}
+fn lum(c: [f32; 3]) -> f32 { c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722 }
+fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+/// The air at an hour. `inside` is how much the eye has got used to the dark of the church.
+pub fn Air.new(hour: f32, inside: f32) -> Air {
+    let sun = dasp_play.sun_at(hour)
+    let moon = dasp_play.moon_at(hour)
+    let o = Air { sun: [sun.x, sun.y, sun.z, 0.0], moon: [moon.x, moon.y, moon.z, 0.0] }
+    let flat = math.Vec3.new(sun.x, 0.0, sun.z).normalize_or_zero()
+    let side = math.Vec3.new(-flat.z, 0.0, flat.x)
+    // A full moon gives 0.25 lux, daylight a few hundred thousand times as much.
+    let moonlight = 0.0000025 * smooth(-0.03, 0.22, moon.y)
+    let up: [f32; 3] = [0.0; 3]
+    let level: [f32; 3] = [0.0; 3]
+    let share: f32 = 0.0
+    for i in 0u64..8u64 {
+        let e = std.f32.pow(i.to_f32() / 7.0, 2.0) * std.f32.PI * 0.5
+        let band = std.f32.pow((i.to_f32() + 0.5) / 7.0, 2.0) - std.f32.pow(std.f32.max(i.to_f32() - 0.5, 0.0) / 7.0, 2.0)
+        for a in 0u64..4u64 {
+            let t = a.to_f32() / 3.0 * std.f32.PI
+            let d = flat.scale(std.f32.cos(t)).add(side.scale(std.f32.sin(t))).scale(std.f32.cos(e)).add(math.Vec3.new(0.0, std.f32.sin(e), 0.0))
+            let c = seen(d, sun)
+            let glow = (0.0000011 + moonlight * 0.55) * (1.0 + 0.9 * (1.0 - std.f32.sin(e)))
+            c = [c[0] + glow * 0.22, c[1] + glow * 0.40, c[2] + glow * 1.0]
+            // After sunset the light that is left has crossed the ozone high up and is blue, but for a band low in the west.
+            let late = smooth(0.0, -0.13, sun.y) * (0.30 + 0.62 * std.f32.sqrt(std.f32.sin(e)))
+            let l = lum(c)
+            c = [c[0] + (l * 0.52 - c[0]) * late, c[1] + (l * 0.90 - c[1]) * late, c[2] + (l * 2.4 - c[2]) * late]
+            o.table[i * 4u64 + a] = [c[0], c[1], c[2], 0.0]
+            let w = std.f32.cos(e) * std.f32.sin(e) * band * (if a == 0u64 || a == 3u64 { 0.5 } else { 1.0 })
+            let v = std.f32.cos(e) * band * (if a == 0u64 || a == 3u64 { 0.5 } else { 1.0 })
+            share += w
+            for k in 0u64..3u64 {
+                up[k] += c[k] * w
+                level[k] += c[k] * v
+            }
+        }
+    }
+    let direct = sunlight(math.Vec3.new(0.0, GROUND + 0.1, 0.0), sun)
+    for k in 0u64..3u64 {
+        up[k] /= share
+        level[k] /= share
+    }
+    // The eye gets used to nearly everything, so a day's range is pressed into what a screen shows.
+    let all = lum(direct) * std.f32.max(sun.y, 0.0) + lum(up) * std.f32.PI + moonlight
+    let k = 3.5 * std.f32.pow(all, 0.235) / all
+    for i in 0u64..32u64 {
+        o.table[i] = [o.table[i][0] * k, o.table[i][1] * k, o.table[i][2] * k, 0.0]
+    }
+    let by_sun = [direct[0] * k, direct[1] * k, direct[2] * k]
+    let by_moon = [moonlight * k * 0.56, moonlight * k * 0.74, moonlight * k * 1.15]
+    let day = lum(by_sun) > lum(by_moon)
+    o.light = if day { by_sun } else { by_moon }
+    o.from = if day { [sun.x, sun.y, sun.z] } else { [moon.x, moon.y, moon.z] }
+    o.up = [up[0] * k * 1.35, up[1] * k * 1.28, up[2] * k * 1.18]
+    // From below comes what the ground throws back.
+    let low = std.f32.max(o.from[1], 0.0)
+    o.down = [(o.up[0] + o.light[0] * low * 0.5) * 0.33, (o.up[1] + o.light[1] * low * 0.5) * 0.31, (o.up[2] + o.light[2] * low * 0.5) * 0.24]
+    let bright = smooth(-0.10, 0.10, sun.y)
+    o.sun[3] = if lum(direct) > 0.0005 { std.f32.min(lum(by_sun) * 12.0, 40.0) } else { 0.0 }
+    o.moon[3] = smooth(0.02, -0.16, sun.y) * smooth(-0.02, 0.04, moon.y) + 0.10 * smooth(-0.02, 0.04, moon.y)
+    o.day = [hour, dasp_play.lamps_at(hour), smooth(-0.09, -0.26, sun.y), inside]
+    o.exposure = (0.56 + 0.62 * (1.0 - bright)) * (1.0 + inside * (0.5 + 2.7 * bright))
+    o
+}
+/// Adds the lights that are near.
+pub fn Air.lit(mut a: Air, glows: Vec<dasp_play.Glow>, time: f32) {
+    a.count = std.num.min(glows.len(), 16u64).to_u32()
+    for i in 0u64..a.count.to_u64() {
+        let g = glows[i]
+        // A flame is never quite still.
+        let n = g.at.x * 1.7 + g.at.z * 2.9
+        let f = 1.0 + 0.045 * std.f32.sin(time * 9.1 + n) + 0.035 * std.f32.sin(time * 14.3 + n * 2.0) + 0.03 * std.f32.sin(time * 3.7 + n)
+        a.glows[i * 2u64] = [g.at.x, g.at.y, g.at.z, std.f32.clamp(10.0 * std.f32.sqrt(lum(g.color)), 5.0, 34.0)]
+        a.glows[i * 2u64 + 1u64] = [g.color[0] * f, g.color[1] * f, g.color[2] * f, if g.inside { 1.0 } else { 0.0 }]
+    }
+}
+
+test "noon is blue above, sunset is red, and the night is dark but not black" {
+    let noon = Air.new(12.0, 0.0)
+    let top = noon.table[28]
+    assert top[2] > top[0] * 2.0
+    assert lum(noon.light) > 2.0 && lum(noon.light) < 4.5
+    assert lum(noon.light) > lum(noon.up) * 2.5
+    let dusk = Air.new(18.55, 0.0)
+    assert dusk.light[0] > dusk.light[2] * 3.0
+    // Near the horizon, toward the sun.
+    assert dusk.table[0][0] > dusk.table[0][2] * 1.3
+    let night = Air.new(0.0, 0.0)
+    assert lum(night.up) > 0.004 && lum(night.up) < 0.12
+    assert lum(night.light) > 0.03 && lum(night.light) < 0.5
+    assert night.day[1] == 1.0 && noon.day[1] == 0.0
+}
+test "the light never jumps from one moment to the next" {
+    let was = Air.new(0.0, 0.0)
+    for i in 1u32..481u32 {
+        let now = Air.new(i.to_f32() * 0.05, 0.0)
+        assert std.f32.abs(lum(now.up) - lum(was.up)) < 0.14
+        assert std.f32.abs(lum(now.light) * std.f32.max(now.from[1], 0.0) - lum(was.light) * std.f32.max(was.from[1], 0.0)) < 0.25
+        assert std.f32.is_finite(lum(now.up)) && std.f32.is_finite(lum(now.light))
+        was = now
+    }
+}

@@ -17,6 +17,10 @@ pub struct Course {
     pub note: str = ""
     pub note_time: f32 = 0.0
     priv hurt: bool = false
+    /// How much the eye has got used to the dark inside, and the time to the next small sound.
+    priv dark: f32 = 0.0
+    priv chirp: f32 = 2.0
+    priv heard: f32 = 0.0
     /// What is to be heard, for whoever plays it.
     pub sounds: Vec<app.voice.Voice> = []
 }
@@ -58,8 +62,14 @@ pub fn Course.new(mut g: app.gpu.Gpu) -> Course needs { app.gpu.Card, std.Unsafe
         at += 10u64
         let m = e[0].to_u64()
         let waves = e[1] >= 0.0
-        let mesh = app.mesh.Mesh { mode: 3, tint: [e[2], e[3], e[4]], glow: [e[5], e[6], e[7]], metal: e[8], rough: e[9] }
-        things.push(app.mesh.Piece.scenery(mut g, points[m], tris[m], waves, mesh))
+        let stuff = sim.it.stuff(i)
+        let mesh = app.mesh.Mesh { mode: 3, stuff: stuff.to_i32(), tint: [e[2], e[3], e[4]], glow: [e[5], e[6], e[7]], metal: e[8], rough: e[9] }
+        let piece = app.mesh.Piece.scenery(mut g, points[m], tris[m], waves, mesh)
+        // Rays pass through glass, which gives them its color elsewhere, and are not troubled by what is tiny or glows.
+        if stuff == dasp_play.GLASS || stuff == dasp_play.TUFT || stuff == dasp_play.LAMP || stuff == dasp_play.FLAME || stuff >= dasp_play.WING {
+            piece.mask = app.mesh.NEVER
+        }
+        things.push(move piece)
         if waves {
             let k = e[1].to_u64()
             while cloths.len() <= k {
@@ -101,8 +111,8 @@ pub fn Course.step(mut c: Course, mut g: app.gpu.Gpu, lib: app.library.Library, 
         let k = HEAD + i * 16u64
         c.things[i].mesh.model_was = c.things[i].mesh.model
         c.things[i].mesh.model = matrix(c.sim.out, k)
-        // The last three are the plain figure.
-        c.things[i].hidden = c.sim.out[k] == 0.0 && c.sim.out[k + 1u64] == 0.0 && c.sim.out[k + 2u64] == 0.0 || i + 3u64 >= n
+        // The plain figure is only for where there is no character.
+        c.things[i].hidden = c.sim.out[k] == 0.0 && c.sim.out[k + 1u64] == 0.0 && c.sim.out[k + 2u64] == 0.0 || i >= c.sim.it.stand_in && i < c.sim.it.stand_in + 3u64
     }
     let at = HEAD + n * 16u64
     for b in c.cloths {
@@ -152,6 +162,67 @@ pub fn Course.step(mut c: Course, mut g: app.gpu.Gpu, lib: app.library.Library, 
         c.say("Back to the last platform", 1.4)
     }
     c.note_time -= dt
+    c.live(dt)
+}
+/// The bells, and what sings at this hour. And the eye gets used to the light.
+priv fn Course.live(mut c: Course, dt: f32) {
+    if c.sim.it.town.is_empty() {
+        return
+    }
+    let eye = math.Vec3.new(c.sim.out[16], c.sim.out[17], c.sim.out[18])
+    let inside = dasp_play.indoors(eye)
+    c.dark += (inside - c.dark) * (1.0 - std.f32.exp(-dt * 1.3))
+    let far = std.f32.clamp(1.15 - eye.distance(math.Vec3.new(85.0, 40.0, 0.0)) / 260.0, 0.25, 1.0)
+    for (i, pitch, loud) in [(0u64, 131.0f32, 0.20f32), (1u64, 233.0, 0.11)] {
+        if c.sim.it.town[0].struck[i] {
+            // What a bell is tuned to: hum, prime, minor third, fifth, octave, and above.
+            for (k, much, long) in [(0.5f32, 0.55f32, 6.5f32), (1.0, 1.0, 4.6), (1.2, 0.62, 3.4), (1.5, 0.35, 2.6), (2.0, 0.55, 2.2), (2.74, 0.22, 1.2), (3.76, 0.14, 0.7)] {
+                c.sounds.push(app.voice.tone(pitch * k, pitch * k * 0.9995, long, loud * much * far * 0.42))
+            }
+            c.sounds.push(app.voice.hush(pitch * 9.0, 0.06, loud * far))
+        }
+    }
+    c.chirp -= dt
+    c.heard += dt
+    if c.chirp <= 0.0 && inside < 0.5 {
+        let hour = c.sim.it.town[0].hour
+        let up = dasp_play.sun_at(hour).y
+        let luck = std.f32.fract(std.f32.sin(c.heard * 12.9898) * 43758.547)
+        if up > -0.05 {
+            let p = 2300.0 + 1900.0 * luck
+            c.sounds.push(app.voice.tone(p, p * (if luck > 0.5 { 1.28 } else { 0.78 }), 0.07 + 0.06 * luck, 0.012))
+            // Most of them sing at dawn.
+            c.chirp = (if up < 0.2 && hour < 12.0 { 0.12 } else { 0.5 }) + luck * (if luck > 0.6 { 2.6 } else { 0.25 })
+        } else {
+            c.sounds.push(app.voice.tone(4300.0 + 160.0 * luck, 4250.0, 0.045, 0.006))
+            c.chirp = if luck > 0.72 { 0.75 } else { 0.07 }
+        }
+    }
+}
+/// Lets time run, or sets the hour.
+pub fn Course.hurry(mut c: Course, much: f32) {
+    if !c.sim.it.town.is_empty() {
+        c.sim.it.town[0].haste = much
+    }
+}
+pub fn Course.set_hour(mut c: Course, hour: f32) {
+    if !c.sim.it.town.is_empty() {
+        c.sim.it.town[0].set_hour(hour)
+    }
+}
+/// Puts the character somewhere at once, looking along `turn` and up by `tilt`, in degrees.
+pub fn Course.go_to(mut c: Course, at: math.Vec3, turn: f32, tilt: f32) {
+    c.sim.it.eng.characters[c.sim.it.player].mover.teleport(at)
+    c.sim.it.chase.yaw = turn * std.f32.PI / 180.0
+    c.sim.it.chase.pitch = tilt * std.f32.PI / 180.0
+}
+pub fn hour_text(hour: f32) -> str {
+    let m = (hour * 60.0).to_u64() % 1440u64
+    "${if m < 600u64 { "0" } else { "" }}${m / 60u64}:${if m % 60u64 < 10u64 { "0" } else { "" }}${m % 60u64}"
+}
+test "the hour is written with two places" {
+    assert hour_text(7.1) == "07:06"
+    assert hour_text(23.999) == "23:59"
 }
 priv fn matrix(f: Vec<f32>, k: u64) -> math.Mat4 {
     math.Mat4.from_cols(
@@ -167,12 +238,22 @@ pub fn Course.view(c: Course, light: app.render.Light, time: f32, still: bool, f
     let fix = math.Mat4.from_cols(math.Vec4.new(1.0, 0.0, 0.0, 0.0), math.Vec4.new(0.0, 1.0, 0.0, 0.0), math.Vec4.new(0.0, 0.0, 0.5, 0.0), math.Vec4.new(0.0, 0.0, 0.5, 1.0))
     let up = math.Vec3.new(m.x_axis.y, m.y_axis.y, m.z_axis.y).length()
     let f = c.sim.out.slice(16u64, 22u64)
-    app.render.View { vp: fix.mul(m), eye: math.Vec3.new(f[0], f[1], f[2]), fov_scale: 1.0 / up, light, place: .None, focus: math.Vec3.new(f[3], f[4] + 0.9, f[5]), time, flare, still, cut: c.hurt, hair: 0.6 }
+    let air = app.air.Air {}
+    if !c.sim.it.town.is_empty() {
+        air = app.air.Air.new(c.sim.it.town[0].hour, c.dark)
+        air.lit(c.sim.it.town[0].near(math.Vec3.new(f[3], f[4] + 1.0, f[5])), time)
+    }
+    app.render.View { air, vp: fix.mul(m), eye: math.Vec3.new(f[0], f[1], f[2]), fov_scale: 1.0 / up, light, place: .None, focus: math.Vec3.new(f[3], f[4] + 0.9, f[5]), time, flare, still, cut: c.hurt, hair: 0.6 }
 }
 /// What is written over the course: the orbs, the time, and the speed while it is played, and what was last said.
 pub fn Course.show(c: Course, mut ui: app.ui.Ui, playing: bool) {
     let run = c.run()
     if playing {
+        if !c.sim.it.town.is_empty() {
+            let r = app.ui.rect(ui.w - 112.0, 20.0, 92.0, 40.0)
+            ui.glass(r, 18.0)
+            ui.centered(r.x + r.w * 0.5, r.y + 20.5, 17.0, .Bold, app.ui.ink(0.95), hour_text(c.sim.it.town[0].hour))
+        }
         let r = app.ui.rect(20.0, 20.0, 190.0, 58.0)
         ui.glass(r, 18.0)
         let orbs = "${std.f32.round_ties_even(run[1]).to_i64()} / ${std.f32.round_ties_even(run[2]).to_i64()}"

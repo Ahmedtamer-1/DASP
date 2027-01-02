@@ -12,7 +12,8 @@ float grid(vec2 p) { vec2 f = max(fwidth(p), 1e-4), g = abs(fract(p - .5) - .5) 
 void main() {
   Mesh m = F.meshes.v[P.a];
   if (m.mode == 1 || m.mode == 2) if (m.sheer <= 0. && (m.cut < 20 || m.cut >= 30) && home.y < m.tuck && (m.cut >= 30 ? info.w < .3 : info.x < .5)) discard;
-  if (SHADE == 1) { if (wear.y > .11 || m.sheer > 0.) discard; return; }
+  if (m.mode == 3 && (m.stuff == LEAF || m.stuff == TUFT) && cut_out(m.stuff, info.xy, home)) discard;
+  if (SHADE == 1) { if (m.mode == 3 && (m.stuff == GLASS || m.stuff >= LAMP && m.stuff != CLOAK)) discard; if (wear.y > .11 || m.sheer > 0.) discard; return; }
   vec3 N = normalize(n + vec3(0, 1e-6, 0)), V = normalize(F.eye - world); bool back = dot(N, V) < 0.; if (back) N = -N; vec3 G = N; Look l;
   if (m.mode == 0) {
     float kind = dye.a * 255.; vec3 base = dye.rgb * dye.rgb; vec4 e = F.eyes[home.x > 0. ? 1 : 0];
@@ -28,6 +29,8 @@ void main() {
     vec3 base = m.tint; vec2 e = min(info.xy, 1. - info.xy); base *= mix(.55, 1., smoothstep(.025, .035, min(e.x, e.y))); base *= .94 + .06 * sin(info.x * 260.) * sin(info.y * 260.); l = Look(base, N, .8, .04, .2, 0., FLAG);
   } else if (m.mode == 5) l = Look(m.tint, N, m.rough, .04, 0., 0., FLOOR);
   else if (lum(m.glow) > .05) l = Look(m.glow + m.tint * .2, N, 1., 0., 0., 0., GLOW);
+  else if (m.stuff > 0) { Stuff s = stuff_of(m.stuff, m.tint, m.stuff == CLOAK || m.stuff == WING ? world : home, m.stuff == WATER ? vec3(0,1,0) : N, info.xy, V, length(fwidth(world)) * .7);
+    if (s.kind == GLOW) l = Look(s.glow, N, 1., 0., 0., 0., GLOW); else { vec3 b = m.stuff == LEAF ? normalize(n) : m.stuff == TUFT ? vec3(0,1,0) : s.height != 0. ? bump(N, world, s.height) : N; l = Look(s.metal > .5 ? m.tint : s.base, b, clamp(s.rough, .03, 1.), s.metal > .5 ? .9 : s.f0, s.kind == FABRIC ? .25 : s.metal, 0., s.kind); } }
   else { vec3 base = m.tint; float rough = m.rough;
     if (m.metal < .3) { vec3 a = abs(homeN); vec2 g = a.y > .5 ? home.xz : a.x > .5 ? home.zy : home.xy; base *= 1. - .32 * grid(g) - .10 * grid(g * 4.); float s = noise(g * 9.) * .6 + noise(g * 41.) * .4; base *= .93 + .14 * s; rough = clamp(rough + (s - .5) * .25, .1, 1.); N = bump(N, world, noise(g * 240.) * .00035 * smoothstep(.02, .002, length(fwidth(g)))); }
     l = Look(base * (1. - m.metal), N, rough, mix(.04, lum(base), m.metal), m.metal, 0., SOLID); if (m.metal > .5) l.base = base; }

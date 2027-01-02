@@ -4,7 +4,7 @@
 /// platforms, with orbs to collect along the way.
 namespace dasp_play
 
-priv const STEP: f32 = 0.016_666_668
+const STEP: f32 = 0.016_666_668
 priv const MAX_STEPS: u32 = 4u32
 priv const FALL_LIMIT: f32 = 11.0
 priv const ORB_REACH: f32 = 1.15
@@ -46,17 +46,21 @@ pub struct Game {
     priv records: Vec<f32> = []
     priv orbs: Vec<Orb> = []
     priv shuttles: Vec<Shuttle> = []
-    priv checkpoints: Vec<math.Vec3> = []
-    priv spawn: math.Vec3 = math.Vec3.ZERO
+    checkpoints: Vec<math.Vec3> = []
+    spawn: math.Vec3 = math.Vec3.ZERO
     priv left_over: f32 = 0.0
     priv taps: dasp.InputState = dasp.InputState.empty()
     /// Every drawn entity, with its matrix one step ago for smooth in-between frames.
-    priv drawn: Vec<dasp.EntityId> = []
+    drawn: Vec<dasp.EntityId> = []
     priv before: Vec<math.Mat4> = []
-    priv cloth_before: Vec<Vec<math.Vec3>> = []
+    cloth_before: Vec<Vec<math.Vec3>> = []
     priv feet_before: math.Vec3 = math.Vec3.ZERO
     /// Direction the player's eyes are drawn to.
     pub look: math.Vec3 = math.Vec3.NEG_Z
+    /// The cathedral and its town, if they are there.
+    pub town: Vec<Town> = []
+    /// Where the three things of the plain figure are among those that are drawn.
+    pub stand_in: u64 = 0u64
 }
 
 @derive(Copy, Eq)
@@ -109,7 +113,7 @@ priv fn block(mut w: dasp.ecs.World, k: Kit, mat: dasp.MaterialId, pos: math.Vec
     id
 }
 
-priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 {
+fn v(x: f32, y: f32, z: f32) -> math.Vec3 {
     math.Vec3.new(x, y, z)
 }
 
@@ -325,6 +329,7 @@ pub fn Game.new(width: u32, height: u32) -> Game fails { dasp.DaspError } {
             g.drawn.push(id)
         }
     }
+    g.stand_in = g.drawn.len() - 3u64
     remember(mut g)
     g
 }
@@ -351,7 +356,7 @@ priv fn behind_the_shoulder() -> dasp.cam.ChaseCamera {
 }
 
 /// Saves where everything is, so frames between steps can blend from it.
-priv fn remember(mut g: Game) {
+fn remember(mut g: Game) {
     g.before = []
     for id in g.drawn {
         g.before.push(g.eng.world.world_matrix(id) ?? math.Mat4.IDENTITY)
@@ -462,6 +467,13 @@ priv fn fixed_step(mut g: Game, input: dasp.InputState) {
     g.eng.wind = v(breeze, 0.0, breeze * 0.35)
     let _ = g.eng.advance(input, STEP)
     g.time += STEP
+    for i in 0u64..g.town.len() {
+        g.town[i].step(g.eng.characters[g.player].mover.feet)
+        show_town(mut g.eng.world, g.town[i], g.time)
+    }
+    if !g.town.is_empty() {
+        g.eng.world.update_transforms()
+    }
     animate(mut g)
     g.events.merge(g.eng.characters[g.player].events)
     update_orbs(mut g)
@@ -486,7 +498,7 @@ pub fn Game.frame(mut g: Game, input: dasp.InputState, dt: f32) {
     g.events = dasp.loco.MoveEvents {}
     g.respawned = false
     g.chase.look(input)
-    g.eng.camera = g.chase.to_camera(g.eng.camera.aspect, 0.1, 220.0)
+    g.eng.camera = g.chase.to_camera(g.eng.camera.aspect, 0.1, g.sight())
     let now = input
     now.look_dx = 0.0
     now.look_dy = 0.0
@@ -517,9 +529,12 @@ pub fn Game.frame(mut g: Game, input: dasp.InputState, dt: f32) {
         entity: g.eng.characters[g.player].entity
     }
     g.chase.update(target, dasp.col.ShapeSet.from_world(g.eng.world), real)
-    g.eng.camera = g.chase.to_camera(g.eng.camera.aspect, 0.1, 220.0)
+    g.eng.camera = g.chase.to_camera(g.eng.camera.aspect, 0.1, g.sight())
     g.eng.config.shadow_focus = seen
 }
+
+/// How far can be seen.
+priv fn Game.sight(g: Game) -> f32 { if g.town.is_empty() { 220.0 } else { 1600.0 } }
 
 /// Matrix of drawn entity `i`, blended for the current frame.
 priv fn blended_matrix(g: Game, i: u64) -> math.Mat4 {

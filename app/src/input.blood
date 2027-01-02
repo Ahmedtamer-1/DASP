@@ -27,7 +27,8 @@ pub const ERASE: u64 = 21u64
 pub const F2: u64 = 22u64
 pub const F11: u64 = 23u64
 pub const V: u64 = 24u64
-pub const COUNT: u64 = 25u64
+pub const T: u64 = 25u64
+pub const COUNT: u64 = 26u64
 
 /// What happened with the pointer and the keyboard since the last frame, for the interface.
 pub struct Input {
@@ -48,7 +49,7 @@ pub struct Input {
 pub struct State {
     pub input: Input = Input {}
     /// Held down now.
-    pub keys: [bool; 25] = [false; 25]
+    pub keys: [bool; 26] = [false; 26]
     /// Pressed since the last frame, without repeats, in order.
     pub struck: Vec<u64> = []
     /// How far the pointer moved since the last frame, in pixels, also while it is held.

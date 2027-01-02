@@ -1,0 +1,561 @@
+/// A Gothic cathedral with its front to the west, as they stand. Its measures are those of Amiens where they are known:
+/// pillars 14.60 m apart across the nave, vaults at 42.3 m, and the leafy band under the triforium halfway up. The
+/// length is shorter.
+namespace dasp_play
+
+/// Where its floor begins: the doors are here, and it runs to `+X`.
+pub const DOORS: math.Vec3 = math.Vec3.new(80.0, 0.72, 0.0)
+const BAY: f32 = 7.3
+const NAVE: f32 = 7.3
+const AISLE: f32 = 14.7
+const HALF: f32 = 21.0
+const SPRING: f32 = 30.0
+const EAVES: f32 = 43.0
+const RIDGE: f32 = 56.5
+const CROSS: f32 = 53.8
+const CHOIR: f32 = 68.4
+const CHEVET: f32 = 90.3
+const WARD: f32 = 21.9
+
+fn hall(u: f32, y: f32, z: f32) -> math.Vec3 { DOORS.add(v(u, y, z)) }
+
+/// How much a place is inside of the cathedral, `0..1`. The same as `indoors` in world.glsl.
+pub fn indoors(p: math.Vec3) -> f32 {
+    let q = p.sub(DOORS)
+    let z = std.f32.abs(q.z)
+    if q.y < -0.5 || q.y > 42.4 {
+        return 0.0
+    }
+    let east = math.Vec2.new(std.f32.max(q.x - CHEVET, 0.0), z).length()
+    let high = q.x < CHEVET + NAVE && east < NAVE || q.x > CROSS && q.x < CHOIR && z < WARD
+    let low = q.y < 19.0 && q.x < CHEVET + AISLE && east < AISLE
+    if high || low { std.f32.clamp((q.x + 1.0) / 8.0, 0.0, 1.0) } else { 0.0 }
+}
+test "the nave is inside and the square is not" {
+    assert indoors(hall(30.0, 2.0, 0.0)) == 1.0
+    assert indoors(hall(30.0, 2.0, 11.0)) == 1.0
+    assert indoors(hall(30.0, 30.0, 11.0)) == 0.0
+    assert indoors(hall(-20.0, 2.0, 0.0)) == 0.0
+    assert indoors(hall(61.0, 20.0, 20.0)) == 1.0
+}
+
+/// One bay of the tall wall, from the floor to the eaves: arcade or window below, triforium, clerestory.
+fn Mason.tall_bay(mut m: Mason, f: Face, wide: f32, open: bool, lights: u32) {
+    let c = wide * 0.5
+    let w = c - 1.18
+    let low = if open { Gap { c, w, sill: 0.0, spring: 13.0, rise: 5.2 } } else { Gap { c, w: w * 0.86, sill: 4.0, spring: 13.0, rise: 4.6 } }
+    m.pierced(STONE, f, 0.0, wide, 0.0, HALF + 0.3, low, 1.5)
+    if !open {
+        m.glazed(f, low, 2u32, 0.13)
+    }
+    for z in [0.78f32, -0.78] {
+        m.rope(STONE, outline(f, low, 0.16, z, !open), f.out, 0.17, 0.13, 6u32)
+    }
+    // The band of leaves, halfway up.
+    for (y, h, z) in [(HALF - 0.45, 0.22f32, 0.86f32), (HALF + 5.2, 0.16, 0.80)] {
+        m.beam(STONE, f.at(0.0, y, -z), f.at(wide, y, -z), f.out, 0.16, h)
+        m.beam(STONE, f.at(0.0, y, z), f.at(wide, y, z), f.out, 0.16, h)
+    }
+    // The triforium: a dark passage behind small arches, seen from within.
+    m.panel(STONE, f, 0.0, wide, HALF + 0.3, HALF + 5.4, 1.5)
+    let n: f32 = if wide > 6.0 { 4.0 } else { 2.0 }
+    let step = (wide - 1.7) / n
+    for i in 0u32..n.to_u32() {
+        let g = Gap { c: 0.85 + step * (i.to_f32() + 0.5), w: step * 0.40, sill: HALF + 0.9, spring: HALF + 3.0, rise: step * 0.62 }
+        m.rope(STONE, outline(f, g, 0.0, -0.86, true), f.out, 0.10, 0.16, 6u32)
+        let dark = f.at(0.0, 0.0, -0.765)
+        let back = Face { o: dark, along: f.along, out: f.out }
+        m.quad(IRON, back.at(g.c - g.w, g.sill, 0.0), back.at(g.c + g.w, g.sill, 0.0), back.at(g.c + g.w, g.spring + g.rise * 0.45, 0.0), back.at(g.c - g.w, g.spring + g.rise * 0.45, 0.0))
+    }
+    // The clerestory is nearly all glass.
+    let high = Gap { c, w: c - 0.78, sill: HALF + 6.2, spring: 35.0, rise: std.f32.min((c - 0.78) * 1.8, 5.3) }
+    m.pierced(STONE, f, 0.0, wide, HALF + 5.4, EAVES, high, 1.2)
+    m.glazed(f, high, lights, 0.15)
+    m.rope(STONE, outline(f, high, 0.12, 0.62, true), f.out, 0.16, 0.12, 6u32)
+    m.railing(f.at(0.0, EAVES, 0.85), f.at(wide, EAVES, 0.85), 1.1, f.out)
+    m.beam(STONE, f.at(0.0, EAVES - 0.2, 0.7), f.at(wide, EAVES - 0.2, 0.7), f.out, 0.35, 0.22)
+}
+/// One bay of the low outer wall, with a large window.
+fn Mason.low_bay(mut m: Mason, f: Face, wide: f32) {
+    let g = Gap { c: wide * 0.5, w: std.f32.min(wide * 0.5 - 1.15, 2.7), sill: 3.0, spring: 11.4, rise: 4.7 }
+    m.pierced(STONE, f, 0.0, wide, -0.9, 19.0, g, 1.0)
+    m.glazed(f, g, 2u32, 0.13)
+    m.rope(STONE, outline(f, g, 0.14, 0.52, true), f.out, 0.15, 0.13, 6u32)
+    m.beam(STONE, f.at(0.0, 2.6, 0.55), f.at(wide, 2.6, 0.55), f.out, 0.14, 0.12)
+    m.beam(STONE, f.at(0.0, 18.8, 0.65), f.at(wide, 18.8, 0.65), f.out, 0.28, 0.2)
+    m.railing(f.at(0.0, 19.0, 0.72), f.at(wide, 19.0, 0.72), 1.0, f.out)
+    // Small blind arches along the foot of the wall inside.
+    let n = std.num.max((wide / 1.2).to_u32(), 2u32)
+    let w = wide / n.to_f32()
+    for i in 0u32..n {
+        m.rope(STONE, outline(f, Gap { c: w * (i.to_f32() + 0.5), w: w * 0.42, sill: 0.2, spring: 1.5, rise: w * 0.55 }, 0.0, -0.54, true), f.out, 0.05, 0.08, 4u32)
+    }
+}
+/// A buttress with its two flying arches, standing at `foot` and leaning to the wall at `wall`. Both are on the floor.
+fn Mason.buttress(mut m: Mason, foot: math.Vec3, wall: math.Vec3) {
+    let to = wall.sub(foot).normalize_or_zero()
+    let side = v(-to.z, 0.0, to.x)
+    let yaw = std.f32.atan2(-to.z, to.x)
+    for (y0, y1, deep) in [(-0.9f32, 8.0f32, 2.25f32), (8.0, 20.0, 1.95), (20.0, 33.0, 1.6)] {
+        m.box_at(STONE, foot.add(v(0.0, (y0 + y1) * 0.5, 0.0)), v(deep, (y1 - y0) * 0.5, 0.72), yaw)
+        m.box_at(STONE, foot.add(v(0.0, y1, 0.0)), v(deep + 0.08, 0.10, 0.82), yaw)
+    }
+    m.solid(foot.add(v(0.0, 9.0, 0.0)), v(2.25, 10.0, 0.72), yaw)
+    m.pinnacle(foot.add(v(0.0, 33.0, 0.0)), 0.72, 2.6, 5.6)
+    for s in [-1.0f32, 1.0] {
+        m.pinnacle(foot.add(to.scale(s * 1.25)).add(v(0.0, 33.0, 0.0)), 0.30, 1.2, 2.2)
+    }
+    let a = foot.add(to.scale(1.5))
+    for (out, inn) in [(23.5f32, 30.5f32), (31.5, 39.2)] {
+        let n = 10u32
+        for i in 0u32..n {
+            let q: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+            for k in 0u32..2u32 {
+                let t = (i + k).to_f32() / n.to_f32()
+                let top = a.lerp(wall, t).add(v(0.0, out + (inn - out) * t, 0.0))
+                let s = 1.0 - t
+                q[k.to_u64() * 2u64] = top
+                q[k.to_u64() * 2u64 + 1u64] = top.sub(v(0.0, 0.65 + 2.9 * (1.0 - std.f32.sqrt(std.f32.max(1.0 - s * s, 0.0))), 0.0))
+            }
+            let w = side.scale(0.34)
+            m.quad(STONE, q[0].add(w), q[2].add(w), q[3].add(w), q[1].add(w))
+            m.quad(STONE, q[0].sub(w), q[2].sub(w), q[3].sub(w), q[1].sub(w))
+            m.quad(STONE, q[0].add(w), q[2].add(w), q[2].sub(w), q[0].sub(w))
+            m.quad(STONE, q[1].add(w), q[3].add(w), q[3].sub(w), q[1].sub(w))
+        }
+    }
+}
+/// A pillar of the nave: a thick one with four slim ones, of which the inner goes up to the vault.
+fn Mason.pier(mut m: Mason, at: math.Vec3, inner: math.Vec3, r: f32) {
+    m.pillar(at, r, 13.0, 24u32)
+    for d in [v(1.0, 0.0, 0.0), v(-1.0, 0.0, 0.0), v(0.0, 0.0, 1.0), v(0.0, 0.0, -1.0)] {
+        m.pillar(at.add(d.scale(r)), 0.24, 13.0, 10u32)
+    }
+    for (s, k) in [(0.0f32, 0.27f32), (0.42, 0.17), (-0.42, 0.17)] {
+        m.pillar(at.add(inner.scale(0.95)).add(v(-inner.z, 0.0, inner.x).scale(s)).add(v(0.0, 13.0, 0.0)), k, SPRING - 13.0, 10u32)
+    }
+    m.solids.push(Solid { at: at.add(v(0.0, 7.0, 0.0)), half: v(r + 0.22, 8.0, 0.0), round: true })
+}
+/// The roofs over the aisles, which lean against the tall wall.
+fn Mason.lean_to(mut m: Mason, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) {
+    let up = v(0.0, 19.1, 0.0)
+    let top = v(0.0, 25.6, 0.0)
+    m.quad(SLATE, a.add(up), b.add(up), c.add(top), d.add(top))
+}
+
+fn Mason.nave(mut m: Mason) {
+    let lines: Vec<f32> = []
+    for i in 0u32..6u32 {
+        lines.push(10.0 + BAY * i.to_f32())
+    }
+    for i in 0u32..3u32 {
+        lines.push(CHOIR + BAY * i.to_f32())
+    }
+    for s in [-1.0f32, 1.0] {
+        let out = v(0.0, 0.0, s)
+        let inner = v(0.0, 0.0, -s)
+        for u in lines {
+            m.tall_bay(Face { o: hall(u, 0.0, s * NAVE), along: math.Vec3.X, out }, BAY, true, 4u32)
+            m.low_bay(Face { o: hall(u, 0.0, s * AISLE), along: math.Vec3.X, out }, BAY)
+            m.solid(hall(u + BAY * 0.5, 9.0, s * AISLE), v(BAY * 0.5, 10.0, 0.5), 0.0)
+            m.vault([hall(u, 12.5, s * NAVE), hall(u + BAY, 12.5, s * NAVE), hall(u + BAY, 12.5, s * 14.2), hall(u, 12.5, s * 14.2)], 5.8, 0.15, false)
+            m.lean_to(hall(u, 0.0, s * 15.3), hall(u + BAY, 0.0, s * 15.3), hall(u + BAY, 0.0, s * 8.0), hall(u, 0.0, s * 8.0))
+        }
+        for i in 0u32..10u32 {
+            let u = if i < 6u32 { 10.0 + BAY * i.to_f32() } else { CHOIR + BAY * (i - 6u32).to_f32() }
+            let great = i == 6u32
+            m.pier(hall(u, 0.0, s * NAVE), inner, if great { 1.45 } else { 1.02 })
+            m.pillar(hall(u, 0.0, s * 14.1), 0.26, 12.5, 10u32)
+            if i > 0u32 && !great {
+                m.buttress(hall(u, 0.0, s * 17.4), hall(u, 0.0, s * 7.9))
+            }
+        }
+        m.pier(hall(CROSS, 0.0, s * NAVE), inner, 1.45)
+        m.pillar(hall(CROSS, 0.0, s * 14.1), 0.26, 12.5, 10u32)
+        // The long roof.
+        m.quad(SLATE, hall(4.0, EAVES, s * 8.1), hall(CHEVET, EAVES, s * 8.1), hall(CHEVET, RIDGE, 0.0), hall(4.0, RIDGE, 0.0))
+    }
+    for u in lines {
+        m.vault([hall(u, SPRING, -NAVE), hall(u + BAY, SPRING, -NAVE), hall(u + BAY, SPRING, NAVE), hall(u, SPRING, NAVE)], 12.3, 0.20, false)
+    }
+    m.vault([hall(CROSS, SPRING, -NAVE), hall(CHOIR, SPRING, -NAVE), hall(CHOIR, SPRING, NAVE), hall(CROSS, SPRING, NAVE)], 12.3, 0.30, false)
+    m.beam(IRON, hall(4.0, RIDGE + 0.1, 0.0), hall(CHEVET, RIDGE + 0.1, 0.0), math.Vec3.Z, 0.12, 0.16)
+}
+
+fn Mason.transept(mut m: Mason) {
+    for s in [-1.0f32, 1.0] {
+        for i in 0u32..2u32 {
+            let z = s * (NAVE + BAY * i.to_f32())
+            for (u, out) in [(CROSS, -1.0f32), (CHOIR, 1.0)] {
+                m.tall_bay(Face { o: hall(u, 0.0, z), along: v(0.0, 0.0, s), out: v(out, 0.0, 0.0) }, BAY, i == 0u32, 4u32)
+                if i == 1u32 {
+                    m.solid(hall(u, 9.0, z + s * BAY * 0.5), v(0.75, 10.0, BAY * 0.5), 0.0)
+                    m.pier(hall(u, 0.0, z), v(-out, 0.0, 0.0), 1.02)
+                }
+            }
+            m.vault([hall(CROSS, SPRING, z), hall(CROSS, SPRING, z + s * BAY), hall(CHOIR, SPRING, z + s * BAY), hall(CHOIR, SPRING, z)], 12.3, 0.20, false)
+        }
+        // The end, with its rose over a row of lancets.
+        let f = Face { o: hall(CROSS, 0.0, s * WARD), along: math.Vec3.X, out: v(0.0, 0.0, s) }
+        let wide = CHOIR - CROSS
+        let c = wide * 0.5
+        m.panel(STONE, f, -1.0, wide + 1.0, -0.9, 5.0, 1.5)
+        for i in 0u32..4u32 {
+            let x = 0.9 + (wide - 1.8) * 0.25 * i.to_f32()
+            let w = (wide - 1.8) * 0.25
+            let g = Gap { c: x + w * 0.5, w: w * 0.38, sill: 6.0, spring: 16.2, rise: 2.5 }
+            m.pierced(STONE, f, x, x + w, 5.0, HALF, g, 1.5)
+            m.glazed(f, g, 1u32, 0.13)
+            m.rope(STONE, outline(f, g, 0.14, 0.78, true), f.out, 0.14, 0.12, 6u32)
+        }
+        for (x0, x1) in [(-1.0f32, 0.9f32), (wide - 0.9, wide + 1.0)] {
+            m.panel(STONE, f, x0, x1, 5.0, HALF, 1.5)
+        }
+        m.panel(STONE, f, -1.0, wide + 1.0, HALF, 24.2, 1.5)
+        m.rose(f, c, 30.5, 5.7, 6.3, 1.5)
+        m.panel(STONE, f, -1.0, c - 6.3, 24.2, 36.8, 1.5)
+        m.panel(STONE, f, c + 6.3, wide + 1.0, 24.2, 36.8, 1.5)
+        m.panel(STONE, f, -1.0, wide + 1.0, 36.8, EAVES, 1.5)
+        for z in [0.75f32, -0.75] {
+            m.tri(STONE, f.at(-1.0, EAVES, z), f.at(wide + 1.0, EAVES, z), f.at(c, RIDGE + 1.0, z))
+        }
+        m.rope(STONE, [f.at(-1.2, EAVES, 0.4), f.at(c, RIDGE + 1.4, 0.4), f.at(wide + 1.2, EAVES, 0.4)], f.out, 0.3, 0.6, 4u32)
+        m.rope(STONE, ring_line(f, c, EAVES + 4.6, 1.7, 0.8, 24u32), f.out, 0.16, 0.16, 6u32)
+        m.railing(f.at(-1.0, HALF + 1.2, 1.1), f.at(wide + 1.0, HALF + 1.2, 1.1), 1.0, f.out)
+        m.beam(STONE, f.at(-1.0, HALF + 1.0, 0.9), f.at(wide + 1.0, HALF + 1.0, 0.9), f.out, 0.45, 0.18)
+        m.solid(hall(CROSS + c, 9.0, s * WARD), v(c + 1.0, 10.0, 0.75), 0.0)
+        for u in [CROSS - 1.0, CHOIR + 1.0] {
+            m.slab(STONE, hall(u, 18.0, s * (WARD + 0.6)), v(1.3, 19.0, 1.9), 0.0)
+            m.box_at(STONE, hall(u, 40.0, s * (WARD + 0.2)), v(1.1, 4.0, 1.3), 0.0)
+            m.pinnacle(hall(u, 44.0, s * (WARD + 0.2)), 1.0, 3.2, 7.0)
+        }
+        for (e, u) in [(-1.0f32, CROSS), (1.0, CHOIR)] {
+            m.quad(SLATE, hall(u + e * 0.9, EAVES, 0.0), hall(u + e * 0.9, EAVES, s * (WARD + 0.5)), hall(CROSS + c, RIDGE, s * (WARD + 0.5)), hall(CROSS + c, RIDGE, 0.0))
+        }
+    }
+    // The spire over the crossing.
+    let o = hall(CROSS + BAY, 0.0, 0.0)
+    m.turned(SLATE, o.add(v(0.0, 51.0, 0.0)), [(3.3, 0.0), (3.0, 5.0), (3.5, 5.3), (3.5, 5.8), (2.5, 6.0), (2.3, 12.0), (2.9, 12.3), (2.9, 12.8), (2.0, 13.0), (0.16, 41.0), (0.5, 41.4), (0.05, 43.5)], 8u32, true, std.f32.PI / 8.0)
+    for i in 0u32..8u32 {
+        let a = i.to_f32() / 8.0 * std.f32.TAU
+        m.pinnacle(o.add(v(std.f32.cos(a) * 3.2, 56.0, std.f32.sin(a) * 3.2)), 0.26, 3.2, 3.4)
+    }
+    m.beam(GILT, o.add(v(0.0, 94.0, 0.0)), o.add(v(0.0, 97.0, 0.0)), math.Vec3.X, 0.07, 0.07)
+    m.beam(GILT, o.add(v(0.0, 96.0, -0.8)), o.add(v(0.0, 96.0, 0.8)), math.Vec3.X, 0.07, 0.07)
+}
+
+/// The round end: five sides around the altar, the walk behind it, and its buttresses.
+fn Mason.chevet(mut m: Mason) {
+    let c = hall(CHEVET, 0.0, 0.0)
+    let n = 5u32
+    for i in 0u32..n {
+        let a = -std.f32.PI * 0.5 + i.to_f32() / n.to_f32() * std.f32.PI
+        let b = a + std.f32.PI / n.to_f32()
+        let d = v(std.f32.cos(a), 0.0, std.f32.sin(a))
+        let e = v(std.f32.cos(b), 0.0, std.f32.sin(b))
+        let out = d.add(e).normalize_or_zero()
+        let along = e.sub(d).normalize_or_zero()
+        let near = d.distance(e) * NAVE
+        let far = d.distance(e) * AISLE
+        let up = v(0.0, SPRING, 0.0)
+        let low = v(0.0, 12.5, 0.0)
+        m.tall_bay(Face { o: c.add(d.scale(NAVE)), along, out }, near, true, 2u32)
+        m.low_bay(Face { o: c.add(d.scale(AISLE)), along, out }, far)
+        m.solid(c.add(out.scale(AISLE * std.f32.cos(std.f32.PI / 10.0))).add(v(0.0, 9.0, 0.0)), v(far * 0.5, 10.0, 0.5), std.f32.atan2(-along.z, along.x))
+        m.vault([c.add(up), c.add(up), c.add(e.scale(NAVE)).add(up), c.add(d.scale(NAVE)).add(up)], 12.3, 0.20, true)
+        m.vault([c.add(d.scale(NAVE)).add(low), c.add(e.scale(NAVE)).add(low), c.add(e.scale(14.2)).add(low), c.add(d.scale(14.2)).add(low)], 5.8, 0.15, false)
+        m.lean_to(c.add(d.scale(15.3)), c.add(e.scale(15.3)), c.add(e.scale(8.0)), c.add(d.scale(8.0)))
+        m.tri(SLATE, c.add(d.scale(8.1)).add(v(0.0, EAVES, 0.0)), c.add(e.scale(8.1)).add(v(0.0, EAVES, 0.0)), c.add(v(0.0, RIDGE, 0.0)))
+        if i > 0u32 {
+            m.pier(c.add(d.scale(NAVE)), d.scale(-1.0), 0.72)
+            m.pillar(c.add(d.scale(14.1)), 0.26, 12.5, 10u32)
+            m.buttress(c.add(d.scale(17.6)), c.add(d.scale(7.9)))
+        }
+    }
+}
+
+/// Statues are only hinted at: a robe, a head, a crown.
+fn Mason.statue(mut m: Mason, at: math.Vec3, tall: f32) {
+    let k = tall / 1.8
+    m.turned(STONE, at, [(0.30 * k, 0.0), (0.27 * k, 0.3 * k), (0.21 * k, 0.95 * k), (0.25 * k, 1.28 * k), (0.20 * k, 1.44 * k), (0.07 * k, 1.50 * k), (0.07 * k, 1.54 * k), (0.115 * k, 1.60 * k), (0.12 * k, 1.70 * k), (0.13 * k, 1.74 * k), (0.11 * k, 1.84 * k), (0.01, 1.86 * k)], 10u32, false, 0.0)
+}
+/// A portal whose arch steps back into the wall, with a gable over it.
+fn Mason.portal(mut m: Mason, c: f32, x0: f32, x1: f32, w: f32, spring: f32, rise: f32) {
+    let out = v(-1.0, 0.0, 0.0)
+    for k in 0u32..5u32 {
+        let t = k.to_f32()
+        let f = Face { o: hall(-2.7 + 0.55 * t, 0.0, 0.0), along: math.Vec3.Z, out }
+        let g = Gap { c, w: w + 0.42 * (4.0 - t), sill: -0.9, spring: spring - 0.05 * t, rise: rise + 0.45 * (4.0 - t) }
+        m.pierced(STONE, f, x0, x1, -0.9, HALF, g, 0.56)
+        m.rope(STONE, outline(f, g, 0.02, 0.26, true), f.out, 0.13, 0.13, 8u32)
+        if k < 4u32 {
+            for s in [-1.0f32, 1.0] {
+                let at = f.at(c + s * (g.w - 0.24), 2.0, -0.10)
+                m.statue(at, 2.4)
+                m.turned(STONE, at.sub(v(0.0, 1.9, 0.0)), [(0.17, 0.0), (0.15, 1.5), (0.27, 1.9)], 8u32, false, 0.0)
+                m.turned(STONE, at.add(v(0.0, 2.7, 0.0)), [(0.20, 0.0), (0.27, 0.15), (0.24, 0.5), (0.03, 1.1)], 6u32, true, 0.0)
+            }
+        }
+    }
+    let f = Face { o: hall(-3.0, 0.0, 0.0), along: math.Vec3.Z, out }
+    let wide = w + 2.9
+    let foot = spring + 1.4
+    let top = spring + rise + 6.4
+    for s in [-1.0f32, 1.0] {
+        m.rope(STONE, [f.at(c + s * wide, foot, 0.1), f.at(c, top, 0.1)], f.out, 0.24, 0.3, 6u32)
+        for i in 1u32..7u32 {
+            let t = i.to_f32() / 7.0
+            m.box_at(STONE, f.at(c + s * wide * (1.0 - t), foot + (top - foot) * t + 0.35, 0.1), v(0.14, 0.22, 0.14), 0.0)
+        }
+    }
+    m.statue(f.at(c, top, 0.1), 1.7)
+    m.rope(STONE, ring_line(f, c, spring + rise + 3.4, 1.0, 0.0, 20u32), f.out, 0.13, 0.13, 6u32)
+    // The doors stand open.
+    for s in [-1.0f32, 1.0] {
+        m.slab(TIMBER, hall(0.4 + w * 0.5, spring * 0.5, c + s * (w + 0.12)), v(w * 0.5, spring * 0.5, 0.09), 0.0)
+        for y in [1.0f32, spring * 0.5, spring - 0.8] {
+            m.box_at(IRON, hall(0.4 + w * 0.5, y, c + s * (w + 0.0)), v(w * 0.46, 0.06, 0.04), 0.0)
+        }
+    }
+    let side = (wide - w) * 0.5
+    for s in [-1.0f32, 1.0] {
+        let z0 = c + s * w
+        let z1 = if s < 0.0 { x0 } else { x1 }
+        m.solid(hall(-1.4, 9.0, (z0 + z1) * 0.5), v(1.4, 10.0, std.f32.max(std.f32.abs(z1 - z0) * 0.5, side * 0.2)), 0.0)
+    }
+}
+/// A storey of a tower with two tall openings on each side.
+fn Mason.storey(mut m: Mason, c: math.Vec3, half: f32, y0: f32, y1: f32, open: bool) {
+    for i in 0u32..4u32 {
+        let a = i.to_f32() * std.f32.PI * 0.5
+        let out = v(std.f32.round(std.f32.cos(a)), 0.0, std.f32.round(std.f32.sin(a)))
+        let along = v(-out.z, 0.0, out.x)
+        let f = Face { o: c.add(out.scale(half)).sub(along.scale(half)), along, out }
+        for k in 0u32..2u32 {
+            let x = half * k.to_f32()
+            let w = half * 0.30
+            let g = Gap { c: x + half * 0.5, w, sill: y0 + 1.1, spring: y1 - w * 1.9 - 1.3, rise: w * 1.6 }
+            m.pierced(STONE, f, x, x + half, y0, y1, g, 0.9)
+            m.rope(STONE, outline(f, g, 0.12, 0.47, true), f.out, 0.16, 0.14, 6u32)
+            m.rope(STONE, [f.at(g.c, g.sill, 0.1), f.at(g.c, g.spring + g.rise * 0.5, 0.1)], f.out, 0.11, 0.16, 6u32)
+            let n = ((g.spring - g.sill) / 0.8).to_u32()
+            for j in 0u32..n {
+                // Louvres, which let the bells out and keep the rain from coming in.
+                let y = g.sill + 0.5 + 0.8 * j.to_f32()
+                if open {
+                    m.quad(TIMBER, f.at(g.c - w, y - 0.25, 0.25), f.at(g.c + w, y - 0.25, 0.25), f.at(g.c + w, y + 0.3, -0.25), f.at(g.c - w, y + 0.3, -0.25))
+                }
+            }
+            if !open {
+                m.quad(IRON, f.at(g.c - w, g.sill, -0.3), f.at(g.c + w, g.sill, -0.3), f.at(g.c + w, g.spring + g.rise * 0.8, -0.3), f.at(g.c - w, g.spring + g.rise * 0.8, -0.3))
+            }
+        }
+        m.beam(STONE, f.at(-0.3, y1, 0.3), f.at(half * 2.0 + 0.3, y1, 0.3), out, 0.5, 0.25)
+    }
+}
+fn Mason.front(mut m: Mason) {
+    let out = v(-1.0, 0.0, 0.0)
+    m.portal(0.0, -6.0, 6.0, 2.3, 7.2, 4.0)
+    m.portal(-11.4, -17.2, -6.0, 1.7, 5.8, 3.2)
+    m.portal(11.4, 6.0, 17.2, 1.7, 5.8, 3.2)
+    let f = Face { o: hall(-0.6, 0.0, 0.0), along: math.Vec3.Z, out }
+    // The gallery of kings.
+    m.panel(STONE, f, -17.2, 17.2, HALF, HALF + 5.4, 1.2)
+    m.beam(STONE, f.at(-17.3, HALF, 1.4), f.at(17.3, HALF, 1.4), out, 1.1, 0.22)
+    m.beam(STONE, f.at(-17.3, HALF + 4.9, 1.2), f.at(17.3, HALF + 4.9, 1.2), out, 0.8, 0.22)
+    for i in 0u32..24u32 {
+        let x = -16.1 + 1.4 * i.to_f32()
+        if std.f32.abs(std.f32.abs(x) - 6.0) < 0.9 {
+            continue
+        }
+        m.statue(f.at(x, HALF + 0.25, 1.25), 3.1)
+        m.rope(STONE, outline(f, Gap { c: x, w: 0.62, sill: HALF + 0.2, spring: HALF + 3.6, rise: 0.85 }, 0.0, 1.75, true), out, 0.08, 0.10, 6u32)
+    }
+    // The western rose.
+    m.panel(STONE, f, -7.6, -6.4, HALF + 5.4, 39.4, 1.2)
+    m.panel(STONE, f, 6.4, 7.6, HALF + 5.4, 39.4, 1.2)
+    m.rose(f, 0.0, 33.0, 5.9, 6.4, 1.2)
+    m.panel(STONE, f, -7.6, 7.6, 39.4, EAVES + 1.0, 1.2)
+    m.panel(STONE, f, -7.6, 7.6, HALF + 5.4, 26.6, 1.2)
+    m.rope(STONE, outline(f, Gap { c: 0.0, w: 6.2, sill: 27.0, spring: 33.0, rise: 7.6 }, 0.0, 0.7, true), out, 0.3, 0.3, 8u32)
+    for i in 0u32..8u32 {
+        let x = -5.6 + 1.6 * i.to_f32()
+        m.rope(STONE, outline(f, Gap { c: x, w: 0.7, sill: EAVES + 1.0, spring: EAVES + 5.2, rise: 1.1 }, 0.0, 0.3, true), out, 0.13, 0.2, 6u32)
+    }
+    m.beam(STONE, f.at(-7.0, EAVES + 1.0, 0.4), f.at(7.0, EAVES + 1.0, 0.4), out, 0.7, 0.25)
+    m.railing(f.at(-7.0, EAVES + 6.8, 0.3), f.at(7.0, EAVES + 6.8, 0.3), 1.1, out)
+    m.beam(STONE, f.at(-7.0, EAVES + 6.6, 0.3), f.at(7.0, EAVES + 6.6, 0.3), out, 0.5, 0.25)
+    for z in [0.0f32, -5.0] {
+        m.tri(STONE, hall(4.0 + z, EAVES, -8.1), hall(4.0 + z, EAVES, 8.1), hall(4.0 + z, RIDGE, 0.0))
+    }
+    // The bay between the towers.
+    m.vault([hall(0.0, SPRING, -NAVE), hall(10.0, SPRING, -NAVE), hall(10.0, SPRING, NAVE), hall(0.0, SPRING, NAVE)], 12.3, 0.20, false)
+    for s in [-1.0f32, 1.0] {
+        let w = Face { o: hall(0.0, 0.0, s * NAVE), along: math.Vec3.X, out: v(0.0, 0.0, s) }
+        m.pierced(STONE, w, 0.0, 10.0, 0.0, EAVES, Gap { c: 5.0, w: 2.6, sill: 0.0, spring: 11.5, rise: 5.0 }, 1.4)
+        m.solid(hall(0.9, 9.0, s * NAVE), v(1.5, 10.0, 0.7), 0.0)
+        m.solid(hall(8.6, 9.0, s * NAVE), v(1.0, 10.0, 0.7), 0.0)
+        m.vault([hall(0.0, 12.5, s * NAVE), hall(10.0, 12.5, s * NAVE), hall(10.0, 12.5, s * 16.0), hall(0.0, 12.5, s * 16.0)], 6.5, 0.18, false)
+        let side = Face { o: hall(0.0, 0.0, s * 16.6), along: math.Vec3.X, out: v(0.0, 0.0, s) }
+        let g = Gap { c: 5.0, w: 1.7, sill: 4.0, spring: 11.5, rise: 3.2 }
+        m.pierced(STONE, side, -1.0, 10.6, -0.9, HALF + 5.4, g, 1.2)
+        m.glazed(side, g, 2u32, 0.13)
+        m.solid(hall(4.8, 9.0, s * 16.6), v(5.8, 10.0, 0.6), 0.0)
+        // Where the tower is wider than the aisle behind it.
+        m.box_at(STONE, hall(10.3, 12.0, s * 15.7), v(0.5, 15.0, 1.5), 0.0)
+        // The tower itself. They differ in height, as at Amiens.
+        let c = hall(5.0, 0.0, s * 11.8)
+        let tall: f32 = if s < 0.0 { 66.0 } else { 62.5 }
+        m.storey(c, 5.0, HALF + 5.4, EAVES + 1.0, false)
+        m.storey(c, 4.8, EAVES + 1.0, tall, true)
+        m.quad(SLATE, c.add(v(-4.8, tall - 0.5, -4.8)), c.add(v(4.8, tall - 0.5, -4.8)), c.add(v(4.8, tall - 0.5, 4.8)), c.add(v(-4.8, tall - 0.5, 4.8)))
+        m.turned(GILT, c.add(v(0.0, EAVES + 7.0, 0.0)), [(1.5, 0.0), (1.35, 0.25), (1.0, 0.9), (0.85, 1.9), (0.6, 2.2), (0.05, 2.3)], 20u32, false, 0.0)
+        for (dx, dz) in [(-1.0f32, -1.0f32), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+            let p = c.add(v(dx * 5.0, 0.0, dz * 5.0))
+            m.box_at(STONE, p.add(v(0.0, 12.0, 0.0)), v(1.15, 13.0, 1.15), 0.0)
+            m.box_at(STONE, p.add(v(0.0, 34.5, 0.0)), v(0.95, 10.0, 0.95), 0.0)
+            m.box_at(STONE, p.add(v(0.0, (44.0 + tall) * 0.5, 0.0)), v(0.72, (tall - 44.0) * 0.5 + 0.3, 0.72), 0.0)
+            m.pinnacle(p.add(v(0.0, tall, 0.0)), 0.66, 2.4, 6.0)
+            m.solid(p.add(v(0.0, 9.0, 0.0)), v(1.15, 10.0, 1.15), 0.0)
+        }
+        for i in 0u32..4u32 {
+            let a = i.to_f32() * std.f32.PI * 0.5
+            let o = v(std.f32.round(std.f32.cos(a)), 0.0, std.f32.round(std.f32.sin(a)))
+            let l = v(-o.z, 0.0, o.x)
+            m.railing(c.add(o.scale(5.0)).sub(l.scale(4.4)).add(v(0.0, tall, 0.0)), c.add(o.scale(5.0)).add(l.scale(4.4)).add(v(0.0, tall, 0.0)), 1.5, o)
+        }
+        // Buttresses run down the front between the portals.
+        for z in [6.2f32, 17.2] {
+            m.slab(STONE, hall(-2.9, 9.6, s * z), v(1.2, 10.5, 0.85), 0.0)
+            m.box_at(STONE, hall(-1.5, 31.0, s * z), v(1.2, 11.5, 0.75), 0.0)
+            m.pinnacle(hall(-3.0, 20.0, s * z), 0.7, 2.2, 5.0)
+            m.pinnacle(hall(-1.5, 42.5, s * z), 0.7, 2.2, 5.0)
+        }
+    }
+}
+
+/// A candle with its flame. Its light is not its own: see `Glow`.
+fn Mason.candle(mut m: Mason, at: math.Vec3, tall: f32) {
+    m.turned(PLASTER, at, [(0.022, 0.0), (0.022, tall), (0.001, tall + 0.004)], 6u32, false, 0.0)
+    m.turned(FLAME, at.add(v(0.0, tall + 0.01, 0.0)), [(0.002, 0.0), (0.016, 0.022), (0.011, 0.05), (0.001, 0.085)], 6u32, false, 0.0)
+}
+/// A light that hangs, stands, or is carried, which burns from dusk to dawn.
+@derive(Copy)
+pub struct Glow { at: math.Vec3, color: [f32; 3], inside: bool, always: bool = false }
+
+fn Mason.furnish(mut m: Mason, mut glows: Vec<Glow>) {
+    // The floor, and steps up to it all along the front.
+    m.quad(PAVING, hall(-3.2, 0.0, -18.2), hall(11.0, 0.0, -18.2), hall(11.0, 0.0, 18.2), hall(-3.2, 0.0, 18.2))
+    m.quad(PAVING, hall(11.0, 0.0, -14.7), hall(CHEVET, 0.0, -14.7), hall(CHEVET, 0.0, 14.7), hall(11.0, 0.0, 14.7))
+    for s in [-1.0f32, 1.0] {
+        m.quad(PAVING, hall(CROSS, 0.0, s * 14.7), hall(CHOIR, 0.0, s * 14.7), hall(CHOIR, 0.0, s * WARD), hall(CROSS, 0.0, s * WARD))
+    }
+    m.solid(hall(3.75, -0.5, 0.0), v(7.25, 0.5, 18.2), 0.0)
+    m.solid(hall(50.0, -0.5, 0.0), v(40.5, 0.5, 15.2), 0.0)
+    m.solid(hall(CROSS + BAY, -0.5, 0.0), v(8.0, 0.5, WARD + 0.7), 0.0)
+    for i in 0u32..5u32 {
+        let a = -std.f32.PI * 0.5 + i.to_f32() / 5.0 * std.f32.PI
+        let b = a + std.f32.PI / 5.0
+        let c = hall(CHEVET, 0.0, 0.0)
+        let d = v(std.f32.cos(a), 0.0, std.f32.sin(a))
+        let e = v(std.f32.cos(b), 0.0, std.f32.sin(b))
+        m.tri(PAVING, c, c.add(d.scale(14.7)), c.add(e.scale(14.7)))
+        let o = d.add(e).normalize_or_zero()
+        m.solid(c.add(o.scale(7.2)).sub(v(0.0, 0.5, 0.0)), v(7.3, 0.5, 4.7), std.f32.atan2(-o.z, o.x))
+    }
+    for i in 0u32..3u32 {
+        let t = i.to_f32() + 1.0
+        m.slab(PAVING, v(DOORS.x - 3.3, 0.36 - 0.09 * t - 0.09, 0.0), v(0.9 + 0.42 * t, 0.45 - 0.09 * t, 18.6), 0.0)
+    }
+    // Benches.
+    for i in 0u32..17u32 {
+        let u = 29.0 + 1.3 * i.to_f32()
+        for s in [-1.0f32, 1.0] {
+            m.box_at(TIMBER, hall(u, 0.44, s * 3.6), v(0.19, 0.03, 2.1), 0.0)
+            m.box_at(TIMBER, hall(u - 0.21, 0.68, s * 3.6), v(0.025, 0.20, 2.1), 0.0)
+            for z in [1.5f32, 5.7] {
+                m.box_at(TIMBER, hall(u - 0.03, 0.47, s * z), v(0.24, 0.47, 0.04), 0.0)
+            }
+            m.solid(hall(u, 0.23, s * 3.6), v(0.22, 0.23, 2.1), 0.0)
+        }
+    }
+    // The choir: a step, stalls, and the altar.
+    m.slab(PAVING, hall(CHOIR + 13.5, 0.09, 0.0), v(8.6, 0.09, 5.2), 0.0)
+    m.slab(PAVING, hall(CHOIR + 17.5, 0.24, 0.0), v(3.4, 0.10, 3.6), 0.0)
+    for s in [-1.0f32, 1.0] {
+        for k in 0u32..7u32 {
+            let u = CHOIR + 2.2 + 1.5 * k.to_f32()
+            m.box_at(TIMBER, hall(u, 1.5, s * 5.85), v(0.72, 1.5, 0.06), 0.0)
+            m.box_at(TIMBER, hall(u + 0.74, 1.0, s * 5.45), v(0.05, 1.0, 0.45), 0.0)
+            m.box_at(TIMBER, hall(u, 0.5, s * 5.5), v(0.7, 0.05, 0.35), 0.0)
+            m.rope(TIMBER, outline(Face { o: hall(u, 0.0, s * 5.7), along: math.Vec3.X, out: v(0.0, 0.0, -s) }, Gap { c: 0.0, w: 0.6, sill: 1.1, spring: 2.5, rise: 0.8 }, 0.0, 0.0, true), v(0.0, 0.0, -s), 0.05, 0.06, 6u32)
+            m.box_at(TIMBER, hall(u, 3.4, s * 5.5), v(0.75, 0.08, 0.45), 0.0)
+        }
+        m.solid(hall(CHOIR + 6.7, 1.5, s * 5.6), v(5.3, 1.5, 0.45), 0.0)
+    }
+    let altar = hall(CHOIR + 18.0, 0.34, 0.0)
+    m.slab(STONE, altar.add(v(0.0, 0.5, 0.0)), v(0.55, 0.5, 1.5), 0.0)
+    m.box_at(PLASTER, altar.add(v(0.0, 1.03, 0.0)), v(0.62, 0.03, 1.6), 0.0)
+    m.beam(GILT, altar.add(v(0.3, 1.06, 0.0)), altar.add(v(0.3, 2.3, 0.0)), math.Vec3.Z, 0.04, 0.03)
+    m.beam(GILT, altar.add(v(0.3, 1.9, -0.34)), altar.add(v(0.3, 1.9, 0.34)), math.Vec3.X, 0.03, 0.04)
+    for i in 0u32..6u32 {
+        let z = -1.25 + 0.5 * i.to_f32()
+        m.turned(GILT, altar.add(v(0.25, 1.06, z)), [(0.09, 0.0), (0.03, 0.05), (0.025, 0.3), (0.06, 0.34), (0.001, 0.35)], 8u32, false, 0.0)
+        m.candle(altar.add(v(0.25, 1.40, z)), 0.32)
+    }
+    glows.push(Glow { at: altar.add(v(-0.5, 2.4, 0.0)), color: [5.0, 2.7, 1.05], inside: true, always: true })
+    // Rings of candles on long chains.
+    for u in [17.3f32, 31.9, 46.5, CROSS + BAY, CHOIR + 7.0] {
+        let c = hall(u, if u < CROSS { 7.0 } else { 8.5 }, 0.0)
+        let f = Face { o: c, along: math.Vec3.X, out: v(0.0, 1.0, 0.0) }
+        let ring: Vec<math.Vec3> = []
+        for i in 0u32..25u32 {
+            let a = i.to_f32() / 24.0 * std.f32.TAU
+            ring.push(c.add(v(std.f32.cos(a) * 1.7, 0.0, std.f32.sin(a) * 1.7)))
+        }
+        m.rope(IRON, ring, f.out, 0.05, 0.10, 6u32)
+        for i in 0u32..16u32 {
+            let a = i.to_f32() / 16.0 * std.f32.TAU
+            let p = c.add(v(std.f32.cos(a) * 1.7, 0.10, std.f32.sin(a) * 1.7))
+            m.candle(p, 0.24)
+            if i % 4u32 == 0u32 {
+                m.rope(IRON, [p, c.add(v(0.0, 2.4, 0.0))], math.Vec3.Y, 0.015, 0.015, 4u32)
+            }
+        }
+        m.rope(IRON, [c.add(v(0.0, 2.4, 0.0)), hall(u, 41.6, 0.0)], math.Vec3.X, 0.02, 0.02, 4u32)
+        glows.push(Glow { at: c.add(v(0.0, -0.35, 0.0)), color: [13.0, 7.0, 2.7], inside: true })
+    }
+    // Small candles that visitors light, which burn all day.
+    for (u, s) in [(25.0f32, 1.0f32), (47.0, -1.0), (76.0, 1.0)] {
+        let c = hall(u, 0.0, s * 13.2)
+        for k in 0u32..3u32 {
+            let y = 0.75 + 0.16 * k.to_f32()
+            let z = s * 0.20 * k.to_f32()
+            m.box_at(IRON, c.add(v(0.0, y, z)), v(0.7, 0.012, 0.07), 0.0)
+            for i in 0u32..9u32 {
+                if m.any() < 0.75 {
+                    let tall = m.between(0.05, 0.14)
+                    m.candle(c.add(v(-0.6 + 0.15 * i.to_f32(), y + 0.01, z)), tall)
+                }
+            }
+        }
+        for x in [-0.68f32, 0.68] {
+            m.box_at(IRON, c.add(v(x, 0.5, s * 0.2)), v(0.02, 0.5, 0.02), 0.0)
+        }
+        m.solid(c.add(v(0.0, 0.5, s * 0.2)), v(0.75, 0.5, 0.3), 0.0)
+        glows.push(Glow { at: c.add(v(0.0, 1.45, -s * 0.25)), color: [2.6, 1.25, 0.42], inside: true, always: true })
+    }
+    // A pulpit at one of the pillars.
+    let p = hall(46.5, 0.0, NAVE - 1.9)
+    m.turned(TIMBER, p, [(0.28, 0.0), (0.24, 1.3), (0.85, 1.9), (0.85, 3.0), (0.92, 3.02), (0.92, 3.1), (0.80, 3.1)], 8u32, true, 0.0)
+    m.turned(TIMBER, p.add(v(0.0, 5.0, 0.0)), [(1.1, 0.0), (1.1, 0.2), (0.3, 0.9), (0.05, 2.2)], 8u32, true, 0.0)
+    m.solid(p.add(v(0.0, 1.5, 0.0)), v(0.4, 1.5, 0.4), 0.0)
+}
+
+fn Mason.cathedral(mut m: Mason, mut glows: Vec<Glow>) {
+    m.nave()
+    m.transept()
+    m.chevet()
+    m.front()
+    m.furnish(mut glows)
+}

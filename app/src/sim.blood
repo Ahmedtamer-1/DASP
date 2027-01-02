@@ -53,6 +53,11 @@ pub fn Rig.walk(mut r: Rig, dt: f32, speed: f32, look: math.Vec3) -> Pose {
 /// The course.
 pub struct Game { pub it: dasp_play.Game, pub out: Vec<f32>, pose: Vec<f32> }
 pub fn Game.new() -> Option<Game> {
+    let .Some(it) = dasp_play.new_grand() else { return .None }
+    .Some(Game { it, out: [], pose: Vec.filled(HEAD + 8u64 * RECORD, 0.0) })
+}
+/// The course alone, without the town, and seen to the north: room to measure how somebody walks.
+pub fn Game.plain() -> Option<Game> {
     let .Some(it) = dasp_play.new_game() else { return .None }
     .Some(Game { it, out: [], pose: Vec.filled(HEAD + 8u64 * RECORD, 0.0) })
 }

@@ -1,0 +1,427 @@
+/// Shapes that buildings are made of: walls with pointed openings, mouldings, vaults, turned pillars. Everything of one
+/// stuff goes into one heap, which becomes one mesh.
+namespace dasp_play
+
+/// What a surface is made of. The same numbers as in world.glsl.
+pub const STONE: u64 = 1u64
+pub const PAVING: u64 = 2u64
+pub const LAND: u64 = 3u64
+pub const GLASS: u64 = 4u64
+pub const SLATE: u64 = 5u64
+pub const TIMBER: u64 = 6u64
+pub const WATER: u64 = 7u64
+pub const LEAF: u64 = 8u64
+pub const TUFT: u64 = 9u64
+pub const PLASTER: u64 = 10u64
+pub const TILE: u64 = 11u64
+pub const BARK: u64 = 12u64
+pub const IRON: u64 = 13u64
+pub const GILT: u64 = 14u64
+pub const WINDOW: u64 = 15u64
+pub const LAMP: u64 = 16u64
+pub const FLAME: u64 = 17u64
+pub const CLOAK: u64 = 18u64
+pub const WING: u64 = 19u64
+pub const SPARK: u64 = 20u64
+const HEAPS: u64 = 19u64
+
+struct Heap { vertices: Vec<dasp.Vertex>, indices: Vec<u32> }
+/// Something that is bumped into.
+@derive(Copy)
+struct Solid { at: math.Vec3, half: math.Vec3, yaw: f32 = 0.0, round: bool = false }
+struct Mason { heaps: Vec<Heap>, solids: Vec<Solid>, luck: u32 = 2463534242u32 }
+
+/// A wall seen from the front: where it starts, which way it runs, and which way it faces.
+@derive(Copy)
+struct Face { o: math.Vec3, along: math.Vec3, out: math.Vec3 }
+/// A pointed opening: its middle, half its width, and the heights of the sill, of where the arch begins, and of the arch.
+@derive(Copy)
+struct Gap { c: f32, w: f32, sill: f32, spring: f32, rise: f32 }
+
+fn Mason.new() -> Mason {
+    let heaps: Vec<Heap> = []
+    for _ in 0u64..HEAPS {
+        heaps.push(Heap { vertices: [], indices: [] })
+    }
+    Mason { heaps: move heaps, solids: [] }
+}
+@overflow(wrap)
+fn Mason.any(mut m: Mason) -> f32 {
+    m.luck ^= m.luck << 13u32
+    m.luck ^= m.luck >> 17u32
+    m.luck ^= m.luck << 5u32
+    (m.luck >> 8u32).to_f32() / 16777216.0
+}
+fn Mason.between(mut m: Mason, a: f32, b: f32) -> f32 { a + (b - a) * m.any() }
+fn Face.at(f: Face, x: f32, y: f32, z: f32) -> math.Vec3 { f.o.add(f.along.scale(x)).add(f.out.scale(z)).add(v(0.0, y, 0.0)) }
+
+fn Mason.point(mut m: Mason, kind: u64, pos: math.Vec3, normal: math.Vec3, x: f32, y: f32) -> u32 {
+    let n = m.heaps[kind].vertices.len().to_u32()
+    m.heaps[kind].vertices.push(dasp.Vertex { pos, normal, uv: math.Vec2.new(x, y) })
+    n
+}
+fn Mason.corner(mut m: Mason, kind: u64, a: u32, b: u32, c: u32) {
+    m.heaps[kind].indices.push(a)
+    m.heaps[kind].indices.push(b)
+    m.heaps[kind].indices.push(c)
+}
+/// A flat piece with four corners in turn.
+fn Mason.quad(mut m: Mason, kind: u64, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) {
+    let n = c.sub(a).cross(d.sub(b)).normalize_or_zero()
+    let i = m.point(kind, a, n, 0.0, 0.0)
+    let _ = m.point(kind, b, n, 1.0, 0.0)
+    let _ = m.point(kind, c, n, 1.0, 1.0)
+    let _ = m.point(kind, d, n, 0.0, 1.0)
+    m.corner(kind, i, i + 1u32, i + 2u32)
+    m.corner(kind, i, i + 2u32, i + 3u32)
+}
+/// The same with a number of its own, which its lights go on and off by.
+fn Mason.pane(mut m: Mason, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) {
+    let id = std.f32.floor(m.any() * 997.0)
+    let n = c.sub(a).cross(d.sub(b)).normalize_or_zero()
+    let i = m.point(WINDOW, a, n, id, 0.0)
+    let _ = m.point(WINDOW, b, n, id + 0.99, 0.0)
+    let _ = m.point(WINDOW, c, n, id + 0.99, 1.0)
+    let _ = m.point(WINDOW, d, n, id, 1.0)
+    m.corner(WINDOW, i, i + 1u32, i + 2u32)
+    m.corner(WINDOW, i, i + 2u32, i + 3u32)
+}
+fn Mason.tri(mut m: Mason, kind: u64, a: math.Vec3, b: math.Vec3, c: math.Vec3) {
+    let n = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    let i = m.point(kind, a, n, 0.0, 0.0)
+    let _ = m.point(kind, b, n, 1.0, 0.0)
+    let _ = m.point(kind, c, n, 0.5, 1.0)
+    m.corner(kind, i, i + 1u32, i + 2u32)
+}
+/// A beam from `a` to `b`, `w` and `h` being half its sides.
+fn Mason.beam(mut m: Mason, kind: u64, a: math.Vec3, b: math.Vec3, side: math.Vec3, w: f32, h: f32) {
+    let t = b.sub(a).normalize_or_zero()
+    let s = side.sub(t.scale(side.dot(t))).normalize_or_zero()
+    let u = s.cross(t)
+    let p = [s.scale(w).add(u.scale(h)), s.scale(-w).add(u.scale(h)), s.scale(-w).add(u.scale(-h)), s.scale(w).add(u.scale(-h))]
+    for i in 0u64..4u64 {
+        let q = p[(i + 1u64) % 4u64]
+        m.quad(kind, a.add(p[i]), b.add(p[i]), b.add(q), a.add(q))
+    }
+    m.quad(kind, a.add(p[0]), a.add(p[1]), a.add(p[2]), a.add(p[3]))
+    m.quad(kind, b.add(p[0]), b.add(p[1]), b.add(p[2]), b.add(p[3]))
+}
+fn Mason.box_at(mut m: Mason, kind: u64, at: math.Vec3, half: math.Vec3, yaw: f32) {
+    let x = v(std.f32.cos(yaw), 0.0, -std.f32.sin(yaw))
+    m.beam(kind, at.sub(v(0.0, half.y, 0.0)), at.add(v(0.0, half.y, 0.0)), x, half.x, half.z)
+}
+fn Mason.solid(mut m: Mason, at: math.Vec3, half: math.Vec3, yaw: f32) { m.solids.push(Solid { at, half, yaw }) }
+/// A box that is bumped into, too.
+fn Mason.slab(mut m: Mason, kind: u64, at: math.Vec3, half: math.Vec3, yaw: f32) {
+    m.box_at(kind, at, half, yaw)
+    m.solid(at, half, yaw)
+}
+/// Something turned: rings of a radius at a height. With `flat` its sides stay flat.
+fn Mason.turned(mut m: Mason, kind: u64, at: math.Vec3, rings: Vec<(f32, f32)>, sides: u32, flat: bool, phase: f32) {
+    for k in 1u64..rings.len() {
+        let (r0, y0) = rings[k - 1u64]
+        let (r1, y1) = rings[k]
+        let lean = std.f32.atan2(r0 - r1, std.f32.max(y1 - y0, 1e-4))
+        let up = std.f32.sin(lean)
+        let wide = std.f32.cos(lean)
+        let first = 0u32
+        for i in 0u32..(sides + 1u32) {
+            let a = phase + i.to_f32() / sides.to_f32() * std.f32.TAU
+            let d = v(std.f32.cos(a), 0.0, std.f32.sin(a))
+            if flat {
+                if i < sides {
+                    let b = phase + (i + 1u32).to_f32() / sides.to_f32() * std.f32.TAU
+                    let e = v(std.f32.cos(b), 0.0, std.f32.sin(b))
+                    m.quad(kind, at.add(d.scale(r0)).add(v(0.0, y0, 0.0)), at.add(e.scale(r0)).add(v(0.0, y0, 0.0)), at.add(e.scale(r1)).add(v(0.0, y1, 0.0)), at.add(d.scale(r1)).add(v(0.0, y1, 0.0)))
+                }
+                continue
+            }
+            let n = d.scale(wide).add(v(0.0, up, 0.0))
+            let u = i.to_f32() / sides.to_f32()
+            let p = m.point(kind, at.add(d.scale(r0)).add(v(0.0, y0, 0.0)), n, u, y0)
+            let _ = m.point(kind, at.add(d.scale(r1)).add(v(0.0, y1, 0.0)), n, u, y1)
+            if i == 0u32 {
+                first = p
+            } else {
+                let q = first + (i - 1u32) * 2u32
+                m.corner(kind, q, q + 2u32, q + 3u32)
+                m.corner(kind, q, q + 3u32, q + 1u32)
+            }
+        }
+    }
+}
+/// A moulding along a line. `out` is where its front is, `w` half its width and `d` half its depth.
+fn Mason.rope(mut m: Mason, kind: u64, line: Vec<math.Vec3>, out: math.Vec3, w: f32, d: f32, sides: u32) {
+    let last = line.len() - 1u64
+    let first = 0u32
+    for k in 0u64..line.len() {
+        let t = line[if k < last { k + 1u64 } else { last }].sub(line[if k > 0u64 { k - 1u64 } else { 0u64 }]).normalize_or_zero()
+        let s = t.cross(out).normalize_or_zero()
+        let f = s.cross(t)
+        for i in 0u32..(sides + 1u32) {
+            let a = (i.to_f32() + 0.5) / sides.to_f32() * std.f32.TAU
+            let x = std.f32.cos(a)
+            let y = std.f32.sin(a)
+            let p = m.point(kind, line[k].add(s.scale(x * w)).add(f.scale(y * d)), s.scale(x * d).add(f.scale(y * w)).normalize_or_zero(), 0.0, 0.0)
+            if k == 0u64 && i == 0u32 {
+                first = p
+            }
+        }
+    }
+    let wide = sides + 1u32
+    for k in 0u32..last.to_u32() {
+        for i in 0u32..sides {
+            let a = first + k * wide + i
+            m.corner(kind, a, a + 1u32, a + wide + 1u32)
+            m.corner(kind, a, a + wide + 1u32, a + wide)
+        }
+    }
+}
+/// Half of a pointed arch is part of a circle around a point on the line it springs from: how far along and how high,
+/// from one foot to the other.
+fn pointed(w: f32, rise: f32, n: u64) -> Vec<(f32, f32)> {
+    let r = (w * w + rise * rise) / (2.0 * w)
+    let most = std.f32.atan2(rise, r - w)
+    let out: Vec<(f32, f32)> = []
+    for i in 0u64..(n + 1u64) {
+        let a = most * i.to_f32() / n.to_f32()
+        out.push((r - w - r * std.f32.cos(a), r * std.f32.sin(a)))
+    }
+    for i in 0u64..n {
+        let (x, y) = out[n - 1u64 - i]
+        out.push((-x, y))
+    }
+    out
+}
+test "a pointed arch starts at its feet and meets in the middle" {
+    let a = pointed(2.0, 3.0, 8u64)
+    assert a.len() == 17u64
+    let (x, y) = a[0]
+    assert std.f32.abs(x + 2.0) < 1e-4 && std.f32.abs(y) < 1e-4
+    let (top, high) = a[8]
+    assert std.f32.abs(top) < 1e-4 && std.f32.abs(high - 3.0) < 1e-4
+}
+/// A flat wall, both sides of it.
+fn Mason.panel(mut m: Mason, kind: u64, f: Face, x0: f32, x1: f32, y0: f32, y1: f32, thick: f32) {
+    for z in [thick * 0.5, -thick * 0.5] {
+        m.quad(kind, f.at(x0, y0, z), f.at(x1, y0, z), f.at(x1, y1, z), f.at(x0, y1, z))
+    }
+}
+/// A wall with a pointed opening in it.
+fn Mason.pierced(mut m: Mason, kind: u64, f: Face, x0: f32, x1: f32, y0: f32, y1: f32, g: Gap, thick: f32) {
+    m.panel(kind, f, x0, g.c - g.w, y0, y1, thick)
+    m.panel(kind, f, g.c + g.w, x1, y0, y1, thick)
+    let h = thick * 0.5
+    if g.sill > y0 + 0.01 {
+        m.panel(kind, f, g.c - g.w, g.c + g.w, y0, g.sill, thick)
+        m.quad(kind, f.at(g.c - g.w, g.sill, h), f.at(g.c + g.w, g.sill, h), f.at(g.c + g.w, g.sill, -h), f.at(g.c - g.w, g.sill, -h))
+    }
+    for x in [g.c - g.w, g.c + g.w] {
+        m.quad(kind, f.at(x, g.sill, h), f.at(x, g.spring, h), f.at(x, g.spring, -h), f.at(x, g.sill, -h))
+    }
+    let a = pointed(g.w, g.rise, 8u64)
+    for i in 1u64..a.len() {
+        let (xa, ya) = a[i - 1u64]
+        let (xb, yb) = a[i]
+        m.quad(kind, f.at(g.c + xa, g.spring + ya, h), f.at(g.c + xb, g.spring + yb, h), f.at(g.c + xb, g.spring + yb, -h), f.at(g.c + xa, g.spring + ya, -h))
+        for z in [h, -h] {
+            m.quad(kind, f.at(g.c + xa, g.spring + ya, z), f.at(g.c + xb, g.spring + yb, z), f.at(g.c + xb, y1, z), f.at(g.c + xa, y1, z))
+        }
+    }
+}
+/// The line of an opening, for a moulding around it.
+fn outline(f: Face, g: Gap, more: f32, z: f32, legs: bool) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    if legs {
+        out.push(f.at(g.c - g.w - more, g.sill, z))
+    }
+    for (x, y) in pointed(g.w + more, g.rise + more * 1.4, 8u64) {
+        out.push(f.at(g.c + x, g.spring + y, z))
+    }
+    if legs {
+        out.push(f.at(g.c + g.w + more, g.sill, z))
+    }
+    out
+}
+fn ring_line(f: Face, x: f32, y: f32, r: f32, z: f32, n: u32) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for i in 0u32..(n + 1u32) {
+        let a = i.to_f32() / n.to_f32() * std.f32.TAU
+        out.push(f.at(x + r * std.f32.sin(a), y + r * std.f32.cos(a), z))
+    }
+    out
+}
+/// Glass in an opening, held by stone bars: as many lights as asked for, smaller arches over them, and a ring on top.
+fn Mason.glazed(mut m: Mason, f: Face, g: Gap, lights: u32, bar: f32) {
+    let a = pointed(g.w, g.rise, 8u64)
+    m.quad(GLASS, f.at(g.c - g.w, g.sill, 0.0), f.at(g.c + g.w, g.sill, 0.0), f.at(g.c + g.w, g.spring, 0.0), f.at(g.c - g.w, g.spring, 0.0))
+    for i in 1u64..a.len() {
+        let (xa, ya) = a[i - 1u64]
+        let (xb, yb) = a[i]
+        m.quad(GLASS, f.at(g.c + xa, g.spring, 0.0), f.at(g.c + xb, g.spring, 0.0), f.at(g.c + xb, g.spring + yb, 0.0), f.at(g.c + xa, g.spring + ya, 0.0))
+    }
+    m.rope(STONE, outline(f, g, -bar * 0.4, 0.0, true), f.out, bar, bar * 1.6, 6u32)
+    if lights < 2u32 {
+        return
+    }
+    let w = g.w / lights.to_f32()
+    let low = g.spring - g.rise * 0.12
+    for i in 0u32..lights {
+        let c = g.c - g.w + w * (2.0 * i.to_f32() + 1.0)
+        m.rope(STONE, outline(f, Gap { c, w, sill: g.sill, spring: low, rise: w * 1.35 }, 0.0, 0.0, true), f.out, bar * 0.6, bar * 1.2, 4u32)
+    }
+    if lights == 4u32 {
+        for s in [-1.0f32, 1.0] {
+            m.rope(STONE, outline(f, Gap { c: g.c + s * g.w * 0.5, w: g.w * 0.5, sill: g.sill, spring: low, rise: g.w * 0.80 }, 0.0, 0.0, false), f.out, bar * 0.8, bar * 1.4, 6u32)
+            m.rope(STONE, ring_line(f, g.c + s * g.w * 0.5, low + g.w * 0.46, g.w * 0.15, 0.0, 12u32), f.out, bar * 0.5, bar, 4u32)
+        }
+    }
+    let r = g.w * (if lights == 4u32 { 0.30 } else { 0.34 })
+    let y = g.spring + g.rise * 0.48
+    m.rope(STONE, ring_line(f, g.c, y, r, 0.0, 20u32), f.out, bar * 0.8, bar * 1.4, 6u32)
+    for i in 0u32..6u32 {
+        let t = i.to_f32() / 6.0 * std.f32.TAU
+        m.rope(STONE, ring_line(f, g.c + std.f32.sin(t) * r * 0.60, y + std.f32.cos(t) * r * 0.60, r * 0.30, 0.0, 8u32), f.out, bar * 0.35, bar * 0.8, 4u32)
+    }
+}
+/// A round window in a square piece of wall that reaches `side` from its middle.
+fn Mason.rose(mut m: Mason, f: Face, x: f32, y: f32, r: f32, side: f32, thick: f32) {
+    let n = 48u32
+    let h = thick * 0.5
+    for i in 0u32..n {
+        let a = i.to_f32() / n.to_f32() * std.f32.TAU
+        let b = (i + 1u32).to_f32() / n.to_f32() * std.f32.TAU
+        let (sa, ca) = (std.f32.sin(a), std.f32.cos(a))
+        let (sb, cb) = (std.f32.sin(b), std.f32.cos(b))
+        let ka = side / std.f32.max(std.f32.abs(sa), std.f32.abs(ca))
+        let kb = side / std.f32.max(std.f32.abs(sb), std.f32.abs(cb))
+        for z in [h, -h] {
+            m.quad(STONE, f.at(x + sa * r, y + ca * r, z), f.at(x + sb * r, y + cb * r, z), f.at(x + sb * kb, y + cb * kb, z), f.at(x + sa * ka, y + ca * ka, z))
+        }
+        m.quad(STONE, f.at(x + sa * r, y + ca * r, h), f.at(x + sb * r, y + cb * r, h), f.at(x + sb * r, y + cb * r, -h), f.at(x + sa * r, y + ca * r, -h))
+        m.tri(GLASS, f.at(x, y, 0.0), f.at(x + sa * r, y + ca * r, 0.0), f.at(x + sb * r, y + cb * r, 0.0))
+    }
+    for (k, w) in [(1.0f32, 0.26f32), (0.64, 0.13), (0.24, 0.15)] {
+        m.rope(STONE, ring_line(f, x, y, r * k, 0.0, 48u32), f.out, w, w * 1.5, 6u32)
+    }
+    for i in 0u32..12u32 {
+        let a = i.to_f32() / 12.0 * std.f32.TAU
+        let (s, c) = (std.f32.sin(a), std.f32.cos(a))
+        m.rope(STONE, [f.at(x + s * r * 0.24, y + c * r * 0.24, 0.0), f.at(x + s * r, y + c * r, 0.0)], f.out, 0.11, 0.18, 6u32)
+        // A petal between two spokes, and a ring at its tip.
+        let t = a + std.f32.TAU / 24.0
+        let (q, e) = (std.f32.sin(t), std.f32.cos(t))
+        m.rope(STONE, ring_line(f, x + q * r * 0.82, y + e * r * 0.82, r * 0.150, 0.0, 14u32), f.out, 0.08, 0.14, 4u32)
+        m.rope(STONE, ring_line(f, x + q * r * 0.49, y + e * r * 0.49, r * 0.095, 0.0, 10u32), f.out, 0.06, 0.12, 4u32)
+    }
+}
+
+/// The height of a vault from its foot to its top, `0..1`, and how steep it is there. `t` goes from the middle to a side.
+const SWEEP: f32 = 1.625
+fn swell(t: f32) -> (f32, f32) {
+    let x = std.f32.abs(t) + SWEEP - 1.0
+    let y = std.f32.sqrt(std.f32.max(SWEEP * SWEEP - x * x, 0.0))
+    (y / 1.5, if t < 0.0 { x / std.f32.max(y, 0.12) / 1.5 } else { -x / std.f32.max(y, 0.12) / 1.5 })
+}
+/// Places across a vault where its points lie closer the steeper it is.
+fn swell_at(i: u64, n: u64) -> f32 {
+    let t = i.to_f32() / n.to_f32() * 2.0 - 1.0
+    let most = std.f32.atan2(1.5, SWEEP - 1.0)
+    let x = SWEEP * std.f32.cos(most * (1.0 - std.f32.abs(t))) - (SWEEP - 1.0)
+    if t < 0.0 { -x } else { x }
+}
+/// A ribbed vault in four cells over four corners in turn, which need not be a square. Its top is where two pointed
+/// tunnels cross: the higher of both. With `fan` it is half of one, with its boss between the first two corners.
+fn Mason.vault(mut m: Mason, p: [math.Vec3; 4], rise: f32, rib: f32, fan: bool) {
+    let n = 12u64
+    let from = if fan { n / 2u64 } else { 0u64 }
+    for j in from..n {
+        for i in 0u64..n {
+            let a = [swell_at(i, n), swell_at(i + 1u64, n)]
+            let b = [swell_at(j, n), swell_at(j + 1u64, n)]
+            let first = std.f32.abs(a[0] + a[1]) < std.f32.abs(b[0] + b[1])
+            let ids: [u32; 4] = [0u32; 4]
+            for k in 0u64..4u64 {
+                let x = a[if k == 1u64 || k == 2u64 { 1u64 } else { 0u64 }]
+                let y = b[if k >= 2u64 { 1u64 } else { 0u64 }]
+                let (ha, sa) = swell(x)
+                let (hb, sb) = swell(y)
+                let s = x * 0.5 + 0.5
+                let t = if fan { y } else { y * 0.5 + 0.5 }
+                let low = p[0].lerp(p[1], s)
+                let far = p[3].lerp(p[2], s)
+                let du = p[1].lerp(p[2], t).sub(p[0].lerp(p[3], t))
+                let dv = far.sub(low)
+                let slope = if first { du.normalize_or_zero().scale(sa * rise * 2.0 / std.f32.max(du.length(), 0.5)) } else { dv.normalize_or_zero().scale(sb * rise * (if fan { 1.0 } else { 2.0 }) / std.f32.max(dv.length(), 0.5)) }
+                ids[k] = m.point(STONE, low.lerp(far, t).add(v(0.0, std.f32.max(ha, hb) * rise, 0.0)), slope.sub(v(0.0, 1.0, 0.0)).normalize_or_zero(), 0.0, 0.0)
+            }
+            if i == j || fan && i < j {
+                m.corner(STONE, ids[0], ids[1], ids[2])
+                m.corner(STONE, ids[0], ids[2], ids[3])
+            } else {
+                m.corner(STONE, ids[0], ids[1], ids[3])
+                m.corner(STONE, ids[1], ids[2], ids[3])
+            }
+        }
+    }
+    let down = v(0.0, -1.0, 0.0)
+    let pairs: [(u64, u64); 4] = if fan { [(1u64, 2u64), (1u64, 2u64), (3u64, 2u64), (3u64, 2u64)] } else { [(0u64, 2u64), (1u64, 3u64), (0u64, 1u64), (3u64, 2u64)] }
+    for k in [0u64, 1u64, 2u64] {
+        let (q, r) = pairs[k]
+        let line: Vec<math.Vec3> = []
+        for i in 0u64..(n + 1u64) {
+            let x = swell_at(i, n)
+            if fan && k == 0u64 {
+                // From the boss down to a corner.
+                let t = i.to_f32() / n.to_f32()
+                let (h, _) = swell(t)
+                line.push(p[q].lerp(p[r], t).add(v(0.0, h * rise, 0.0)))
+            } else {
+                let (h, _) = swell(x)
+                line.push(p[q].lerp(p[r], x * 0.5 + 0.5).add(v(0.0, h * rise, 0.0)))
+            }
+        }
+        if fan && k == 1u64 {
+            continue
+        }
+        m.rope(STONE, line, down, rib * (if k == 2u64 { 1.35 } else { 1.0 }), rib * 1.25, 8u32)
+    }
+    let top = if fan { p[0] } else { p[0].lerp(p[2], 0.5) }
+    m.turned(STONE, top.add(v(0.0, rise - rib * 2.2, 0.0)), [(0.02, 0.0), (rib * 2.2, 0.02), (rib * 2.6, rib * 0.8), (rib * 2.0, rib * 2.2)], 12u32, false, 0.0)
+}
+/// A pillar with a base and a capital that spreads to carry what is above.
+fn Mason.pillar(mut m: Mason, at: math.Vec3, r: f32, tall: f32, sides: u32) {
+    let c = std.f32.min(r * 1.5, 1.3)
+    m.turned(STONE, at, [(r * 1.42, 0.0), (r * 1.42, r * 0.35), (r * 1.25, r * 0.45), (r * 1.3, r * 0.62), (r * 1.08, r * 0.72), (r, r * 0.9), (r, tall - c), (r * 1.10, tall - c + 0.02), (r * 1.10, tall - c + c * 0.10), (r * 1.01, tall - c + c * 0.14), (r * 1.10, tall - c * 0.45), (r * 1.42, tall - c * 0.16), (r * 1.46, tall - c * 0.15), (r * 1.46, tall)], sides, false, 0.0)
+}
+/// A slim tower with a spike and buds, as stands on a buttress.
+fn Mason.pinnacle(mut m: Mason, at: math.Vec3, half: f32, body: f32, spike: f32) {
+    m.box_at(STONE, at.add(v(0.0, body * 0.5, 0.0)), v(half, body * 0.5, half), 0.0)
+    for (dx, dz) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        // A small gable on each side.
+        let o = at.add(v(dx * half * 1.06, body, dz * half * 1.06))
+        let s = v(dz * half, 0.0, dx * half)
+        m.tri(STONE, o.sub(s), o.add(s), o.add(v(-dx * half * 0.1, half * 1.9, -dz * half * 0.1)))
+    }
+    m.turned(STONE, at.add(v(0.0, body, 0.0)), [(half * 1.18, 0.0), (half * 0.10, spike), (half * 0.34, spike + half * 0.25), (half * 0.05, spike + half * 0.75)], 4u32, true, std.f32.PI * 0.25)
+    for k in 1u32..5u32 {
+        let t = k.to_f32() / 5.5
+        for i in 0u32..4u32 {
+            let a = (i.to_f32() + 0.5) * std.f32.PI * 0.5
+            let r = half * 1.18 * (1.0 - t) + half * 0.10
+            m.box_at(STONE, at.add(v(std.f32.cos(a) * r, body + spike * t, std.f32.sin(a) * r)), v(half * 0.13, half * 0.16, half * 0.13), a)
+        }
+    }
+}
+/// A railing of small posts under a rail, from `a` to `b`.
+fn Mason.railing(mut m: Mason, a: math.Vec3, b: math.Vec3, tall: f32, out: math.Vec3) {
+    let long = a.distance(b)
+    let n = std.num.max((long / 0.85).to_u32(), 1u32)
+    let up = v(0.0, tall, 0.0)
+    m.beam(STONE, a.add(up), b.add(up), out, 0.16, 0.10)
+    m.beam(STONE, a.add(v(0.0, 0.08, 0.0)), b.add(v(0.0, 0.08, 0.0)), out, 0.18, 0.10)
+    for i in 0u32..(n + 1u32) {
+        let p = a.lerp(b, i.to_f32() / n.to_f32())
+        m.beam(STONE, p, p.add(up), out, 0.06, 0.07)
+    }
+}

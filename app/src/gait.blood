@@ -34,7 +34,7 @@ priv fn Walk.new(sex: str) -> Walk needs { std.sys.Fs } fails { app.pack.Trouble
     let body = app.body.Body.read("play/web", sex)?
     let shape = app.shape.Shape.new(c, body.joints, [body.eyes[0].at, body.eyes[1].at])
     let rig = app.hero.bare_rig(body, c)
-    let .Some(game) = app.sim.Game.new() else { fail app.pack.Trouble { why: "the course could not be built" } }
+    let .Some(game) = app.sim.Game.plain() else { fail app.pack.Trouble { why: "the course could not be built" } }
     assert game.it.embody(rig.walker, 1.0, 0.0)
     Walk { game, joints: app.body.points_of(shape.joints(), 3u64), soles: app.body.points_of(body.soles.clone(), 3u64), size: 200000u64 }
 }

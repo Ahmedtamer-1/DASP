@@ -25,7 +25,9 @@ app/out/dasp --film out.raw --keys "0:w 90:wa 150:x" --frames 300 --size 640x360
 app/out/dasp --thumbs thumbs.png
 ```
 
-In the course: W A S D or the left stick moves, Space jumps or climbs, Shift sprints, X changes between walk and jog, Ctrl crouches or slides, R starts over, L switches the lens flare, F2 keeps a picture, F11 fills the screen, and Esc pauses. In the creator: drag to turn, the wheel for nearer and farther, Ctrl+Z and Ctrl+Y, and H hides the panels.
+In the course: W A S D or the left stick moves, Space jumps or climbs, Shift sprints, X changes between walk and jog, Ctrl crouches or slides, R starts over, holding T lets time run, L switches the lens flare, F2 keeps a picture, F11 fills the screen, and Esc pauses. The cathedral stands east of where you start, with its town around it. A day takes 16 minutes: the sun and the full moon cross the sky, lamps and candles are lit at dusk, the bells ring the hours, and the people open the market, go to prayers, and go home.
+
+In the creator: drag to turn, the wheel for nearer and farther, Ctrl+Z and Ctrl+Y, and H hides the panels.
 
 Saved characters, settings and pictures are kept in `%APPDATA%\DASP` on Windows and `~/.local/share/dasp` on Linux; `DASP_HOME` names another folder. `DASP_RAYS=off` makes the window behave as on a card without ray tracing.
 
@@ -52,7 +54,7 @@ For `--shot`:
 
 `--thumbs` draws the small pictures of clothes and hair, grey with their names in the PNG.
 
-Two more are for checks. `--script steps.txt` plays written-down clicks and keys without a window; each line is a frame and what happens, as in `30 click 100 200` or `90 shot out.png`. `--window-check` opens an empty window and prints everything it is told.
+Two more are for checks. `--script steps.txt` plays written-down clicks and keys without a window; each line is a frame and what happens, as in `30 click 100 200` or `90 shot out.png`. `hour 18.5` sets the time, `go x y z turn tilt` stands somewhere at once, and `--watch` draws every frame, to measure speed. `--window-check` opens an empty window and prints everything it is told.
 
 ## How it is made
 

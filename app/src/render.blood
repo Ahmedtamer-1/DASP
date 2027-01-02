@@ -82,8 +82,21 @@ struct Frame {
     mood_was: [f32; 16] = [0.0; 16]
     motion: [[f32; 4]; 2] = [[0.0; 4], [0.0; 4]]
     skin_controls: [f32; 4] = [1.0, 0.0, 1.0, 0.36]
+    air: [[f32; 4]; 32] = [[0.0; 4]; 32]
+    sun: [f32; 4] = [0.0; 4]
+    moon: [f32; 4] = [0.0; 4]
+    day: [f32; 4] = [0.0; 4]
+    air_up: [f32; 3] = [0.0; 3]
+    pad0: f32 = 0.0
+    air_down: [f32; 3] = [0.0; 3]
+    glow_count: u32 = 0u32
+    sunlit: [f32; 3] = [0.0; 3]
+    pad1: f32 = 0.0
+    glows: [[f32; 4]; 32] = [[0.0; 4]; 32]
+    light_vp_far: math.Mat4 = math.Mat4.IDENTITY
+    shadow_far: [i32; 4] = [0; 4]
 }
-const FRAME_SIZE: u64 = 3296u64
+const FRAME_SIZE: u64 = 4496u64
 test "the card and the program agree on a frame" { assert std.mem.size_of<Frame>() == FRAME_SIZE }
 
 @repr(C)
@@ -154,8 +167,9 @@ pub struct View {
     /// Height of the view at a distance of 1, halved.
     fov_scale: f32 = 0.5
     light: Light = .Fast
-    /// A studio, or the course with its evening sky.
+    /// A studio, or the course under the sky.
     place: Option<u64> = .None
+    air: app.air.Air = app.air.Air {}
     focus: math.Vec3 = math.Vec3.ZERO
     time: f32 = 0.0
     flare: f32 = 0.0
@@ -226,6 +240,8 @@ pub struct Renderer {
     priv t: Option<Targets>
     priv relief: app.gpu.Image
     priv shadow: app.gpu.Image
+    /// The same of a wider piece of the world, for the course.
+    priv shadow_far: app.gpu.Image
     priv turns: Vec<Turn>
     priv done: Vec<u64>
     pub swap: Option<app.gpu.Swap>
@@ -297,6 +313,8 @@ pub fn Renderer.new(move gpu: app.gpu.Gpu, assets: str, format: u32) -> Renderer
     g.end_now(c)
     let shadow_slot = g.slot()
     let shadow = g.target(SHADE, SHADE, app.vk.FORMAT_D32_SFLOAT, shadow_slot, .Nearest)
+    let far_slot = g.slot()
+    let shadow_far = g.target(SHADE, SHADE, app.vk.FORMAT_D32_SFLOAT, far_slot, .Nearest)
     let turns: Vec<Turn> = []
     for _ in 0u64..app.gpu.FRAMES {
         turns.push(Turn {
@@ -312,7 +330,7 @@ pub fn Renderer.new(move gpu: app.gpu.Gpu, assets: str, format: u32) -> Renderer
     let times = g.clocks(2u32 * app.gpu.FRAMES.to_u32())
     let finish = screen_program(mut g, assets, "finish", format, false)?
     let ui = screen_program(mut g, assets, "ui", format, true)?
-    Renderer { gpu: move g, assets: assets.clone(), programs, finish, ui, format, slots, t: .None, relief, shadow, turns, done: [], swap: .None, shot_slot, times }
+    Renderer { gpu: move g, assets: assets.clone(), programs, finish, ui, format, slots, t: .None, relief, shadow, shadow_far, turns, done: [], swap: .None, shot_slot, times }
 }
 fn screen_program(mut g: app.gpu.Gpu, assets: str, name: str, format: u32, over: bool) -> u64 needs { app.gpu.Card, std.Unsafe, std.sys.Fs } fails { app.pack.Trouble } {
     g.draw(spv(assets, "$name.vert")?, spv(assets, "$name.frag")?, [format], false, over, over, 0u32)
@@ -658,11 +676,16 @@ fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mu
     }
 
     // --- Shadow map ---
-    if !traced {
+    if !traced || view.place.is_none() {
         r.gpu.begin(c, [], r.shadow.face, SHADE, SHADE)
-        r.draw_all(c, all, list, frame_at, true)
+        r.draw_all(c, all, list, frame_at, true, 0u32)
         r.strands(c, hair_info, frame_at, true)
         app.vk.Vk.cmd_end_rendering(c)
+        if view.place.is_none() {
+            r.gpu.begin(c, [], r.shadow_far.face, SHADE, SHADE)
+            r.draw_all(c, all, list, frame_at, true, 1u32)
+            app.vk.Vk.cmd_end_rendering(c)
+        }
         r.gpu.barrier(c)
     }
     // --- Surfaces and light ---
@@ -674,7 +697,7 @@ fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mu
     for n in 0u32..rounds {
         let frame = frame_at + n.to_u64() * FRAME_SIZE
         r.gpu.begin(c, [t.flat[0].face, t.flat[1].face, t.flat[2].face, t.flat[3].face, t.flat[4].face], t.depth.face, w, h)
-        r.draw_all(c, all, list, frame, false)
+        r.draw_all(c, all, list, frame, false, 0u32)
         r.strands(c, hair_info, frame, false)
         if !hair_info.down.is_empty() {
             app.vk.Vk.cmd_bind_pipeline(c, 0u32, r.programs.down)
@@ -789,14 +812,14 @@ fn instance(m: math.Mat4, number: u32, mask: u32, at: u64) -> [u32; 16] {
     o[15] = (at >> 32u64).to_u32()
     o
 }
-fn Renderer.draw_all(mut r: Renderer, c: u64, all: Vec<app.mesh.Piece>, list: Vec<u64>, frame: u64, shade: bool) needs { app.gpu.Card, std.Unsafe } {
+fn Renderer.draw_all(mut r: Renderer, c: u64, all: Vec<app.mesh.Piece>, list: Vec<u64>, frame: u64, shade: bool, wide: u32) needs { app.gpu.Card, std.Unsafe } {
     app.vk.Vk.cmd_bind_pipeline(c, 0u32, if shade { r.programs.mesh_shade } else { r.programs.mesh })
     for n in 0u64..list.len() {
         let i = list[n]
         if blank(all[i]) {
             continue
         }
-        r.gpu.push(c, Push { frame, i: [n.to_u32(), 0u32, 0u32, 0u32] })
+        r.gpu.push(c, Push { frame, i: [n.to_u32(), wide, 0u32, 0u32] })
         app.vk.Vk.cmd_bind_index_buffer(c, all[i].index.raw, 0u64, 1u32)
         app.vk.Vk.cmd_draw_indexed(c, all[i].tris * 3u32, 1u32, 0u32, 0i32, 0u32)
     }
@@ -872,10 +895,26 @@ fn Renderer.about(r: Renderer, view: View, hero: Vec<app.hero.Hero>, w: u32, h: 
         deep = 4.0
     } else {
         // A narrower sun reduces the noisy penumbra on the course's single shadow ray.
-        f.lamps[0] = Lamp { dir: [-0.44, 0.44, -0.86], size: 0.009, color: [2.6, 2.06, 1.57], tall: 0.009 }
+        let a = view.air
+        f.lamps[0] = Lamp { dir: a.from, size: 0.006, color: a.light, tall: 0.006 }
+        f.lamps[1].color = [0.0; 3]
+        f.lamps[2].color = [0.0; 3]
         f.scene = 1
-        f.fog = 0.0075
-        f.exposure = 1.0
+        f.fog = 0.0017
+        f.exposure = a.exposure
+        f.air = a.table
+        f.sun = a.sun
+        f.moon = a.moon
+        f.day = a.day
+        f.air_up = a.up
+        f.air_down = a.down
+        f.glow_count = a.count
+        f.glows = a.glows
+        if a.sun[3] > 0.0 && a.from[0] == a.sun[0] {
+            f.sunlit = a.light
+        }
+        extent = 30.0
+        deep = 75.0
     }
     for i in 0u64..3u64 {
         f.lamps[i].dir = app.mesh.three(sun_dir(f.lamps[i].dir))
@@ -884,12 +923,9 @@ fn Renderer.about(r: Renderer, view: View, hero: Vec<app.hero.Hero>, w: u32, h: 
     if sun.y > 0.99 {
         sun = math.Vec3.new(0.01, 1.0, 0.0).normalize_or_zero()
     }
-    // Snapped to whole points, so that shadow edges do not crawl.
-    let x = math.Vec3.Y.cross(sun).normalize_or_zero()
-    let y = sun.cross(x)
-    let texel = 2.0 * extent / SHADE.to_f32()
-    let at = x.scale(std.f32.round(x.dot(view.focus) / texel) * texel).add(y.scale(std.f32.round(y.dot(view.focus) / texel) * texel)).add(sun.scale(sun.dot(view.focus)))
-    f.light_vp = math.Mat4.orthographic_rh_zo(-extent, extent, -extent, extent, 0.0, deep * 2.0).mul(math.Mat4.look_at_rh(at.add(sun.scale(deep)), at, y))
+    f.light_vp = shade_view(sun, view.focus, extent, deep)
+    f.light_vp_far = shade_view(sun, view.focus, 150.0, 240.0)
+    f.shadow_far = [r.shadow_far.tex.to_i32(), 0, 0, 0]
     if hero.is_empty() {
         return f
     }
@@ -948,6 +984,15 @@ fn Renderer.about(r: Renderer, view: View, hero: Vec<app.hero.Hero>, w: u32, h: 
     f.spin_was = hero[0].sway_was.spin
     f.skull = hero[0].skull
     f
+}
+/// What a light sees of the surroundings of a place.
+fn shade_view(sun: math.Vec3, focus: math.Vec3, extent: f32, deep: f32) -> math.Mat4 {
+    // Snapped to whole points, so that shadow edges do not crawl.
+    let x = math.Vec3.Y.cross(sun).normalize_or_zero()
+    let y = sun.cross(x)
+    let texel = 2.0 * extent / SHADE.to_f32()
+    let at = x.scale(std.f32.round(x.dot(focus) / texel) * texel).add(y.scale(std.f32.round(y.dot(focus) / texel) * texel)).add(sun.scale(sun.dot(focus)))
+    math.Mat4.orthographic_rh_zo(-extent, extent, -extent, extent, 0.0, deep * 2.0).mul(math.Mat4.look_at_rh(at.add(sun.scale(deep)), at, y))
 }
 fn halton(n: u32, base: u32) -> f32 {
     let i = n

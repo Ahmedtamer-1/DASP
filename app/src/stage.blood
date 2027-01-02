@@ -32,7 +32,7 @@ pub struct Stage {
     /// How far the view was turned since the course took it.
     priv turn: [f32; 2] = [0.0, 0.0]
     /// Held, as far as the course and the shortcuts go: a change of mode lets go of everything.
-    priv keys: [bool; 25] = [false; 25]
+    priv keys: [bool; 26] = [false; 26]
     /// V changes between brisk and easy walking.
     priv walk: bool = false
     /// Seconds since the start, and when and where the pointer was last pressed.
@@ -210,7 +210,7 @@ priv fn Stage.play(mut s: Stage) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, s
 }
 priv fn Stage.enter(mut s: Stage, m: Mode) {
     s.mode = m
-    s.keys = [false; 25]
+    s.keys = [false; 26]
     s.turn = [0.0, 0.0]
     s.want_hold = m == .Playing
 }
@@ -431,6 +431,7 @@ priv fn Stage.run(mut s: Stage, pad: app.input.Pad, dt: f32, aspect: f32, light:
     let c = if running { s.controls(pad, dt) } else { Controls {} }
     if running {
         s.course[0].zoom(s.ui.input.wheel)
+        s.course[0].hurry(if s.keys[app.input.T] { 60.0 } else { 1.0 })
     }
     s.course[0].step(mut s.r.gpu, s.lib, mut s.hero[0], if running { dt } else { 0.0 }, aspect, c.buttons, c.go, c.look)
     s.sounds.append_move(std.mem.take(mut s.course[0].sounds))
@@ -464,7 +465,7 @@ priv fn Stage.pause(mut s: Stage) needs { std.sys.Fs } {
         }
     }
     s.ui.fill(app.ui.rect(0.0, s.ui.h - 44.0, s.ui.w, 44.0), 0.0, app.ui.shade(0.0, 0.28))
-    s.ui.centered(s.ui.w * 0.5, s.ui.h - 22.0, 12.5, .Medium, app.ui.ink(0.75), "WASD move    Space jump/climb    Shift run    X shoulder    Wheel zoom    V walk pace    Ctrl crouch/slide    R reset    L flare    F2 photo    Esc pause")
+    s.ui.centered(s.ui.w * 0.5, s.ui.h - 22.0, 12.5, .Medium, app.ui.ink(0.75), "WASD move    Space jump/climb    Shift run    X shoulder    Wheel zoom    V walk pace    Hold T time    Ctrl crouch/slide    R reset    L flare    F2 photo    Esc pause")
     if s.panel {
         s.sheet()
     }
@@ -579,6 +580,7 @@ priv fn key_named(name: str) -> u64 {
         "c" => app.input.C
         "x" => app.input.X
         "v" => app.input.V
+        "t" => app.input.T
         "r" => app.input.R
         "l" => app.input.L
         "p" => app.input.P
@@ -598,7 +600,7 @@ priv fn number_at(words: Vec<str>, i: u64) -> f32 {
     }
     (std.num.parse_f64(words[i]) ?? 0.0).to_f32()
 }
-/// One thing a person could do: `move x y`, `click x y`, `down x y`, `up`, `wheel n`, `turn x y`, `key name`,
+/// One thing a person could do: `move x y`, `click x y`, `down x y`, `up`, `wheel n`, `turn x y`, `hour h`, `go x y z turn tilt`, `key name`,
 /// `release name`, `type text`, `json {..}`. `shot` is handled by `check`.
 priv fn Stage.act(mut s: Stage, mut state: app.input.State, what: str) {
     let p = what.split(" ")
@@ -613,6 +615,9 @@ priv fn Stage.act(mut s: Stage, mut state: app.input.State, what: str) {
                 state.input.released = p[0] == "click"
             }
         }
+        "hour" => if !s.course.is_empty() { s.course[0].set_hour(number_at(p, 1u64)) }
+        // `go x y z turn tilt`: stands at a place at once, to look at it.
+        "go" => if !s.course.is_empty() { s.course[0].go_to(math.Vec3.new(number_at(p, 1u64), number_at(p, 2u64), number_at(p, 3u64)), number_at(p, 4u64), number_at(p, 5u64)) }
         "up" => {
             state.input.down = false
             state.input.released = true
@@ -641,7 +646,7 @@ const TICK: f32 = 0.016666668
 /// Runs the script in the file of `--script` at 60 frames a second, without a window:
 /// dasp --script steps.txt [--size 1440x860] [--scale 1] [--rays off]
 /// Each line is a frame and what happens at it, as in `30 click 100 200`; `90 shot out.png` writes a picture. The run
-/// ends after the last line. Only a frame with a picture is drawn, and the two before it.
+/// ends after the last line. Without `--watch`, which is for how fast it is, only a frame with a picture is drawn, and the two before it.
 /// Saved characters and settings are where `DASP_HOME` says.
 pub fn check(assets: str, g: app.shots.Given) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { app.pack.Trouble, app.gpu.Trouble } {
     let file = g.get("--script") ?? ""
@@ -675,7 +680,7 @@ pub fn check(assets: str, g: app.shots.Given) needs { app.gpu.Card, std.Unsafe, 
         }
         // Drawing is most of the work, so only frames near a picture are drawn: the two before it have what the
         // picture is blended with.
-        s.unseen = true
+        s.unseen = !g.list.contains("--watch")
         for step in script {
             s.unseen = s.unseen && !(step.what.starts_with("shot ") && step.at >= frame && step.at <= frame + 2u64)
         }

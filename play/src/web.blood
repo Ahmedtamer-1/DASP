@@ -148,6 +148,18 @@ pub fn new_game() -> Option<Game> {
     }
 }
 
+/// The course with the cathedral and its town.
+pub fn new_grand() -> Option<Game> {
+    try { .Some(Game.grand(16u32, 9u32)?) } catch {
+        dasp.DaspError.InvalidEntity => .None
+        dasp.DaspError.CycleDetected => .None
+        dasp.DaspError.InvalidMesh => .None
+        dasp.DaspError.InvalidObj { .. } => .None
+        dasp.DaspError.InvalidTexture => .None
+        dasp.DaspError.InvalidDimensions => .None
+    }
+}
+
 /// See `write_scene`. Call with an empty buffer to measure.
 pub fn Game.scene(g: Game, mut out: [f32]) -> u64 { write_scene(g, mut out) }
 
