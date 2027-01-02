@@ -12,6 +12,8 @@ pub struct Pose {
     /// Which part of each foot stands: 0 none, 1 heel, 2 ball.
     pub held: [f32; 2]
     pub relax: [f32; 2] = [0.0, 0.0]
+    /// How much of a gesture shows. The eyes then go with the head.
+    pub acting: f32 = 0.0
     pub model: math.Mat4
     pub bones: Vec<f32>
     pub records: Vec<f32>
@@ -23,7 +25,7 @@ priv fn pose_of(f: Vec<f32>) -> Pose {
         let k = 8u64 + i * 4u64
         axis[i] = math.Vec4.new(f[k], f[k + 1u64], f[k + 2u64], f[k + 3u64])
     }
-    Pose { steps, blend: f[1], held: [f[2], f[3]], relax: [f[4], f[5]], model: math.Mat4.from_cols(axis[0], axis[1], axis[2], axis[3]), bones: f.slice(24u64, HEAD), records: f.slice(HEAD, HEAD + steps * RECORD) }
+    Pose { steps, blend: f[1], held: [f[2], f[3]], relax: [f[4], f[5]], acting: f[6], model: math.Mat4.from_cols(axis[0], axis[1], axis[2], axis[3]), bones: f.slice(24u64, HEAD), records: f.slice(HEAD, HEAD + steps * RECORD) }
 }
 /// Where a bone takes a point.
 pub fn through(bones: Vec<f32>, bone: u64, p: math.Vec3, w: f32) -> math.Vec3 {
@@ -36,7 +38,7 @@ pub struct Rig { pub walker: dasp_play.Walker, out: Vec<f32> }
 pub fn Rig.new(joints: Vec<f32>, soles: Vec<f32>, clips: Vec<app.body.Clip>, scale: f32, sole: f32) -> Rig {
     let walker = dasp_play.Walker.new(joints, soles)
     for k in 0u64..clips.len() {
-        walker.learn(k.to_u32(), clips[k].time, clips[k].speed, clips[k].rot, clips[k].hips, clips[k].down)
+        walker.learn(clips[k].kind, clips[k].time, clips[k].speed, clips[k].rot, clips[k].hips, clips[k].down)
     }
     assert walker.stand(scale, sole)
     Rig { walker, out: Vec.filled(HEAD + 8u64 * RECORD, 0.0) }

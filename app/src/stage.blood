@@ -155,11 +155,16 @@ priv fn Stage.follow(mut s: Stage, dt: f32) needs { app.gpu.Card, std.Unsafe, st
             return
         }
         let before = s.hero[0].c.clone()
+        let changed = needs_fitting(c, before)
         try { s.dress(c)? } catch { app.pack.Trouble { why } => {
             s.error = why
             s.creator.undo()
             s.dress(before)?
         } }
+        if changed {
+            // Everybody looks down at new clothes.
+            s.hero[0].rig.walker.notice(.Check)
+        }
     } else {
         s.hero[0].sculpt(s.lib, mut s.r.gpu, c)
     }

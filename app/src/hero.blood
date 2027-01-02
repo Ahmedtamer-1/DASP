@@ -770,6 +770,13 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
         std.mem.swap(mut rig, mut old[0].rig)
         rig.walker.reshape(shape.joints(), lib.bodies.items[b].soles, c.get(app.dial.HEIGHT), sole)
     }
+    if !same || old[0].c.name != c.name {
+        let who = 7u32
+        for i in 0u64..c.name.len() {
+            who = (who * 31u32 + c.name.byte(i).to_u32()) % 65521u32
+        }
+        rig.walker.become(who)
+    }
     let pose = if same { old[0].pose.clone() } else { rig.walk(TICK, 0.0, math.Vec3.ZERO) }
     let (tops, bottoms, unders) = (0u32, 0u32, 0u32)
     for w in worn {
@@ -1299,7 +1306,7 @@ pub fn Hero.step(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library, move
         }
         h.look.motion.push([h.tissue[0].offset, h.tissue[1].offset])
     }
-    let ahead = if h.watch is .Some(d) { app.face.from_head(h.pose.model, h.pose.bones, d) } else { math.Vec3.NEG_Z }
+    let ahead = if h.pose.acting > 0.35 { math.Vec3.NEG_Z } else if h.watch is .Some(d) { app.face.from_head(h.pose.model, h.pose.bones, d) } else { math.Vec3.NEG_Z }
     h.mind.step(h.pose.steps.to_f32() / 60.0, h.c.pick(app.pick.MOOD), h.feel, ahead)
     let records = std.mem.take(mut h.pose.records)
     h.clothe(mut g, lib, records, wind)
@@ -1529,6 +1536,9 @@ test "clothes hung anew after sculpting are cut for the new body, and take up wh
             let g = app.gpu.open([], false)?
             g.start(0u64, true)?
             let lib = app.library.Library.new("play/web")
+            // A body that only breathes: whatever moves is the cloth.
+            let f = lib.body("f")?
+            lib.bodies.items[f].clips.truncate(3u64)
             let c = app.character.Character.new()
             c.choose(app.pick.TOP, "tee")
             c.choose(app.pick.BOTTOM, "jeans")

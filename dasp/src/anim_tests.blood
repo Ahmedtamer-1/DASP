@@ -298,3 +298,97 @@ test "someone at ease stands on nearly straight legs, with the feet below the hi
         }
     }
 }
+
+/// The rig with somebody who leans from side to side, and one gesture that lifts the left arm.
+priv fn lively() -> Animator {
+    let r = rig()
+    for k in 0u32..2u32 {
+        let c = Clip { time: 8.0 }
+        for f in 0u32..81u32 {
+            let t = std.f32.sin(f.to_f32() / 80.0 * std.f32.TAU * (k + 1u32).to_f32())
+            for b in 0u64..BONES {
+                c.rot.push(if b == HIPS { rz(0.05 * t) } else { math.Quat.IDENTITY })
+            }
+            c.hips.push(v3(0.07 * t, 0.0, 0.01 * t))
+        }
+        r.life.push(c)
+    }
+    for act in [Act.Glance, Act.Fidget, Act.Stretch, Act.Check] {
+        let c = Clip { time: 2.0, act }
+        for f in 0u32..31u32 {
+            for b in 0u64..BONES {
+                c.rot.push(if b == ARMS[0] { rx(1.2) } else { math.Quat.IDENTITY })
+            }
+            c.hips.push(math.Vec3.ZERO)
+        }
+        r.acts.push(c)
+    }
+    let .Some(a) = Animator.new(r, 1.0, 0.0) else {
+        assert false
+        return stand()
+    }
+    a
+}
+
+test "somebody who waits shifts their weight over planted feet" {
+    let set = world([])
+    let a = lively()
+    let m = dasp.loco.Mover.new(math.Vec3.ZERO, dasp.loco.MoveConfig {})
+    let _ = worst_slide(mut a, mut m, set, dasp.InputState {}, 120u32)
+    let (low, high) = (9.0f32, -9.0f32)
+    for _ in 0u32..90u32 {
+        assert worst_slide(mut a, mut m, set, dasp.InputState {}, 6u32) < 0.0005
+        low = std.f32.min(low, a.joint(HIPS).x)
+        high = std.f32.max(high, a.joint(HIPS).x)
+        for s in 0u64..2u64 {
+            assert a.held(s).is_some()
+            let i = LEGS[s]
+            assert std.f32.abs(a.joint(i).distance(a.joint(i + 1u64)) - a.rig.joints[i].distance(a.rig.joints[i + 1u64])) < 0.001
+        }
+    }
+    assert high - low > 0.09
+}
+
+test "gestures come on their own, answer a call, and give way to walking" {
+    let set = world([])
+    let a = lively()
+    let m = dasp.loco.Mover.new(math.Vec3.ZERO, dasp.loco.MoveConfig {})
+    let seen = 0u32
+    let was: f32 = 0.0
+    for _ in 0u32..1800u32 {
+        let _ = worst_slide(mut a, mut m, set, dasp.InputState {}, 1u32)
+        if was <= 0.5 && a.acting() > 0.5 {
+            seen += 1u32
+        }
+        // Nothing snaps in or out.
+        assert std.f32.abs(a.acting() - was) < 0.08
+        was = a.acting()
+    }
+    assert seen >= 2u32 && seen <= 7u32
+    while a.acting() > 0.0 {
+        let _ = worst_slide(mut a, mut m, set, dasp.InputState {}, 1u32)
+    }
+    a.notice(.Check)
+    let _ = worst_slide(mut a, mut m, set, dasp.InputState {}, 40u32)
+    assert a.acting() > 0.8
+    let _ = worst_slide(mut a, mut m, set, dasp.InputState { move_z: 1.0 }, 40u32)
+    assert a.acting() < 0.02
+    a.notice(.Check)
+    let _ = worst_slide(mut a, mut m, set, dasp.InputState { move_z: 1.0 }, 40u32)
+    assert a.acting() == 0.0
+}
+
+test "the head leads a turn of the body" {
+    let set = world([])
+    let a = stand()
+    for _ in 0u32..60u32 {
+        a.step(Motion {}, set, DT)
+    }
+    let yaw: f32 = 0.0
+    for _ in 0u32..15u32 {
+        yaw += 3.0 * DT
+        a.step(Motion { yaw, look: v3(std.f32.sin(yaw), 0.0, -std.f32.cos(yaw)) }, set, DT)
+    }
+    // Yaw turns to the right here, and a rotation about Y to the left.
+    assert a.look_yaw < -0.12 && a.look_yaw > -0.36
+}

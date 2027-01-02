@@ -122,7 +122,7 @@ pub fn Course.step(mut c: Course, mut g: app.gpu.Gpu, lib: app.library.Library, 
     c.hurt = (bits & 128u32) != 0u32
     h.feel = app.face.Feel { speed: f[22], air: f[23] == 1.0, slide: f[23] == 2.0, jumped: (bits & 33u32) != 0u32, landed: if (bits & 64u32) != 0u32 { f[28] } else { 0.0 }, joy: found, shock: c.hurt }
     if c.sim.pose() is .Some(p) {
-        h.watch = .Some(p.model.z_axis.truncate().neg().normalize_or_zero())
+        h.watch = .Some(c.sim.it.look)
         h.step(mut g, lib, p, math.Vec3.ZERO)
     }
     let fell = if (bits & 64u32) != 0u32 && !c.hurt { f[28] } else { 0.0 }

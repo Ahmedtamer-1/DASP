@@ -131,6 +131,7 @@ pub struct Walker {
     /// One, once the recordings are complete.
     pub body: Vec<dasp.anim.Animator> = []
     pub speed: f32 = 0.0
+    priv who: u32 = 7u32
     priv at: f32 = 0.0
     priv left_over: f32 = 0.0
     priv records: Vec<f32> = []
@@ -168,7 +169,8 @@ priv fn put_pose(mut p: Pen, mut out: [f32], body: dasp.anim.Animator, steps: u3
         put(mut p, mut out, if body.held(side) is .Some(k) { k.to_f32() + 1.0 } else { 0.0 })
     }
     for side in 0u64..2u64 { put(mut p, mut out, body.relax(side)) }
-    p.at += 2u64
+    put(mut p, mut out, body.acting())
+    p.at += 1u64
     let m = body.model(t)
     m.w_axis = m.w_axis.sub(from.extend(0.0))
     put_mat(mut p, mut out, m)
@@ -206,7 +208,7 @@ priv fn read_points(from: [f32]) -> Vec<math.Vec3> {
     out
 }
 
-/// Adds a recording: 0 standing, 1 walking, 2 running. `rot` holds 4 floats per bone and frame,
+/// Adds a recording: 0 standing, 1 walking, 2 running, 3 waiting, and then the gestures: 4 glance, 5 fidget, 6 stretch, 7 check. `rot` holds 4 floats per bone and frame,
 /// `hips` 3 per frame, and `down` 4 per frame.
 pub fn Walker.learn(mut w: Walker, kind: u32, time: f32, speed: f32, rot: [f32], hips: [f32], down: [f32]) {
     let turns: Vec<math.Quat> = Vec.with_capacity(rot.len / 4u64)
@@ -221,7 +223,23 @@ pub fn Walker.learn(mut w: Walker, kind: u32, time: f32, speed: f32, rot: [f32],
     match kind {
         0u32 => { w.rig.idle = clip }
         1u32 => { w.rig.walk = clip }
-        _ => { w.rig.run = clip }
+        2u32 => { w.rig.run = clip }
+        _ => {
+            if !clip.is_posed() {
+                return
+            }
+            if kind == 3u32 {
+                w.rig.life.push(clip)
+            } else {
+                clip.act = match kind {
+                    4u32 => .Glance
+                    5u32 => .Fidget
+                    6u32 => .Stretch
+                    _ => .Check
+                }
+                w.rig.acts.push(clip)
+            }
+        }
     }
 }
 
@@ -231,6 +249,21 @@ pub fn Walker.stand(mut w: Walker, scale: f32, sole: f32) -> bool {
     w.speed = 0.0
     w.left_over = 0.0
     !w.body.is_empty()
+}
+
+/// Everybody waits in their own way, see `Animator.become`.
+pub fn Walker.become(mut w: Walker, who: u32) {
+    w.who = who
+    for i in 0u64..w.body.len() {
+        w.body[i].become(who)
+    }
+}
+
+/// Something happened that calls for a gesture, see `dasp.anim.Act`.
+pub fn Walker.notice(mut w: Walker, act: dasp.anim.Act) {
+    for i in 0u64..w.body.len() {
+        w.body[i].notice(act)
+    }
 }
 
 /// Changes size and soles while it moves.
@@ -266,6 +299,9 @@ pub fn Walker.pose(mut w: Walker, dt: f32, speed: f32, look: math.Vec3, mut out:
 /// Gives the player the skeleton of `w`. The game then moves it, see `Game.pose`.
 pub fn Game.embody(mut g: Game, w: Walker, scale: f32, sole: f32) -> bool {
     g.body = one(dasp.anim.Animator.new(w.rig.clone(), scale, sole))
+    for i in 0u64..g.body.len() {
+        g.body[i].become(w.who)
+    }
     !g.body.is_empty()
 }
 

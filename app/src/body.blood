@@ -40,7 +40,7 @@ pub struct Garment {
     waist: f32
     sleeves: Vec<Ring>
 }
-pub struct Clip { time: f32, speed: f32, rot: Vec<f32>, hips: Vec<f32>, down: Vec<f32> }
+pub struct Clip { kind: u32, time: f32, speed: f32, rot: Vec<f32>, hips: Vec<f32>, down: Vec<f32> }
 pub struct Hair {
     points: u64
     guides: u64
@@ -187,6 +187,7 @@ pub fn Body.find(b: Body, name: str) -> Option<u64> {
 pub fn Body.read(assets: str, sex: str) -> Body needs { std.sys.Fs } fails { app.pack.Trouble } {
     let p = app.pack.Pack.open(assets, "body_$sex")?
     let r = app.pack.Pack.open(assets, "rig_$sex")?
+    let i = app.pack.Pack.open(assets, "idle_$sex")?
     let f = app.pack.Pack.open(assets, "face_$sex")?
     let m = app.pack.Pack.open(assets, "skin_$sex")?
     let uv = m.list("uv")
@@ -231,7 +232,7 @@ pub fn Body.read(assets: str, sex: str) -> Body needs { std.sys.Fs } fails { app
         sole: app.pack.number(p.head, "sole")
         joints: points_of(app.pack.numbers(r.head, "joints"), 3u64)
         soles: app.pack.numbers(r.head, "soles")
-        clips: clips_of(r)
+        clips: clips_of(r, i)
         face: hair_of(f)
         front: Front { eyes: 0.0, z: [] }
         garments: garments_of(p)
@@ -243,7 +244,7 @@ pub fn Body.read(assets: str, sex: str) -> Body needs { std.sys.Fs } fails { app
     if b.cut.len() != b.tris.len() || b.map.len() != b.at.len() + b.twin.len() {
         fail app.pack.Trouble { why: "the skin $sex does not fit its body" }
     }
-    if b.eyes.len() != 2u64 || b.clips.len() != 3u64 || b.holds.len() != b.at.len() {
+    if b.eyes.len() != 2u64 || b.clips.len() < 4u64 || b.holds.len() != b.at.len() {
         fail app.pack.Trouble { why: "the body $sex is incomplete" }
     }
     // Short sleeves are open at the end, so the arm inside them has to stay.
@@ -286,16 +287,23 @@ pub fn Body.read(assets: str, sex: str) -> Body needs { std.sys.Fs } fails { app
     b.moods = moods
     b
 }
-priv fn clips_of(r: app.pack.Pack) -> Vec<Clip> {
+/// Standing, walking, and running from the skeleton `skeleton`, then waiting and gestures from `idle`.
+priv fn clips_of(skeleton: app.pack.Pack, idle: app.pack.Pack) -> Vec<Clip> {
     let out: Vec<Clip> = []
-    let .Some(list) = r.head.get_view("clips") else { return out }
-    for name in ["idle", "walk", "run"] {
+    add_clips(mut out, skeleton, ["idle", "walk", "run"], 0u32)
+    add_clips(mut out, idle, ["life", "glance", "fidget", "stretch", "check"], 3u32)
+    out
+}
+priv fn add_clips(mut out: Vec<Clip>, r: app.pack.Pack, names: Vec<str>, first: u32) {
+    let .Some(list) = r.head.get_view("clips") else { return }
+    let kind = first
+    for name in names {
         for i in 0u64..list.len() {
             let .Some(c) = list.at_view(i) else { continue }
             if (app.pack.text(c, "name") ?? "") != name {
                 continue
             }
-            let clip = Clip { time: app.pack.number(c, "time"), speed: app.pack.number(c, "speed"), rot: [], hips: [], down: [] }
+            let clip = Clip { kind, time: app.pack.number(c, "time"), speed: app.pack.number(c, "speed"), rot: [], hips: [], down: [] }
             if c.get_view("rot") is .Some(v) {
                 clip.rot = r.ints(v).map { x => x.to_f32() / 32767.0 }
             }
@@ -307,8 +315,8 @@ priv fn clips_of(r: app.pack.Pack) -> Vec<Clip> {
             }
             out.push(clip)
         }
+        kind += 1u32
     }
-    out
 }
 priv fn garments_of(p: app.pack.Pack) -> Vec<About> {
     let out: Vec<About> = []

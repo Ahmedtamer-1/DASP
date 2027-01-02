@@ -55,6 +55,8 @@ pub struct Game {
     priv before: Vec<math.Mat4> = []
     priv cloth_before: Vec<Vec<math.Vec3>> = []
     priv feet_before: math.Vec3 = math.Vec3.ZERO
+    /// Direction the player's eyes are drawn to.
+    pub look: math.Vec3 = math.Vec3.NEG_Z
 }
 
 @derive(Copy, Eq)
@@ -411,10 +413,38 @@ priv fn update_checkpoint(mut g: Game) {
     }
 }
 
+priv fn in_sight(to: math.Vec3, ahead: math.Vec3) -> bool { to.normalize_or_zero().dot(ahead) > 0.25 }
+
+/// Where the player looks. On the move that is ahead, including during a free camera orbit. Somebody who stands still
+/// has time for the closest orb, and for whoever holds the camera.
+priv fn attention(g: Game) -> math.Vec3 {
+    let mover = g.eng.characters[g.player].mover
+    let ahead = math.Vec3.new(std.f32.sin(mover.pose.yaw), 0.0, -std.f32.cos(mover.pose.yaw))
+    if mover.speed() > 0.3 || !mover.grounded() {
+        return ahead
+    }
+    let eyes = mover.feet.add(math.Vec3.new(0.0, 1.55, 0.0))
+    if std.f32.fract(g.time / 8.5) < 0.45 {
+        let best: f32 = 10.0
+        let found = ahead
+        for o in g.orbs {
+            let to = o.home.sub(eyes)
+            if !o.taken && to.length() < best && in_sight(to, ahead) {
+                best = to.length()
+                found = to.normalize_or_zero()
+            }
+        }
+        if best < 10.0 {
+            return found
+        }
+    }
+    let to = g.eng.camera.eye.sub(eyes)
+    if in_sight(to, ahead) { to.normalize_or_zero() } else { ahead }
+}
+
 priv fn animate(mut g: Game) {
-    // Unarmed gaze follows the mover, including during a free camera orbit.
-    let yaw = g.eng.characters[g.player].mover.pose.yaw
-    let look = math.Vec3.new(std.f32.sin(yaw), 0.0, -std.f32.cos(yaw))
+    let look = attention(g)
+    g.look = look
     let hero = g.eng.characters[g.player].entity
     let m = dasp.anim.Motion.of(g.eng.characters[g.player].mover, look)
     for i in 0u64..g.body.len() {
