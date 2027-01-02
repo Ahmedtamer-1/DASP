@@ -154,14 +154,16 @@ pub fn Game.scene(g: Game, mut out: [f32]) -> u64 { write_scene(g, mut out) }
 /// Advances one display frame, writes what to draw as `write_frame` does, and returns its length in floats.
 /// `buttons` combines jump 1, sprint 2, crouch 4, and walk 8.
 pub fn Game.play(mut g: Game, dt: f32, aspect: f32, buttons: u32, go: [f32; 2], look: [f32; 2], mut out: [f32]) -> u64 {
-    let share: f32 = if (buttons & WALK) != 0u32 { BRISK / JOG } else { 1.0 }
+    let walking = (buttons & WALK) != 0u32
+    let pace: f32 = if walking { BRISK / JOG } else { 1.0 }
+    let share = pace / std.f32.max(1.0, std.f32.hypot(go[0], go[1]))
     let input = dasp.InputState {
         move_x: go[0] * share
         move_z: go[1] * share
         look_dx: look[0]
         look_dy: look[1]
         jump: (buttons & JUMP) != 0u32
-        sprint: (buttons & SPRINT) != 0u32
+        sprint: !walking && (buttons & SPRINT) != 0u32
         crouch: (buttons & CROUCH) != 0u32
     }
     g.eng.camera.aspect = aspect

@@ -83,6 +83,12 @@ pub fn Course.restart(mut c: Course, mut h: app.hero.Hero) {
     h.freshen()
     c.say("Go", 2.0)
 }
+pub fn Course.swap_shoulder(mut c: Course) {
+    c.sim.it.chase.swap_shoulder()
+}
+pub fn Course.zoom(mut c: Course, wheel: f32) {
+    c.sim.it.chase.zoom(wheel)
+}
 pub fn Course.say(mut c: Course, s: str, long: f32) {
     c.note = s.clone()
     c.note_time = long
@@ -115,8 +121,8 @@ pub fn Course.step(mut c: Course, mut g: app.gpu.Gpu, lib: app.library.Library, 
     let found = f[24] > c.orbs
     c.hurt = (bits & 128u32) != 0u32
     h.feel = app.face.Feel { speed: f[22], air: f[23] == 1.0, slide: f[23] == 2.0, jumped: (bits & 33u32) != 0u32, landed: if (bits & 64u32) != 0u32 { f[28] } else { 0.0 }, joy: found, shock: c.hurt }
-    h.watch = .Some(math.Vec3.new(f[29], f[30] * 0.3, f[31])) // Mostly along the horizon.
     if c.sim.pose() is .Some(p) {
+        h.watch = .Some(p.model.z_axis.truncate().neg().normalize_or_zero())
         h.step(mut g, lib, p, math.Vec3.ZERO)
     }
     let fell = if (bits & 64u32) != 0u32 && !c.hurt { f[28] } else { 0.0 }

@@ -8,9 +8,10 @@ priv const STEP: f32 = 0.016_666_668
 priv const MAX_STEPS: u32 = 4u32
 priv const FALL_LIMIT: f32 = 11.0
 priv const ORB_REACH: f32 = 1.15
-/// Speeds of an easy jog and of a brisk walk.
-pub const JOG: f32 = 2.75
-pub const BRISK: f32 = 1.75
+/// Full stick without a modifier, walking modifier and running modifier, in m/s.
+pub const JOG: f32 = 1.85
+pub const BRISK: f32 = 1.25
+pub const RUN: f32 = 5.5
 
 @derive(Copy, Eq)
 priv struct Orb {
@@ -81,10 +82,10 @@ priv fn make_kit(mut w: dasp.ecs.World) -> Kit {
     glow.emissive = color.Rgb.new(0.25, 2.2, 2.6)
     Kit {
         cube: w.add_mesh(dasp.geom.cube(1.0))
-        stone: w.add_material(dasp.Material.matte(color.Rgb.new(0.56, 0.52, 0.47)))
-        trim: w.add_material(dasp.Material.matte(color.Rgb.new(0.30, 0.34, 0.40)))
-        accent: w.add_material(dasp.Material.matte(color.Rgb.new(0.86, 0.38, 0.14)))
-        wood: w.add_material(dasp.Material.matte(color.Rgb.new(0.48, 0.29, 0.15)))
+        stone: w.add_material(dasp.Material.matte(color.Rgb.new(0.34, 0.35, 0.36)))
+        trim: w.add_material(dasp.Material.metal(color.Rgb.new(0.19, 0.23, 0.27), 0.61))
+        accent: w.add_material(dasp.Material.matte(color.Rgb.new(0.69, 0.25, 0.065)))
+        wood: w.add_material(dasp.Material.matte(color.Rgb.new(0.36, 0.205, 0.10)))
         dark: w.add_material(dasp.Material.metal(color.Rgb.new(0.16, 0.18, 0.22), 0.45))
         glow: w.add_material(glow)
         red: fabric(mut w, 0.72, 0.06, 0.07)
@@ -310,7 +311,7 @@ pub fn Game.new(width: u32, height: u32) -> Game fails { dasp.DaspError } {
     }
     let k = make_kit(mut eng.world)
     let home = v(0.0, 0.0, 8.0)
-    let who = eng.spawn_character("player", home, dasp.loco.MoveConfig { run_speed: JOG, strafe: true })
+    let who = eng.spawn_character("player", home, dasp.loco.MoveConfig { run_speed: JOG, sprint_speed: RUN, ground_accel: 9.0, ground_decel: 11.0, strafe: false })
     eng.player = .Some(who)
     let g = Game { eng, chase: behind_the_shoulder(), player: who, spawn: home, feet_before: home }
     build_plaza(mut g, k)?
@@ -326,14 +327,14 @@ pub fn Game.new(width: u32, height: u32) -> Game fails { dasp.DaspError } {
     g
 }
 
-/// The camera trails close behind the left shoulder and keeps the character in one place on the screen:
+/// The camera trails close behind the right shoulder and keeps the character in one place on the screen:
 /// it goes sideways and forward exactly with the body, and only softens steps up and down.
 priv fn behind_the_shoulder() -> dasp.cam.ChaseCamera {
     let c = dasp.cam.ChaseCamera.facing(0.0)
     c.pitch = -0.14
     c.distance = 3.1
     c.height = 1.32
-    c.shoulder = -0.34
+    c.shoulder = 0.34
     c.fov_deg = 52.0
     c.fov_kick = 9.0
     c.back_off = 0.55
@@ -411,7 +412,9 @@ priv fn update_checkpoint(mut g: Game) {
 }
 
 priv fn animate(mut g: Game) {
-    let look = g.chase.forward()
+    // Unarmed gaze follows the mover, including during a free camera orbit.
+    let yaw = g.eng.characters[g.player].mover.pose.yaw
+    let look = math.Vec3.new(std.f32.sin(yaw), 0.0, -std.f32.cos(yaw))
     let hero = g.eng.characters[g.player].entity
     let m = dasp.anim.Motion.of(g.eng.characters[g.player].mover, look)
     for i in 0u64..g.body.len() {

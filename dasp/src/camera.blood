@@ -337,6 +337,18 @@ pub fn ChaseCamera.look(mut c: ChaseCamera, input: dasp.InputState) {
     c.pitch = std.f32.clamp(c.pitch + input.look_dy * c.look_sens, -1.35, 1.1)
 }
 
+/// Flips the requested shoulder. The offset eases across the pivot as the view updates.
+pub fn ChaseCamera.swap_shoulder(mut c: ChaseCamera) {
+    c.shoulder = -c.shoulder
+}
+
+/// Adjusts the boom length. Positive wheel notches bring the camera closer.
+pub fn ChaseCamera.zoom(mut c: ChaseCamera, wheel: f32) {
+    if std.f32.is_finite(wheel) && wheel != 0.0 {
+        c.distance = std.f32.clamp(c.distance * std.f32.exp(-wheel * 0.12), 1.6, 6.5)
+    }
+}
+
 /// Knocks the view downward, for hard landings. `speed` is the impact speed.
 pub fn ChaseCamera.thump(mut c: ChaseCamera, speed: f32) {
     c.dip_speed -= std.f32.min(speed * 0.12, 3.0)
@@ -373,16 +385,17 @@ pub fn ChaseCamera.update(mut c: ChaseCamera, target: ChaseTarget, set: dasp.col
     let distance = c.distance + c.back_off * c.pace
     let near = set.near(c.pivot, distance + std.f32.abs(c.shoulder) + c.probe_radius + 0.5, target.entity)
     // First out to the shoulder, then back from there.
-    let out = math.Vec3.new(std.f32.cos(c.yaw), 0.0, std.f32.sin(c.yaw)).scale(if c.shoulder < 0.0 { -1.0 } else { 1.0 })
-    let room = std.f32.abs(c.shoulder)
+    let beside = c.aside + (c.shoulder - c.aside) * ease(5.0, dt)
+    let side = if beside < 0.0 { -1.0 } else { 1.0 }
+    let right = math.Vec3.new(std.f32.cos(c.yaw), 0.0, std.f32.sin(c.yaw))
+    let room = std.f32.abs(beside)
     if room > 0.0 {
-        if near.sphere_cast(c.pivot, c.probe_radius, out, room) is .Some(hit) {
+        if near.sphere_cast(c.pivot, c.probe_radius, right.scale(side), room) is .Some(hit) {
             room = std.f32.max(hit.t, 0.0)
         }
     }
-    let beside = if c.shoulder < 0.0 { -room } else { room }
-    c.aside = if room < std.f32.abs(c.aside) { beside } else { c.aside + (beside - c.aside) * ease(5.0, dt) }
-    let from = c.pivot.add(out.scale(std.f32.abs(c.aside)))
+    c.aside = side * room
+    let from = c.pivot.add(right.scale(c.aside))
     let open = match near.sphere_cast(from, c.probe_radius, back, distance) {
         .Some(hit) => std.f32.max(hit.t, 0.4)
         .None => distance

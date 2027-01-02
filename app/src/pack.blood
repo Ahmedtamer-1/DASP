@@ -110,8 +110,50 @@ pub fn Pack.points(p: Pack, key: str) -> Vec<f32> {
     let .Some(v) = p.head.get_view(key) else { return [] }
     p.floats(v)
 }
+// Catmull-Rom at a quarter texel. Clamp to the two neighbours to avoid bright
+// outlines on dark stitching and overshoot at cutout edges.
+priv fn quarter(a: u8, b: u8, c: u8, d: u8) -> u8 {
+    let value = (111 * b.to_i32() + 29 * c.to_i32() - 9 * a.to_i32() - 3 * d.to_i32() + 64) / 128
+    std.num.clamp(value, std.num.min(b, c).to_i32(), std.num.max(b, c).to_i32()).to_u8()
+}
+// Double one axis, transposing for the next pass. Wrap like the garment sampler.
+priv fn enlarge_rows(src: image.Image) -> image.Image {
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let pixels: Vec<u8> = Vec.filled(w * h * 8u64, 0u8)
+    for x in 0u64..w {
+        let left = (x + w - 1u64) % w
+        let right = (x + 1u64) % w
+        for y in 0u64..h {
+            let out = (x * 2u64 * h + y) * 4u64
+            for k in 0u64..4u64 {
+                let row = y * w * 4u64 + k
+                let a = src.pixels[row + left * 4u64]
+                let b = src.pixels[row + x * 4u64]
+                let c = src.pixels[row + right * 4u64]
+                pixels[out + k] = quarter(c, b, a, src.pixels[row + ((left + w - 1u64) % w) * 4u64])
+                pixels[out + h * 4u64 + k] = quarter(a, b, c, src.pixels[row + ((right + 1u64) % w) * 4u64])
+            }
+        }
+    }
+    image.Image { w: src.h, h: src.w * 2u32, pixels: move pixels }
+}
+test "garment enlargement preserves constant colours and never rings" {
+    let src = image.Image { w: 2u32, h: 1u32, pixels: [32u8, 40u8, 70u8, 255u8, 32u8, 40u8, 70u8, 255u8] }
+    let result = enlarge_rows(enlarge_rows(src))
+    assert result.w == 4u32 && result.h == 2u32
+    for i in 0u64..32u64 {
+        assert result.pixels[i] == src.pixels[i % 4u64]
+    }
+    assert quarter(255u8, 0u8, 0u8, 255u8) == 0u8
+}
 /// A picture as red, green, blue, and alpha.
 pub fn picture(assets: str, name: str) -> image.Image needs { std.sys.Fs } fails { Trouble } {
     let raw = read_file("$assets/tex/$name.webp")?
-    try { image.decode(raw, image.Caps { max_pixels: 67000000u64 })? } catch { _ => fail Trouble { why: "the picture $name is broken" } }
+    let p = try { image.decode(raw, image.Caps { max_pixels: 67000000u64 })? } catch { _ => fail Trouble { why: "the picture $name is broken" } }
+    // Only colour maps seen up close. Keep packed normals and roughness intact.
+    if (name == "jacket" || name == "jeans" || name == "celtic") && p.w <= 1024u32 && p.h <= 1024u32 {
+        return enlarge_rows(enlarge_rows(p))
+    }
+    p
 }

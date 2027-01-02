@@ -87,6 +87,16 @@ priv fn worst_slide(mut a: Animator, mut m: dasp.loco.Mover, set: dasp.col.Shape
     worst
 }
 
+test "walking arm swing follows stride separation and ignores common displacement" {
+    let forward = swing_target(0.30, -0.20, 1.25)
+    assert forward < 0.0
+    assert std.f32.abs(forward - swing_target(0.40, -0.10, 1.25)) < 0.00001
+    assert std.f32.abs(forward + swing_target(-0.20, 0.30, 1.25)) < 0.00001
+    assert swing_target(0.15, 0.15, 1.85) == 0.0
+    assert swing_target(0.30, -0.20, 1.85) < forward
+    assert std.f32.abs(swing_target(0.80, -0.80, 1.85)) <= 0.30
+}
+
 test "planted feet do not slide while walking, running, and sprinting" {
     let set = world([])
     let a = stand()
@@ -220,7 +230,31 @@ test "hands come up before a wall and the head follows the eyes" {
         assert a.joint(9u64).z > -3.52
     }
     assert highest > 1.15
+    assert a.hands[0].planted && a.hands[1].planted
+    assert std.f32.abs(a.joint(9u64).z + 3.465) < 0.015
+    assert std.f32.abs(a.joint(13u64).z + 3.465) < 0.015
     assert a.now.turn[HEAD].mul_vec3(math.Vec3.NEG_Z).x > 0.3
+}
+
+test "only the nearby palm rests on a side wall and releases gradually" {
+    let set = world([block(v3(0.92, 2.0, 0.0), v3(0.5, 2.0, 4.0))])
+    let a = stand()
+    for _ in 0u64..90u64 {
+        a.step(Motion {}, set, DT)
+    }
+    assert a.hands[1].planted && a.hands[1].weight > 0.99
+    assert a.hands[0].weight == 0.0
+    let palm = a.joint(13u64)
+    assert std.f32.abs(palm.x - 0.385) < 0.01
+    a.step(Motion { feet: v3(0.0, 0.0, -0.03) }, set, DT)
+    assert a.joint(13u64).distance(palm) < 0.005
+    let free = world([])
+    a.step(Motion {}, free, DT)
+    assert a.hands[1].weight > 0.75 && a.hands[1].weight < 1.0
+    for _ in 0u64..60u64 {
+        a.step(Motion {}, free, DT)
+    }
+    assert a.hands[1].weight < 0.01
 }
 
 test "feet stay planted sideways and backward while the chest faces ahead" {

@@ -161,6 +161,8 @@ pub struct View {
     flare: f32 = 0.0
     /// Nothing moves, so that frames may be averaged for long.
     still: bool = false
+    /// Offline captures take one path sample per call, without the preview blend.
+    exact: bool = false
     /// Start over: the view jumped.
     cut: bool = false
     hair: f32 = 1.0
@@ -446,6 +448,19 @@ fn Renderer.after(mut r: Renderer) needs { app.gpu.Card, std.Unsafe } {
 }
 @overflow(wrap)
 fn chance_of(count: u32, round: u32) -> u32 { count * MOST_SAMPLES.to_u32() + round }
+const PATH_LIMIT: u32 = 4096u32
+const PREVIEW_END: u32 = 24u32
+fn batch_size(samples: u32, budget: u32) -> u32 {
+    if samples == 0u32 { return 1u32 }
+    if samples >= PATH_LIMIT { return 0u32 }
+    std.num.min(PATH_LIMIT - samples, std.num.min(budget, MOST_SAMPLES.to_u32()))
+}
+test "path batches start singly and never overrun the accumulation buffer" {
+    assert batch_size(0u32, 8u32) == 1u32
+    assert batch_size(20u32, 12u32) == 8u32
+    assert batch_size(4094u32, 8u32) == 2u32
+    assert batch_size(4096u32, 8u32) == 0u32
+}
 fn groups(n: u32, of: u32) -> u32 { (n + of - 1u32) / of }
 /// Nothing of a simulated piece can be drawn before its first step.
 fn blank(p: app.mesh.Piece) -> bool { p.tris == 0u32 || p.posed && p.sim && p.next.is_empty() }
@@ -460,17 +475,20 @@ fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mu
     let past = 1u64 - now
     // Path tracing averages while nothing moves. Until then, and while it starts, the ray traced picture stays.
     let paths = light == .Path && view.still
+    // Once the preview stops, neither ping-pong buffer represents the last frame.
+    let resume = !paths && r.samples >= PREVIEW_END
     if !paths || view.cut || r.fresh {
         r.samples = 0u32
+        r.per_frame = 1u32
     }
     let traced = light != .Fast
     let how: Light = if traced { .Traced } else { .Fast }
-    let quick = !paths || r.samples < 24u32
+    let quick = !paths || !view.exact && r.samples < PREVIEW_END
     if how != r.shown {
         r.fresh = true
         r.shown = how
     }
-    let fresh = r.fresh || view.cut
+    let fresh = r.fresh || view.cut || resume
     if fresh {
         r.vp_was = view.vp
         r.eye_was = view.eye
@@ -479,7 +497,7 @@ fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mu
     if r.asked[k] {
         if r.gpu.took(r.times, k.to_u32() * 2u32) is .Some(ms) {
             r.gpu_ms += (ms - r.gpu_ms) * (if r.gpu_ms == 0.0 { 1.0 } else { 0.1 })
-            if paths && r.samples > 0u32 {
+            if paths && !view.exact && r.samples >= app.gpu.FRAMES.to_u32() && r.samples < PATH_LIMIT {
                 if ms < 9.0 {
                     r.per_frame = std.num.min(r.per_frame + 1u32, MOST_SAMPLES.to_u32())
                 } else if ms > 15.0 {
@@ -489,7 +507,7 @@ fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mu
         }
     }
     r.asked[k] = true
-    let rounds = if paths && r.samples > 0u32 && r.samples < 4096u32 { r.per_frame } else { 1u32 }
+    let rounds = if paths { batch_size(r.samples, if view.exact { 1u32 } else { r.per_frame }) } else { 1u32 }
 
     let c = r.turns[k].cmd
     r.gpu.pad.clear()
@@ -537,13 +555,13 @@ fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mu
     for i in list {
         let posed = all[i].posed
         let sim = all[i].sim
-        if sim && posed && !all[i].next.is_empty() {
+        if !frozen && sim && posed && !all[i].next.is_empty() {
             if all[i].up[k].raw == 0u64 {
                 let usage = r.gpu.geometry_usage()
                 all[i].up[k] = r.gpu.buffer(all[i].next.len() * 4u64, usage, .Upload)
             }
             all[i].up[k].write_f32(0u64, all[i].next)
-        } else if sim && !posed {
+        } else if !frozen && sim && !posed {
             all[i].live[now].write_f32(0u64, all[i].next)
         }
         let moving = posed || sim
@@ -571,17 +589,18 @@ fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mu
         f.body_rest = data[0].rest
     }
     // Several frames' worth of chance for path tracing, otherwise one.
-    for n in 0u32..rounds {
-        let i = (if paths { r.samples + n } else { r.count }) % 1024u32 + 1u32
+    // Post processing still reads the first frame record after convergence.
+    for n in 0u32..std.num.max(rounds, 1u32) {
+        let i = (if paths { r.samples + n } else { r.count % 1024u32 }) + 1u32
         f.jitter = [halton(i, 2u32) - 0.5, halton(i, 3u32) - 0.5]
         f.vp = math.Mat4.from_translation(math.Vec3.new(2.0 * f.jitter[0] / w.to_f32(), -2.0 * f.jitter[1] / h.to_f32(), 0.0)).mul(view.vp)
         f.inv = f.vp.try_inverse() ?? math.Mat4.IDENTITY
-        f.count = chance_of(r.count, n)
+        f.count = if paths { chance_of(r.samples + n, 0u32) } else { chance_of(r.count, n) }
         f.samples = r.samples + n
         r.turns[k].frames.write(n.to_u64() * FRAME_SIZE, [f])
     }
     for i in list {
-        if !all[i].posed {
+        if frozen || !all[i].posed {
             continue
         }
         let from = if all[i].sim { all[i].up[k].at } else { 0u64 }
@@ -601,7 +620,7 @@ fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mu
     }
     r.gpu.barrier(c)
     for i in list {
-        if all[i].fine is .Some(x) && (!all[i].sim || all[i].up[k].raw != 0u64) {
+        if !frozen && all[i].fine is .Some(x) && (!all[i].sim || all[i].up[k].raw != 0u64) {
             r.gpu.dispatch(c, r.programs.refine, Push { frame: frame_at, i: [x.count, all[i].count, 0u32, 0u32], p: x.coarse.at, q: all[i].live[now].at, r: x.links.at }, groups(all[i].count, 64u32), 1u32, 1u32)
         }
     }
@@ -654,9 +673,6 @@ fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mu
     let around = [t.depth.tex, t.flat[1].tex, t.flat[4].tex, t.flat[0].tex]
     for n in 0u32..rounds {
         let frame = frame_at + n.to_u64() * FRAME_SIZE
-        if paths && r.samples >= 4096u32 {
-            break
-        }
         r.gpu.begin(c, [t.flat[0].face, t.flat[1].face, t.flat[2].face, t.flat[3].face, t.flat[4].face], t.depth.face, w, h)
         r.draw_all(c, all, list, frame, false)
         r.strands(c, hair_info, frame, false)
@@ -699,13 +715,13 @@ fn Renderer.record(mut r: Renderer, view: View, mut hero: Vec<app.hero.Hero>, mu
         }
     }
     if paths {
-        r.samples = std.num.min(r.samples + rounds, 4096u32)
+        r.samples += rounds
     }
     // While only paths are traced, the quick picture stays where it was last written.
     let shown = if quick { now } else { r.last_quick }
     r.last_quick = shown
     let main = if paths { t.sum.tex } else { t.steady[shown].tex }
-    let mix = if paths { std.f32.clamp((r.samples.to_f32() - 4.0) / 28.0, 0.0, 1.0) } else { 1.0 }
+    let mix = if paths && !view.exact { std.f32.clamp((r.samples.to_f32() - 4.0) / 28.0, 0.0, 1.0) } else { 1.0 }
     let source = if mix > 0.5 { main } else { t.steady[shown].tex }
     // --- Glow, and the blur behind glass ---
     let n = t.blur.len()
@@ -855,7 +871,8 @@ fn Renderer.about(r: Renderer, view: View, hero: Vec<app.hero.Hero>, w: u32, h: 
         extent = 1.25
         deep = 4.0
     } else {
-        f.lamps[0] = Lamp { dir: [-0.44, 0.44, -0.86], size: 0.020, color: [2.6, 1.95, 1.35], tall: 0.020 }
+        // A narrower sun reduces the noisy penumbra on the course's single shadow ray.
+        f.lamps[0] = Lamp { dir: [-0.44, 0.44, -0.86], size: 0.009, color: [2.6, 2.06, 1.57], tall: 0.009 }
         f.scene = 1
         f.fog = 0.0075
         f.exposure = 1.0

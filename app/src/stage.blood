@@ -32,8 +32,8 @@ pub struct Stage {
     /// How far the view was turned since the course took it.
     priv turn: [f32; 2] = [0.0, 0.0]
     /// Held, as far as the course and the shortcuts go: a change of mode lets go of everything.
-    priv keys: [bool; 24] = [false; 24]
-    /// X changes between a jog and a walk.
+    priv keys: [bool; 25] = [false; 25]
+    /// V changes between brisk and easy walking.
     priv walk: bool = false
     /// Seconds since the start, and when and where the pointer was last pressed.
     priv clock: f32 = 0.0
@@ -205,7 +205,7 @@ priv fn Stage.play(mut s: Stage) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, s
 }
 priv fn Stage.enter(mut s: Stage, m: Mode) {
     s.mode = m
-    s.keys = [false; 24]
+    s.keys = [false; 25]
     s.turn = [0.0, 0.0]
     s.want_hold = m == .Playing
 }
@@ -227,7 +227,7 @@ priv fn Stage.controls(mut s: Stage, pad: app.input.Pad, dt: f32) -> Controls {
     if k[app.input.CONTROL] || k[app.input.C] {
         b |= app.course.CROUCH
     }
-    if s.walk {
+    if s.walk && !k[app.input.SHIFT] && !(pad.there && pad.sprint) {
         b |= app.course.WALK
     }
     let look = s.turn
@@ -258,10 +258,12 @@ priv fn Stage.key(mut s: Stage, k: u64) {
             s.enter(.Paused)
         } else if k == app.input.R && !s.course.is_empty() {
             s.course[0].restart(mut s.hero[0])
-        } else if k == app.input.X {
+        } else if k == app.input.X && !s.course.is_empty() {
+            s.course[0].swap_shoulder()
+        } else if k == app.input.V {
             s.walk = !s.walk
             if !s.course.is_empty() {
-                s.course[0].say(if s.walk { "Walking" } else { "Jogging" }, 0.9)
+                s.course[0].say(if s.walk { "Walking" } else { "Brisk walk" }, 0.9)
             }
         } else if k == app.input.L {
             s.store.set.flare = !s.store.set.flare
@@ -422,6 +424,9 @@ priv fn Stage.studio(mut s: Stage, dt: f32, aspect: f32, moved: [f32; 2], light:
 priv fn Stage.run(mut s: Stage, pad: app.input.Pad, dt: f32, aspect: f32, light: app.render.Light) -> app.render.View needs { app.gpu.Card, std.Unsafe, std.sys.Fs } {
     let running = s.mode == .Playing
     let c = if running { s.controls(pad, dt) } else { Controls {} }
+    if running {
+        s.course[0].zoom(s.ui.input.wheel)
+    }
     s.course[0].step(mut s.r.gpu, s.lib, mut s.hero[0], if running { dt } else { 0.0 }, aspect, c.buttons, c.go, c.look)
     s.sounds.append_move(std.mem.take(mut s.course[0].sounds))
     s.course[0].show(mut s.ui, running)
@@ -454,7 +459,7 @@ priv fn Stage.pause(mut s: Stage) needs { std.sys.Fs } {
         }
     }
     s.ui.fill(app.ui.rect(0.0, s.ui.h - 44.0, s.ui.w, 44.0), 0.0, app.ui.shade(0.0, 0.28))
-    s.ui.centered(s.ui.w * 0.5, s.ui.h - 22.0, 12.5, .Medium, app.ui.ink(0.75), "W A S D move    Space jump or climb    Shift sprint    X walk or jog    Ctrl crouch or slide    R start over    L lens flare    F2 picture    Esc pause")
+    s.ui.centered(s.ui.w * 0.5, s.ui.h - 22.0, 12.5, .Medium, app.ui.ink(0.75), "WASD move    Space jump/climb    Shift run    X shoulder    Wheel zoom    V walk pace    Ctrl crouch/slide    R reset    L flare    F2 photo    Esc pause")
     if s.panel {
         s.sheet()
     }
@@ -568,6 +573,7 @@ priv fn key_named(name: str) -> u64 {
         "ctrl" => app.input.CONTROL
         "c" => app.input.C
         "x" => app.input.X
+        "v" => app.input.V
         "r" => app.input.R
         "l" => app.input.L
         "p" => app.input.P

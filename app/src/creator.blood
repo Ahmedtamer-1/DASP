@@ -25,7 +25,7 @@ priv fn place_of(t: Tab) -> u64 {
         .Silver => 10u64
     }
 }
-pub const PACES: [f32; 4] = [0.0, 1.45, 3.8, 6.8]
+pub const PACES: [f32; 4] = [0.0, dasp_play.BRISK, dasp_play.JOG, dasp_play.RUN]
 /// How many changes can be taken back.
 priv const MOST_PAST: u64 = 200u64
 
@@ -419,7 +419,7 @@ pub fn Creator.show(mut me: Creator, mut ui: app.ui.Ui, mut store: app.store.Sto
     }
 
     // Light and movement.
-    let low = app.ui.rect(std.f32.min(mid - 318.0, ui.w - m - 148.0 - 14.0 - 636.0), ui.h - m - 62.0, 636.0, 62.0)
+    let low = app.ui.rect(std.f32.min(mid - 366.0, ui.w - m - 148.0 - 14.0 - 732.0), ui.h - m - 62.0, 732.0, 62.0)
     ui.glass(low, 31.0)
     let lights: [str; 3] = ["Fast", "Ray traced", "Path traced"]
     if ui.segments("light", app.ui.rect(low.x + 12.0, low.y + 12.0, 272.0, 38.0), lights, if rays { store.set.light } else { 0u64 }) is .Some(k) {
@@ -431,8 +431,8 @@ pub fn Creator.show(mut me: Creator, mut ui: app.ui.Ui, mut store: app.store.Sto
         }
     }
     me.places(mut ui, mut store, low)
-    let paces: [str; 2] = ["Stand", "Walk"]
-    if ui.segments("pace", app.ui.rect(low.x + low.w - 148.0, low.y + 12.0, 136.0, 38.0), paces, if me.pace > 0u64 { 1u64 } else { 0u64 }) is .Some(k) {
+    let paces: [str; 4] = ["Stand", "Walk", "Brisk", "Run"]
+    if ui.segments("pace", app.ui.rect(low.x + low.w - 244.0, low.y + 12.0, 232.0, 38.0), paces, me.pace) is .Some(k) {
         me.pace = k
         me.touched = 0.0
     }

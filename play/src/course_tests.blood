@@ -111,3 +111,29 @@ test "uneven frame times play the same and stay finite" {
         assert c.cloth.max_strain() < 0.5
     }
 }
+
+test "the camera orbits during a jump and moving back turns the player toward it" {
+    let g = Game.new(16u32, 9u32)?
+    g.eng.cloths = []
+    for _ in 0u32..5u32 {
+        g.frame(dasp.InputState.empty(), STEP)
+    }
+    assert g.chase.shoulder > 0.0
+    let yaw = g.eng.characters[g.player].mover.pose.yaw
+    let initial = g.eng.camera.forward()
+    g.frame(dasp.InputState { jump: true, look_dx: 150.0 }, STEP)
+    assert g.events.jumped
+    assert g.eng.camera.forward().dot(initial) < 0.98
+    assert std.f32.abs(g.eng.characters[g.player].mover.pose.yaw - yaw) < 0.001
+
+    // Face straight down the starting platform again before testing reverse movement.
+    let back = Game.new(16u32, 9u32)?
+    back.eng.cloths = []
+    for _ in 0u32..30u32 {
+        back.frame(dasp.InputState { move_z: -1.0 }, STEP)
+    }
+    let mover = back.eng.characters[back.player].mover
+    assert mover.velocity.z > 0.5
+    assert -std.f32.cos(mover.pose.yaw) > 0.9
+    assert std.f32.abs(back.chase.yaw) < 0.001
+}

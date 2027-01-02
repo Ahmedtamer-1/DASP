@@ -544,19 +544,24 @@ priv fn worn_of(g: app.body.Garment, s: app.shape.Shape) -> Vec<Worn> {
         return out
     }
     let arm = s.rest_joint(7u64)
+    // Leave the sleeve cap supported, but allow the simulated fabric below it
+    // to fold independently when the elbow swings forward or the hand braces.
+    let loose = g.about.name == "jacket" || g.about.name == "hoodie" || g.about.name == "oversized"
     for i in 0u64..g.at.len() {
         let v = g.at[i]
         let sleeve_share = app.body.on_arm(g.holds[i])
         let x = std.f32.abs(v.x) - std.f32.abs(arm.x)
         let y = v.y - arm.y
         let pit = app.shape.smooth(0.135, 0.050, math.Vec3.new(x + 0.015, y + 0.105, (v.z - arm.z) * 0.6).length())
-        let sleeve = 0.97 * app.shape.smooth(0.15, 0.55, sleeve_share) * app.shape.smooth(-0.27, -0.16, y)
+        let cuff = if loose { app.shape.smooth(-0.23, -0.08, y) } else { app.shape.smooth(-0.27, -0.16, y) }
+        let sleeve = 0.97 * app.shape.smooth(0.15, 0.55, sleeve_share) * cuff
         let shoulder = 0.85 * app.shape.smooth(-0.075, -0.015, y)
         let much = std.f32.max(std.f32.max(pit, sleeve), shoulder)
         if much > 0.01 {
             // Muscles swell a little when they bend.
             let swell = 0.007 * std.f32.max(app.shape.smooth(0.0, 0.4, sleeve_share), app.shape.smooth(-0.10, -0.03, y) * app.shape.smooth(0.075, 0.115, std.f32.abs(v.x)))
-            out.push(Worn { i, much, at: s.follow(v, g.holds[i]).add(g.normals[i].scale(swell)), n: g.normals[i] })
+            let ease = if loose { 0.004 * cuff * (1.0 - pit) * sleeve_share } else { 0.0 }
+            out.push(Worn { i, much, at: s.follow(v, g.holds[i]).add(g.normals[i].scale(swell + ease)), n: g.normals[i] })
         }
     }
     out

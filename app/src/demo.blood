@@ -58,7 +58,7 @@ pub fn run() needs { app.window.Desk, app.gpu.Card, std.Unsafe, std.sys.Clock, s
     let pad = app.input.Pad {}
     let full = false
     let hold = false
-    let keys = [false; 24]
+    let keys = [false; 25]
     std.sys.Stdio.eprintln("open, sound device ${sound.at != 0u64}")
     let sounding = false
     while !s.closing {
@@ -103,7 +103,7 @@ pub fn run() needs { app.window.Desk, app.gpu.Card, std.Unsafe, std.sys.Clock, s
 }
 
 /// Says what changed.
-priv fn tell(s: app.input.State, keys: [bool; 24]) needs { std.sys.Stdio } {
+priv fn tell(s: app.input.State, keys: [bool; 25]) needs { std.sys.Stdio } {
     let i = s.input
     if s.resized {
         std.sys.Stdio.eprintln("size ${s.size[0]} ${s.size[1]} scale ${s.scale} focused ${s.focused}")

@@ -16,6 +16,7 @@ priv struct Frame {
     /// The middle of the body's footprint, and the camera.
     feet: math.Vec3
     eye: math.Vec3
+    forward: math.Vec3
     screen: [f32; 2]
     held: [u64; 2]
     /// Heel and ball, left then right.
@@ -71,6 +72,7 @@ priv fn Walk.step(mut w: Walk, buttons: u32, go: [f32; 2], look: [f32; 2]) -> Fr
     let (a, b) = (at[8u64].sub(at[7u64]), at[9u64].sub(at[8u64]))
     let bend = std.f32.acos(std.f32.clamp(a.dot(b) / (a.length() * b.length()), -1.0, 1.0))
     Frame {
+        forward: p.model.z_axis.truncate().neg().normalize_or_zero()
         elbow: bend * TURN, feet, eye: math.Vec3.new(f[16], f[17], f[18]), screen: [s.x / s.w, s.y / s.w]
         held: [p.held[0].to_u64(), p.held[1].to_u64()], soles, at, yaw, roll, pitch
     }
@@ -180,17 +182,17 @@ priv fn report_arm(frames: Vec<Frame>, right: bool, sex: str, name: str) needs {
     let opposition = hf / std.f32.sqrt(std.f32.max(hh * ff, 0.000000001))
     let arc = 1000.0 * swing(hands)
     std.sys.Stdio.eprintln("$sex $name $side arm: elbow $low..$high deg, outward $inside..$outside deg, wrist half-swing $arc mm, wrist-ankle correlation $opposition")
-    if name == "walk" {
+    if name == "walk" || name == "brisk" {
         beside(low, 10.0, 20.0, sex, name, "minimum relaxed elbow bend")
         beside(high, 10.0, 20.0, sex, name, "maximum relaxed elbow bend")
         beside(opposition, -1.0, -0.50, sex, name, "same-side ankle and wrist opposition")
     }
 }
 
-test "walking and jogging look the way they should" {
+test "walking at both paces keeps a relaxed opposing arm swing" {
     provide { std.sys.Host } {
         for sex in ["f", "m"] {
-            for (name, b) in [("walk", app.course.WALK), ("jog", 0u32)] {
+            for (name, b) in [("walk", app.course.WALK), ("brisk", 0u32)] {
                 let w = Walk.new(sex)?
                 let _ = w.run(120u64, b, [0.0, 1.0])
                 let f = w.run(180u64, b, [0.0, 1.0])
@@ -250,26 +252,38 @@ test "walking and jogging look the way they should" {
                 beside(head, 0.0, 1.5, sex, name, "the swing of the head")
                 beside(gaze, 0.0, 2.0, sex, name, "how far the gaze leaves the horizon")
                 beside(chest_lag, 1.5, 3.5, sex, name, "how many steps the chest trails the hips")
-                if name == "jog" {
-                    beside(arm_lag, 3.5, 7.0, sex, name, "how many steps the arms trail the hips")
-                    beside(elbow, 20.0, 110.0, sex, name, "the bend of the elbow")
-                }
+                let target: f32 = if name == "walk" { 1.25 } else { 1.85 }
+                beside(speed, target - 0.02, target + 0.02, sex, name, "steady walking speed")
                 beside(drift, 0.0, 0.002, sex, name, "how far the character drifts on the screen")
-                beside(across, 0.08, 0.25, sex, name, "where the character stands on the screen")
+                beside(across, -0.25, -0.08, sex, name, "where the character stands on the screen")
                 beside(behind, 2.0, 3.6, sex, name, "how far the camera is behind")
             }
         }
     }
 }
-/// The largest value either way, over the steps from `from` on.
-priv fn most(f: Vec<Frame>, from: u64, bone: u64) -> f32 {
-    let worst: f32 = 0.0
-    for i in from..f.len() {
-        worst = std.f32.max(worst, std.f32.abs(f[i].yaw[bone]))
+test "the running stride builds up and settles back into a walk" {
+    provide { std.sys.Host } {
+        for sex in ["f", "m"] {
+            let w = Walk.new(sex)?
+            let _ = w.run(60u64, app.course.WALK, [0.0, 1.0])
+            let run = w.run(120u64, app.course.SPRINT, [0.0, 1.0])
+            let first = run[1u64].feet.distance(run[0u64].feet) / DT
+            let full = run[119u64].feet.distance(run[80u64].feet) / (39.0 * DT)
+            beside(first, 1.25, 1.90, sex, "run", "initial speed")
+            beside(full, 5.45, 5.55, sex, "run", "steady speed")
+            let bent: f32 = 0.0
+            for i in 80u64..120u64 {
+                bent += run[i].elbow / 40.0
+            }
+            beside(bent, 20.0, 130.0, sex, "run", "mean elbow flexion")
+            let slow = w.run(80u64, app.course.WALK, [1.0, 1.0])
+            let diagonal = slow[79u64].feet.distance(slow[60u64].feet) / (19.0 * DT)
+            beside(diagonal, 1.22, 1.28, sex, "walk", "diagonal speed")
+        }
     }
-    worst
 }
-test "legs go any way while the chest faces ahead" {
+
+test "the body faces the direction of movement" {
     provide { std.sys.Host } {
         for sex in ["f", "m"] {
             let w = Walk.new(sex)?
@@ -282,25 +296,15 @@ test "legs go any way while the chest faces ahead" {
                 let (name, b, go) = (ways[i].0.clone(), ways[i].1, ways[i].2)
                 let f = w.run(70u64, b, go)
                 let speed = f[69u64].feet.sub(f[40u64].feet).length() / (29.0 * DT)
-                let hips: f32 = 0.0
-                for k in 40u64..f.len() {
-                    hips += f[k].yaw[0u64]
-                }
-                hips = hips / 30.0
                 let slid = slide(f)
-                let (chest, head) = (most(f, 40u64, 3u64), most(f, 40u64, 5u64))
-                std.sys.Stdio.eprintln("$sex $name: $speed m/s, slide $slid mm, chest yaw $chest, head yaw $head all ${most(f, 0u64, 5u64)}, hips $hips")
+                std.sys.Stdio.eprintln("$sex $name: $speed m/s, slide $slid mm")
                 beside(slid, 0.0, 0.4999999, sex, name, "how far a planted foot slides, in mm,")
-                beside(chest, 0.0, 8.999999, sex, name, "the turn of the chest")
-                beside(head, 0.0, 6.999999, sex, name, "the turn of the head")
-                if name == "left" {
-                    assert hips > 25.0
-                } else if name == "right" {
-                    assert hips < -25.0
-                } else if name == "stop" {
+                if name == "stop" {
                     assert speed < 0.05
                 } else {
                     assert speed > 1.0
+                    let heading = math.Vec3.new(go[0], 0.0, -go[1]).normalize_or_zero()
+                    assert f[69u64].forward.dot(heading) > 0.9
                 }
             }
         }

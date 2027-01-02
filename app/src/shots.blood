@@ -177,11 +177,12 @@ pub fn run(assets: str, g: Given) needs { app.gpu.Card, std.Unsafe, std.sys.Fs, 
     }
     let things: Vec<app.mesh.Piece> = []
     things.push(ground(mut r.gpu, place))
-    let n = g.number("--samples", 24.0).to_u32()
+    let n = std.f32.clamp(g.number("--samples", 24.0), 1.0, 4096.0).to_u32()
     let px: Vec<u8> = []
     let t3 = std.sys.Clock.now()
     for i in 0u32..n {
         let v = app.render.View { vp: cam.vp, eye: cam.eye, fov_scale: cam.half, light, place: .Some(place), focus: math.Vec3.new(0.0, 0.9, 0.0), time: i.to_f32() / 60.0, still: speed == 0.0, cut: i == 0u32 }
+        v.exact = true
         px = r.picture(v, mut hero, mut things, [], 1.0, w, h, i + 1u32 == n)
     }
     std.sys.Stdio.eprintln("$n frames in ${(std.sys.Clock.now() - t3) / 1000000u64} ms")

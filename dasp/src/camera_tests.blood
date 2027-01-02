@@ -247,3 +247,31 @@ test "over the shoulder the target keeps its place on the screen and walls push 
     let held = at.x - c.to_camera(1.6, 0.1, 200.0).eye.x
     assert free > 0.33 && held < 0.15
 }
+
+test "shoulder swaps ease through the center and wheel zoom stays bounded" {
+    let c = ChaseCamera.facing(0.0)
+    c.shoulder = 0.34
+    let open = dasp.col.ShapeSet { shapes: [] }
+    let target = ChaseTarget { feet: math.Vec3.ZERO }
+    let dt: f32 = 0.016_666_668
+    c.update(target, open, dt)
+    let first = c.to_camera(1.6, 0.1, 200.0)
+    assert first.eye.x > 0.33
+
+    c.swap_shoulder()
+    c.update(target, open, dt)
+    let next = c.to_camera(1.6, 0.1, 200.0)
+    assert next.eye.x > 0.0 && next.eye.x < first.eye.x
+    for _ in 0u32..60u32 {
+        c.update(target, open, dt)
+    }
+    assert c.to_camera(1.6, 0.1, 200.0).eye.x < -0.32
+
+    let old = c.distance
+    c.zoom(1.0)
+    assert c.distance < old
+    c.zoom(100.0)
+    assert approx(c.distance, 1.6, 0.000_1)
+    c.zoom(-100.0)
+    assert approx(c.distance, 6.5, 0.000_1)
+}
