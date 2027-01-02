@@ -1029,6 +1029,8 @@ pub fn Hero.paint(mut h: Hero, lib: app.library.Library, c: app.character.Charac
             _ => 0.0
         }
         m.flags = if slot == app.body.UNDER { covered } else { 0 }
+        // How far a shoe is drawn before the foot in it, which would stick out at its side.
+        m.spare = [if slot == app.body.SHOES { 0.012 } else { 0.0 }, 0.0]
         m.sheer = if slot != app.body.LEGS { 0.0 } else if c.has(app.pick.LEGS, "sheer") { 0.52 } else { 0.90 }
         h.pieces[i + 1u64].mesh = m
     }
@@ -1347,6 +1349,49 @@ pub fn Hero.motion(h: Hero, side: u64) -> [f32; 4] {
     let s = h.tissue[side]
     let d = s.previous.lerp(s.offset, std.f32.clamp(h.pose.blend, 0.0, 1.0))
     [d.x, d.y, d.z, h.pose.relax[side]]
+}
+/// Every finger of both hands as `dasp.anim.Animator.fingers` has it.
+pub fn Hero.fingers(h: Hero) -> [[f32; 4]; 10] {
+    let out = [[0.0f32; 4]; 10]
+    if h.pose.fingers.len() == 40u64 {
+        for i in 0u64..40u64 {
+            out[i / 4u64][i % 4u64] = h.pose.fingers[i]
+        }
+    }
+    out
+}
+/// How hard every muscle works as `dasp.anim.Animator.muscles` has it.
+pub fn Hero.muscles(h: Hero) -> [[f32; 4]; 6] {
+    let out = [[0.0f32; 4]; 6]
+    if h.pose.muscles.len() == 24u64 {
+        for i in 0u64..24u64 {
+            out[i / 4u64][i % 4u64] = h.pose.muscles[i]
+        }
+    }
+    out
+}
+/// Hip, knee, ankle, shoulder, elbow, and wrist of the right side at rest. The last number of the first is how much of a
+/// working muscle shows.
+pub fn Hero.limbs(h: Hero) -> [[f32; 4]; 6] {
+    let out = [[0.0f32; 4]; 6]
+    let j = h.shape.joints()
+    let of: [u64; 6] = [18, 19, 20, 11, 12, 13]
+    for i in 0u64..6u64 {
+        let k = of[i] * 3u64
+        out[i] = [std.f32.abs(j[k]), j[k + 1u64], j[k + 2u64], 0.0]
+    }
+    out[0][3] = std.f32.clamp(1.25 + 0.45 * h.c.get(app.dial.MUSCLE) + 0.25 * h.c.get(app.dial.CUT) - 0.30 * std.f32.max(h.c.get(app.dial.WEIGHT), 0.0), 0.50, 2.0)
+    out
+}
+/// The fingers of the right hand as they were sculpted, thumb first: five tips, and then which way each one points.
+pub fn knuckles_of(sex: str) -> [[f32; 4]; 10] {
+    if sex == "m" {
+        [[0.2348, -0.0510, -0.0735, 0.0], [0.2455, -0.1210, -0.0570, 0.0], [0.2466, -0.1345, -0.0276, 0.0], [0.2479, -0.1334, 0.0008, 0.0], [0.2457, -0.1107, 0.0314, 0.0]
+            [-0.108, -0.657, -0.746, 0.0], [-0.097, -0.904, -0.417, 0.0], [-0.089, -0.958, -0.273, 0.0], [-0.092, -0.982, -0.168, 0.0], [0.010, -1.0, 0.022, 0.0]]
+    } else {
+        [[0.2732, -0.0541, -0.0730, 0.0], [0.2891, -0.1226, -0.0565, 0.0], [0.2912, -0.1360, -0.0271, 0.0], [0.2925, -0.1349, 0.0015, 0.0], [0.2903, -0.1122, 0.0321, 0.0]
+            [-0.108, -0.656, -0.747, 0.0], [-0.054, -0.907, -0.418, 0.0], [-0.042, -0.962, -0.270, 0.0], [-0.036, -0.986, -0.162, 0.0], [0.065, -0.998, 0.022, 0.0]]
+    }
 }
 pub fn Hero.camera_target(mut h: Hero, eye: math.Vec3, speed: f32) -> math.Vec3 {
     if speed > 0.0 {

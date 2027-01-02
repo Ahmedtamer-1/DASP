@@ -19,9 +19,12 @@ void soften(vec3 p, mat3x4 m, inout Live o) {
   o.pos += d * w;
   o.nrm -= grad * dot(o.nrm, d) / max(.5, 1. + dot(grad, d));
 }
-// A smooth bend beyond the knuckles on the wrist-only rig. Leave the palm and wrist anchored.
-void relaxHand(inout Rest r) {
-  if (abs(r.at.x) < .18 || r.at.y > .08) return;
+// Distance from the tip of each finger back to its knuckle, middle joint, and last joint, and how much it closes sideways at ease.
+const vec4 HINGE[5] = vec4[5](vec4(.053, .029, .010, 0.), vec4(.080, .044, .022, .10), vec4(.086, .047, .023, .03), vec4(.080, .044, .022, -.03), vec4(.066, .034, .018, -.10));
+vec3 spun(vec3 p, vec3 k, float a) { return mix(k * dot(k, p), p, cos(a)) + cross(k, p) * sin(a); }
+// The skeleton ends at the wrist. Every finger, and the ring on it, bends at its own three joints from there, in the space of the sculpted hand.
+void bendFingers(inout Rest r) {
+  if (abs(r.at.x) < .18 || r.at.y > .03) return;
   int side = r.at.x > 0. ? 1 : 0;
   vec4 shares = four(r.share);
   float amount = 0.;
@@ -30,22 +33,63 @@ void relaxHand(inout Rest r) {
   shares = four(r.shareToo);
   for (int j = 0; j < 4; ++j)
     if (int((r.boneToo >> (8*j)) & 255u) == 9 + side * 4) amount += shares[j];
-  amount *= F.motion[side].w;
-  if (amount <= 0.) return;
-  float way = sign(r.at.x);
-  vec3 axis = vec3(r.info.z, -sqrt(max(0., 1. - dot(r.info.zw, r.info.zw))), r.info.w);
-  vec3 inward = normalize(vec3(-way, 0., 0.) + axis * abs(axis.x));
-  float reach = r.info.y;
-  float t = clamp((reach - .068) / .100, 0., 1.);
-  float curl = amount * mix(.008, .014, smoothstep(-.045, .035, r.at.z));
-  r.shaped += inward * (curl * t * t);
-  r.nrm = normalize(r.nrm - axis * (20. * curl * t * dot(r.nrm, inward)) + 1e-9);
+  if (amount <= .01) return;
+  vec3 flip = vec3(side == 1 ? 1. : -1., 1., 1.), p = r.at * flip, n = r.nrm * flip, moved = vec3(0.), faces = vec3(0.); float all = 1e-5;
+  for (int i = 0; i < 5; ++i) {
+    vec3 tip = F.knuckle[i].xyz, dir = normalize(F.knuckle[5 + i].xyz); vec4 h = HINGE[i], a = F.finger[side * 5 + i] * amount;
+    float t = dot(p - tip, dir), d = length(p - tip - dir * clamp(t, -h.x, 0.)), w = exp(-d * d / 2.4e-5);
+    vec3 inward = i == 0 ? vec3(-.55, -.30, .78) : vec3(-1., 0., 0.); inward = normalize(inward - dir * dot(dir, inward));
+    vec3 axis = cross(dir, inward), q = p, m = n;
+    if (i > 0) { float s = a.z * smoothstep(-.006, .006, t + h.z); vec3 o = tip - dir * h.z; q = o + spun(q - o, axis, s); m = spun(m, axis, s); }
+    float s = a.y * smoothstep(-.008, .008, t + h.y); vec3 o = tip - dir * h.y; q = o + spun(q - o, axis, s); m = spun(m, axis, s);
+    float k = smoothstep(-.013, .011, t + h.x); o = tip - dir * h.x; s = a.x * k; q = o + spun(q - o, axis, s); m = spun(m, axis, s);
+    s = h.w * (1. - F.finger[side * 5 + i].w) * k * amount; q = o + spun(q - o, inward, s); m = spun(m, inward, s);
+    moved += w * (q - p); faces += w * (m - n); all += w;
+  }
+  r.shaped += moved / all * flip;
+  r.nrm = normalize(r.nrm + faces / all * flip + 1e-9);
+}
+// Muscles get thicker where they shorten, in the places where shape.blood sculpts them. In metres out of the skin.
+float bell(float x, float at, float wide) { float d = (x - at) / wide; return exp(-d * d); }
+float work(int side, int i) { int k = side * 12 + i; return F.muscle[k / 4][k % 4]; }
+float flexed(vec3 p, int side, vec4 part) {   // p on the right side. part: thigh, shin, upper arm, and trunk.
+  float h = 0.;
+  for (int i = 0; i < 3; i++) if (part[i] > .01) {
+    vec3 a = F.limb[i == 2 ? 3 : i].xyz, l = F.limb[i == 2 ? 4 : i + 1].xyz - a; float t = dot(p - a, l) / dot(l, l); vec3 off = p - a - l * clamp(t, 0., 1.), u = off / sqrt(dot(off, off) + .0004);
+    float front = smoothstep(0., .9, -u.z), back = smoothstep(0., .9, u.z), outer = smoothstep(0., .9, u.x), inner = smoothstep(0., .9, -u.x), close = 1. - smoothstep(.11, .15, length(off));
+    h += part[i] * close * (i == 0 ? work(side, 1) * (.0060 * front * bell(t, .46, .24) + .0035 * inner * front * bell(t, .82, .09) + .0035 * outer * bell(t, .52, .22)) + work(side, 2) * .0058 * back * bell(t, .55, .22)
+      : i == 1 ? work(side, 3) * (.0066 * back * bell(t, .26, .13) + .0032 * inner * bell(t, .32, .11) - .0016 * back * bell(t, .60, .12)) + work(side, 4) * .0024 * front * (.4 + .6 * outer) * bell(t, .28, .20)
+      : work(side, 5) * .0045 * outer * bell(t, .20, .18) + work(side, 6) * .0060 * front * bell(t, .58, .19) + work(side, 7) * .0045 * back * bell(t, .46, .22));
+  }
+  vec2 q = (p.xy - vec2(.091, -.015)) / vec2(.066, .070);
+  h += (part.w + part.x) * smoothstep(.05, .12, p.z) * .0050 * work(side, 0) * exp(-dot(q, q));
+  float low = smoothstep(.02, .10, p.y) * (1. - smoothstep(.34, .46, p.y));
+  return h + part.w * low * (work(side, 8) * .0036 * smoothstep(.02, .08, p.z) * bell(p.x, .036, .022) - work(side, 9) * .0030 * smoothstep(-.03, -.08, p.z) * bell(p.x, .0, .085));
+}
+// The flesh of thighs and calves follows the bone a moment late.
+float loose(vec3 p, int side, vec4 part) {
+  float s = 0.; for (int i = 0; i < 2; i++) if (part[i] > .01) { vec3 a = F.limb[i].xyz, l = F.limb[i + 1].xyz - a; float t = dot(p - a, l) / dot(l, l); s += part[i] * work(side, 10 + i) * bell(t, i == 0 ? .42 : .30, i == 0 ? .30 : .20) * (1. - smoothstep(.11, .15, length(p - a - l * clamp(t, 0., 1.)))) * (i == 0 ? 1. : smoothstep(-.02, .04, p.z - a.z)); } return s;
+}
+vec4 parts_of(Rest r, int side) {
+  vec4 o = vec4(0.); int leg = 14 + side * 4, arm = 7 + side * 4;
+  for (int k = 0; k < 2; k++) { uint b = k == 0 ? r.bone : r.boneToo, w = k == 0 ? r.share : r.shareToo; if (w == 0u) continue; vec4 much = four(w);
+    for (int i = 0; i < 4; i++) { int n = int((b >> (8 * i)) & 255u); if (n == leg) o.x += much[i]; else if (n == leg + 1) o.y += much[i]; else if (n == arm) o.z += much[i]; else if (n < 4) o.w += much[i]; } }
+  return o;
+}
+// w is how far out the skin goes, and xyz how that changes from place to place.
+vec4 strained(Rest r, out float slack) {
+  int side = r.shaped.x > 0. ? 1 : 0; vec4 part = parts_of(r, side); slack = 0.; if (dot(part, vec4(1.)) < .02) return vec4(0.);
+  vec3 flip = vec3(side == 1 ? 1. : -1., 1., 1.), p = r.shaped * flip; const float e = .002; float h = flexed(p, side, part); slack = loose(p, side, part);
+  vec3 g = vec3(flexed(p + vec3(e, 0., 0.), side, part), flexed(p + vec3(0., e, 0.), side, part), flexed(p + vec3(0., 0., e), side, part)) - h;
+  return vec4(g / e * flip, h) * F.limb[0].w;
 }
 void main() {
   uint i = gl_GlobalInvocationID.x; if (i >= P.a) return;
   Rests rest = Rests(P.p); Lives live = Lives(P.q); Rest r = rest.v[i]; Live o;
-  if (P.b == 2) { o = Lives(P.r).v[i]; }
-  else { if (P.b == 1) { relaxHand(r); uint k = F.moody.v[i]; if (k != 0xffffffffu) { mood_at(false, k, false, r.shaped, r.nrm); r.nrm = normalize(r.nrm + 1e-6); } }
+  float slack; vec4 swell = P.c == 1u ? strained(r, slack) : vec4(0.);
+  if (P.b == 2) { o = Lives(P.r).v[i]; if (swell.w != 0.) o.pos += normalize(o.nrm + 1e-6) * swell.w; }
+  else { bendFingers(r); if (P.b == 1) { uint k = F.moody.v[i]; if (k != 0xffffffffu) { mood_at(false, k, false, r.shaped, r.nrm); r.nrm = normalize(r.nrm + 1e-6); } }
+    if (P.c == 1u) { r.shaped += r.nrm * swell.w + vec3(0., slack, 0.); r.nrm = normalize(r.nrm - (swell.xyz - r.nrm * dot(r.nrm, swell.xyz)) + 1e-6); }   // Muscles at work.
     mat3x4 m = bones_of(r, false); o.pos = through(m, vec4(r.shaped, 1.)); o.nrm = through(m, vec4(r.nrm, 0.)); o.strain = o.damage = 0.;
     if (P.c == 1u && (P.b == 1 ? r.arm : r.info.w) < .3) soften(r.shaped, m, o); }
   o.pos -= normalize(o.nrm + 1e-6) * P.v.x * smoothstep(-.06, .04, r.at.y);   // A waistband under a loose top.

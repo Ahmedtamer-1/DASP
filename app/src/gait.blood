@@ -246,8 +246,14 @@ test "walking at both paces keeps a relaxed opposing arm swing" {
                 beside(lead, 6.0, 10.0, sex, name, "the turn of the hips towards the leading leg")
                 beside(sink, 2.5, 6.0, sex, name, "the drop of the free hip")
                 beside(at_pass - at_land, 0.005, 0.07, sex, name, "the rise from contact to passing")
-                beside(spine, 0.5, 0.7, sex, name, "how much the spine turns against the hips")
-                beside(turn, 0.0, 4.0, sex, name, "the swing of the chest")
+                // The middle of the back turns further than the pelvis, against it: Huthwelker and others (2023).
+                beside(spine, 0.75, 1.0, sex, name, "how much the spine turns against the hips")
+                beside(turn, 3.0, 6.0, sex, name, "the swing of the chest")
+                let against: f32 = 0.0
+                for x in f {
+                    against += x.yaw[0u64] * x.yaw[3u64]
+                }
+                beside(against, -999999.0, 0.0, sex, name, "the turn of the chest along with the hips")
                 beside(lean, -10.0, 0.0, sex, name, "the lean of the chest")
                 beside(head, 0.0, 1.5, sex, name, "the swing of the head")
                 beside(gaze, 0.0, 2.0, sex, name, "how far the gaze leaves the horizon")
@@ -308,5 +314,141 @@ test "the body faces the direction of movement" {
                 }
             }
         }
+    }
+}
+
+/// Largest change of speed from one step to the next, in degrees: a joint that pops has a large one.
+priv fn jerk(v: Vec<f32>) -> f32 {
+    let worst: f32 = 0.0
+    for i in 2u64..v.len() {
+        worst = std.f32.max(worst, std.f32.abs(v[i] - 2.0 * v[i - 1u64] + v[i - 2u64]))
+    }
+    worst
+}
+priv fn knee(f: Frame, side: u64) -> f32 {
+    let k = 14u64 + side * 4u64
+    let (a, b) = (f.at[k + 1u64].sub(f.at[k]), f.at[k + 2u64].sub(f.at[k + 1u64]))
+    std.f32.acos(std.f32.clamp(a.dot(b) / (a.length() * b.length()), -1.0, 1.0)) * TURN
+}
+test "legs never snap while walking" {
+    provide { std.sys.Host } {
+        for sex in ["f", "m"] {
+            for (name, b) in [("walk", app.course.WALK), ("brisk", 0u32)] {
+                let w = Walk.new(sex)?
+                let _ = w.run(120u64, b, [0.0, 1.0])
+                let f = w.run(180u64, b, [0.0, 1.0])
+                for s in 0u64..2u64 {
+                    let foot = 16u64 + s * 4u64
+                    let knees = f.map { x => knee(x, s) }
+                    let (straight, bent) = ends(knees)
+                    let (k, a, t) = (jerk(knees), jerk(f.map { x => x.pitch[foot] }), jerk(f.map { x => x.pitch[foot + 1u64] }))
+                    std.sys.Stdio.eprintln("$sex $name side $s: knee $straight..$bent, largest jerk: knee $k foot $a toes $t")
+                    beside(k, 0.0, 9.5, sex, name, "the jerk of a knee")
+                    beside(a, 0.0, 6.5, sex, name, "the jerk of a foot")
+                    beside(t, 0.0, 7.0, sex, name, "the jerk of the toes")
+                    beside(bent, 55.0, 80.0, sex, name, "how far a knee bends")
+                }
+            }
+        }
+    }
+}
+/// How far the trunk leans ahead, in degrees: from the hips to the neck.
+priv fn trunk_of(f: Frame) -> f32 {
+    let t = f.at[4u64].sub(f.at[0u64])
+    std.f32.atan2(t.dot(f.forward), t.y) * TURN
+}
+test "the trunk leans into a start, holds a run, and balances a stop" {
+    provide { std.sys.Host } {
+        for sex in ["f", "m"] {
+            let w = Walk.new(sex)?
+            let rest = w.run(60u64, 0u32, [0.0, 0.0])
+            let upright = trunk_of(rest[59])
+            let start = w.run(70u64, app.course.SPRINT, [0.0, 1.0])
+            let run = w.run(60u64, app.course.SPRINT, [0.0, 1.0])
+            let stop = w.run(30u64, 0u32, [0.0, 0.0])
+            let after = w.run(90u64, 0u32, [0.0, 0.0])
+            let (_, far) = ends(start.map { f => trunk_of(f) })
+            let steady = mean(run.slice(20u64, 60u64).map { f => trunk_of(f) })
+            let (_, folds) = ends(stop.map { f => trunk_of(f) })
+            // The hips go back and down while the trunk comes forward over them.
+            let (back, _) = ends(stop.map { f => f.at[0u64].sub(f.feet).dot(f.forward) })
+            let (low, _) = ends(stop.map { f => f.at[0u64].y - f.feet.y })
+            let sunk = rest[59].at[0u64].y - rest[59].feet.y - low
+            std.sys.Stdio.eprintln("$sex upright $upright, start $far, run $steady, stop $folds, hips back $back down $sunk, after ${trunk_of(after[89])}")
+            // Sprinters lean by 33 degrees at their second step: Osterwald and others (2021).
+            beside(far, 26.0, 40.0, sex, "start", "the lean of the trunk")
+            beside(steady, 8.0, 16.0, sex, "run", "the lean of the trunk")
+            beside(folds, 8.0, 28.0, sex, "stop", "the lean of the trunk")
+            beside(back, -0.40, -0.10, sex, "stop", "how far the hips go back")
+            beside(sunk, 0.06, 0.25, sex, "stop", "how far the hips sink")
+            // Somebody who is out of breath stays a little bent.
+            beside(trunk_of(after[89]), upright - 2.0, upright + 5.0, sex, "after", "the lean of the trunk")
+        }
+    }
+}
+test "muscles work in the order they do in people" {
+    provide { std.sys.Host } {
+        let w = Walk.new("f")?
+        let sums: Vec<f32> = []
+        for (name, b) in [("walk", app.course.WALK), ("sprint", app.course.SPRINT)] {
+            let _ = w.run(120u64, b, [0.0, 1.0])
+            let all: Vec<Vec<f32>> = []
+            let lands: Vec<u64> = []
+            let held = 0u64
+            for i in 0u64..120u64 {
+                let f = w.step(b, [0.0, 1.0], [0.0, 0.0])
+                if held == 0u64 && f.held[0] != 0u64 {
+                    lands.push(i)
+                }
+                held = f.held[0]
+                if w.game.pose() is .Some(p) {
+                    assert p.muscles.len() == 24u64
+                    for k in 0u64..24u64 {
+                        assert p.muscles[k] >= (if k % 12u64 < 10u64 { 0.0 } else { -0.0101 }) && p.muscles[k] <= 1.0
+                    }
+                    all.push(p.muscles.clone())
+                }
+            }
+            assert lands.len() >= 2u64
+            // When in the stride the left thigh's front and the left calf work hardest.
+            let (from, to) = (lands[0], lands[1])
+            let (thigh, calf) = (from, from)
+            for i in from..to {
+                if all[i][1u64] > all[thigh][1u64] { thigh = i }
+                if all[i][3u64] > all[calf][3u64] { calf = i }
+            }
+            let whole = (to - from).to_f32()
+            let (first, second) = ((thigh - from).to_f32() / whole, (calf - from).to_f32() / whole)
+            std.sys.Stdio.eprintln("$name: front of the thigh at $first of a stride, calf at $second")
+            beside(first, 0.0, 0.25, "f", name, "when the front of the thigh works")
+            beside(second, first + 0.05, 0.62, "f", name, "when the calf works")
+            sums.push(mean(all.map { x => x[1u64] }))
+        }
+        assert sums[1] > sums[0] * 1.3
+    }
+}
+test "fingers are never still, close with the arm, and make a loose fist in a run" {
+    provide { std.sys.Host } {
+        let w = Walk.new("f")?
+        let bends: Vec<f32> = []
+        for (b, go) in [(0u32, 0.0f32), (0u32, 1.0f32), (app.course.SPRINT, 1.0f32)] {
+            let _ = w.run(90u64, b, [0.0, go])
+            let near: Vec<f32> = []
+            let far: Vec<f32> = []
+            for _ in 0u64..120u64 {
+                let _ = w.step(b, [0.0, go], [0.0, 0.0])
+                if w.game.pose() is .Some(p) {
+                    assert p.fingers.len() == 40u64
+                    // The middle finger of the right hand.
+                    near.push(p.fingers[28u64] * TURN)
+                    far.push(p.fingers[29u64] * TURN)
+                }
+            }
+            let (moves, most) = (2.0 * swing(near), jerk(near))
+            std.sys.Stdio.eprintln("fingers at ${go}: knuckle ${mean(near)} moves $moves, middle joint ${mean(far)} moves ${2.0 * swing(far)}, jerk $most")
+            assert moves > (if go == 0.0 { 1.0 } else { 6.0 }) && moves < 35.0 && most < 3.0
+            bends.push(mean(far))
+        }
+        assert bends[2u64] > bends[1u64] + 20.0
     }
 }

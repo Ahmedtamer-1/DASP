@@ -24,6 +24,24 @@ A character that stands plays the recorded stretches, one fading into the next, 
 
 `node play/web/verify.cjs` measures how far planted feet slide.
 
+### Steps, spine, and fingers
+
+A foot that leaves the ground goes on with the speed it had, and one that comes down is met softly. The heel rises by rolling over the ball of the foot, and a leg is never quite straight, because the knee jumps when it is.
+
+The chest turns against the hips, and the turn travels down the spine from the chest. How much follows measurements of 201 people walking at 5 km/h ([Huthwelker et al. 2023](https://www.unimedizin-mainz.de/fileadmin/kliniken/physik_therapie/Dokumente/Praevention/IPTPR/Huthwelker_Reference_values_gait_HMS_2023.pdf)).
+
+The recordings have no fingers. They are moved by springs: bent at rest, closing a little as the arm swings, and a loose fist in a run. No measurements of fingers while walking were found, so this is made by eye.
+
+### Balance and muscles
+
+Somebody who speeds up or brakes has to lean so that the push from the ground goes through their weight. The whole body does part of that, and the trunk the rest: it leans into a start, and folds forward over hips that go back and down in a stop. It hangs on springs that are a little soft, so it lags and swings past. Checked by the tests in `app/src/gait.blood`:
+
+- The lean grows with speed: [Thorstensson and others, Trunk movements in human locomotion, 1984](https://scilit.com/publications/93f4779da5b491214bcc0725ab32a741).
+- About 33 degrees at the second step of a sprint, and 10 to 11 at full speed: [Osterwald and others, Sports 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC8538495).
+- Adults stop with their weight low and behind the feet: [Cesar and Sigward 2015](https://pmc.ncbi.nlm.nih.gov/articles/PMC4570872).
+
+Ten groups of muscles on each side tighten and let go in the order that [D. Thompson's summary of the gait cycle](https://ouhsc.edu/bserdac/dthompso/web/gait/kinetics/mmactsum.htm) gives, harder with speed, in a start, and in a stop. They thicken in `app/shaders/pose.comp`. That summary is about walking; a run uses the same order within its shorter stance. The muscles do not move the bones: recordings and the balance above do that. How thick they get is chosen by eye. Loose flesh of the thighs and calves swings at 10 to 13 times a second after a step, near the [15 that were measured](https://link.springer.com/article/10.1186/s40798-022-00524-w), and less the harder the muscle works.
+
 ## Why recorded clips, and not a neural model
 
 Checked in December 2026:

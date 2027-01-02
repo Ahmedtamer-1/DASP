@@ -16,7 +16,7 @@ void main() {
   home = m.mode < 3 ? r.at : r.at * vec3(length(m.model[0].xyz), length(m.model[1].xyz), length(m.model[2].xyz)); homeN = m.mode < 3 ? transpose(turn) * n : r.nrm; info = r.info; dye = four(r.dye); marks = four(r.marks); wear = vec2(l.strain, l.damage); chart = r.map == ~0u ? vec3(0.) : vec3(unpackUnorm2x16(r.map), 1.);
   if (SHADE == 1) { gl_Position = (P.b == 1u ? F.lightVpFar : F.lightVp) * vec4(world, 1.); gl_Position.z = max(gl_Position.z, 0.); return; }   // What is nearer to the sun than the map reaches still gives shade.
   now = F.vpFlat * vec4(world, 1.); old = F.vpWas * vec4(was, 1.); gl_Position = F.vp * vec4(world, 1.);
-  if (m.behind != 0. || m.flags != 0) { // Sorts the layers around the hips without moving them on screen, and below a top those on the chest.
+  if (m.behind != 0. || m.flags != 0 || m.sheer > 0. || m.spare.x > 0.) { // Sorts the layers around the hips without moving them on screen, below a top those on the chest, tights over a bent knee, and shoes, where they face the camera, over the foot in them.
     float much = smoothstep(-.36, -.27, r.at.y) * (1. - smoothstep(.26, .38, r.at.y)) * (m.mode < 2 ? 1. - r.arm : 1.), chest = float(m.flags) * .016 * smoothstep(.20, .30, r.at.y) * (1. - smoothstep(.47, .53, r.at.y)) * (1. - (m.mode == 0 ? r.arm : r.info.w));
-    vec4 o = F.vp * vec4(world + normalize(world - F.eye) * (m.behind * much + chest * (1. - much)), 1.); gl_Position.z = o.z / o.w * gl_Position.w; }
+    vec4 o = F.vp * vec4(world + normalize(world - F.eye) * (m.behind * much + chest * (1. - much) - (m.sheer > 0. ? .012 * smoothstep(-.70, -.60, r.at.y) * (1. - smoothstep(-.24, -.14, r.at.y)) : 0.) - m.spare.x * smoothstep(0., .35, dot(normalize(n), normalize(F.eye - world)))), 1.); gl_Position.z = o.z / o.w * gl_Position.w; }
 }

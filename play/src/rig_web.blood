@@ -296,6 +296,13 @@ pub fn Walker.pose(mut w: Walker, dt: f32, speed: f32, look: math.Vec3, mut out:
     p.at
 }
 
+/// See `dasp.anim.Animator.fingers`. Nothing before `stand`.
+pub fn Walker.fingers(w: Walker) -> Vec<f32> { if w.body.is_empty() { [] } else { w.body[0].fingers(w.left_over / STEP) } }
+/// See `dasp.anim.Animator.muscles`. Nothing before `stand`.
+pub fn Walker.muscles(w: Walker) -> Vec<f32> { if w.body.is_empty() { [] } else { w.body[0].muscles(w.left_over / STEP) } }
+pub fn Game.muscles(g: Game) -> Vec<f32> { if g.body.is_empty() { [] } else { g.body[0].muscles(g.blend()) } }
+pub fn Game.fingers(g: Game) -> Vec<f32> { if g.body.is_empty() { [] } else { g.body[0].fingers(g.blend()) } }
+
 /// Gives the player the skeleton of `w`. The game then moves it, see `Game.pose`.
 pub fn Game.embody(mut g: Game, w: Walker, scale: f32, sole: f32) -> bool {
     g.body = one(dasp.anim.Animator.new(w.rig.clone(), scale, sole))

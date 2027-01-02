@@ -26,6 +26,11 @@ priv const ARMS: [u64; 2] = [7u64, 11u64]
 priv const LEGS: [u64; 2] = [14u64, 18u64]
 priv const PARENT: [u64; 22] = [0u64, 0u64, 1u64, 2u64, 3u64, 4u64, 3u64, 6u64, 7u64, 8u64, 3u64, 10u64, 11u64, 12u64, 0u64, 14u64, 15u64, 16u64, 0u64, 18u64, 19u64, 20u64]
 priv const RATE: f32 = 30.0
+/// How much each part of the back turns and tilts against the hips. Together more than 1, so that the shoulders go the
+/// other way: in 201 people walking at 5 km/h the middle of the back turned 14.6 degrees in a stride against the 5.2 of
+/// the pelvis, and the turn travelled up from one vertebra to the next (Huthwelker and others, 2023).
+priv const TWIST: [f32; 3] = [0.36, 0.52, 0.57]
+priv const TILT: [f32; 3] = [0.40, 0.48, 0.46]
 /// Seconds the chest trails the hips, and the arms trail the chest.
 priv const CHEST_LAG: f32 = 0.033
 priv const ARM_LAG: f32 = 0.050
@@ -163,8 +168,13 @@ priv struct Foot {
     /// Ground below, relative to the floor.
     height: f32 = 0.0
     tilt: math.Vec3 = math.Vec3.Y
-    flat: f32 = 1.0
-    toes: f32 = 1.0
+    flat: Spring = Spring { x: 1.0 }
+    toes: Spring = Spring { x: 1.0 }
+    /// How fast `off` and `off_turn` change, so that a foot goes on as it was moving when it is let go.
+    off_rate: math.Vec3 = math.Vec3.ZERO
+    off_turn_rate: f32 = 0.0
+    /// How far the heel has come up, beyond the recording, for a leg that is stretched out behind.
+    roll: Spring = Spring {}
     /// A small step while standing, `0..1`, or negative.
     step: f32 = -1.0
     from: math.Vec3 = math.Vec3.ZERO
@@ -191,6 +201,15 @@ priv struct Spring {
 priv fn Spring.pull(mut s: Spring, to: f32, omega: f32, damping: f32, dt: f32) {
     s.v += (omega * omega * (to - s.x) - 2.0 * damping * omega * s.v) * dt
     s.x += s.v * dt
+}
+
+/// Comes to rest at `to` as fast as it can without going past it, and never changes its speed at once.
+priv fn Spring.settle(mut s: Spring, to: f32, omega: f32, dt: f32) {
+    let d = s.x - to
+    let t = (s.v + omega * d) * dt
+    let e = std.f32.exp(-omega * dt)
+    s.x = to + (d + t) * e
+    s.v = (s.v - omega * t) * e
 }
 
 /// A place in a recording, in seconds.
@@ -239,6 +258,10 @@ priv struct Snapshot {
     gravity: math.Vec3 = math.Vec3.new(0.0, -9.81, 0.0)
     air: math.Vec3 = math.Vec3.ZERO
     ground: f32 = 0.0
+    /// See `Animator.fingers`.
+    fingers: Vec<f32> = []
+    /// See `Animator.muscles`.
+    muscles: Vec<f32> = []
 }
 
 pub struct Animator {
@@ -266,12 +289,27 @@ pub struct Animator {
     priv climbing: f32 = 0.0
     priv lean_side: Spring = Spring {}
     priv lean_ahead: Spring = Spring {}
+    /// How far the trunk bends forward over the hips, beyond the recording, and how far the hips sink to brake.
+    priv trunk: Spring = Spring {}
+    priv trunk_side: Spring = Spring {}
+    priv sit: Spring = Spring {}
+    /// How hard each muscle works, 0 to 1, left side first. See `Animator.muscles`.
+    priv work: [f32; 20] = [0.0; 20]
+    /// How far the flesh of each thigh and calf is from where the bone carries it, upward in metres.
+    priv flesh: [Spring; 4] = [Spring {}; 4]
     priv dip: Spring = Spring {}
     priv dip_rate: f32 = 10.0
     priv stagger: Spring = Spring {}
     priv wrists: [Spring; 2] = [Spring {}, Spring {}]
     priv walk_wrist: [f32; 2] = [0.0, 0.0]
     priv arm_swing: f32 = 0.0
+    /// Knuckle and middle joint of every finger, thumb first, left hand first. Then how far each hand is spread.
+    priv curl: [Spring; 20] = [Spring {}; 20]
+    priv fan: [Spring; 2] = [Spring {}, Spring {}]
+    /// Where the hands were and how fast they went.
+    priv palm: [math.Vec3; 2] = [math.Vec3.ZERO, math.Vec3.ZERO]
+    priv palm_rate: [math.Vec3; 2] = [math.Vec3.ZERO, math.Vec3.ZERO]
+    priv clock: f32 = 0.0
     priv effort: f32 = 0.0
     priv breath: f32 = 0.0
     priv sway: f32 = 0.0
@@ -586,12 +624,15 @@ priv fn stride_pose(a: Animator, fast: f32) -> Pose {
     p.hips = v3(-0.016 * std.f32.sin(a.phase * turn), mix(height, p.hips.y, fast * 0.7), p.hips.z)
 
     let late = a.phase - a.rate * CHEST_LAG
-    let twisted = -twist * std.f32.cos(late * turn)
-    let sunk = -sink * std.f32.sin(late * turn)
     for b in SPINE..NECK {
-        let share: f32 = if b == CHEST { 0.25 } else { 0.30 }
+        let k = b - SPINE
+        // Every part follows the one below it a moment later, and folds a little as the weight comes down.
+        let then = a.phase - a.rate * CHEST_LAG * mix(0.70, 1.70, k.to_f32() * 0.5)
+        let twisted = -twist * std.f32.cos(then * turn)
+        let sunk = -sink * std.f32.sin(then * turn)
+        let fold = mix(0.014, 0.024, run) * std.f32.cos(2.0 * turn * (then - 0.10))
         let upright = pitch_of(p.rot[b]) * mix(mix(0.85, 0.15, run), 1.0, fast)
-        p.rot[b] = ry(-twisted * share - a.hip_turn / 3.0).mul(rz(-sunk * share)).mul(rx(upright))
+        p.rot[b] = ry(-twisted * TWIST[k] - a.hip_turn / 3.0).mul(rz(-sunk * TILT[k])).mul(rx(upright - fold))
     }
 
     // The recorded arms swing early in the run and late in the walk.
@@ -606,6 +647,10 @@ priv fn stride_pose(a: Animator, fast: f32) -> Pose {
     let swing = std.f32.cos(after * turn)
     for s in 0u64..2u64 {
         let way: f32 = if s == 0u64 { -1.0 } else { 1.0 }
+        // The shoulder goes along with its arm, and gives a little after each step.
+        let gives = std.f32.cos(2.0 * turn * (late - 0.16))
+        let collar = ARMS[s] - 1u64
+        p.rot[collar] = ry(swing * mix(0.075, 0.11, run)).mul(rz(-way * gives * mix(0.020, 0.035, run))).mul(p.rot[collar])
         // Sprinting: more arm and more knee than the recorded run.
         p.rot[ARMS[s]] = rx(way * swing * (0.38 * fast + 0.10 * run) - mix(0.24, 0.20 * (1.0 - fast), run)).mul(p.rot[ARMS[s]])
         p.rot[ARMS[s] + 1u64] = rx(mix(mix(0.30, -0.22, run), 0.28, fast)).mul(p.rot[ARMS[s] + 1u64])
@@ -810,6 +855,87 @@ priv fn let_go(mut f: Foot) {
     f.hold = 0u32
 }
 
+/// How much of its length a leg uses: freely up to the first, and never more than the second. A knee that is
+/// nearly straight turns very fast for a tiny change in length, which looks like a snap.
+priv const EASY: f32 = 0.982
+priv const MOST: f32 = 0.9965
+/// The longest a standing leg gets before its heel comes up.
+priv const STANDS: f32 = 0.992
+
+priv fn soft(far: f32, whole: f32) -> f32 { soft_from(far, whole * EASY, whole * MOST) }
+priv fn soft_from(far: f32, from: f32, most: f32) -> f32 {
+    let room = most - from
+    if far <= from { far } else { from + room * (1.0 - std.f32.exp((from - far) / room)) }
+}
+
+/// Where the recording wants a foot, and what is around it.
+@derive(Copy)
+priv struct Way {
+    goal: math.Vec3
+    turn: math.Quat
+    face: f32
+    tilt: math.Quat
+    hip: math.Vec3
+    /// Length of the leg.
+    whole: f32
+    /// 1 when it is about to come down.
+    soon: f32
+    walking: bool
+    contact: bool
+}
+
+/// A foot in the air goes back to the recording from where it was, as fast as it was going.
+priv fn drift(a: Animator, mut f: Foot, side: u64, w: Way, dt: f32) -> (math.Vec3, math.Quat) {
+    let (sx, sy, sz, st) = (Spring { x: f.off.x, v: f.off_rate.x }, Spring { x: f.off.y, v: f.off_rate.y }, Spring { x: f.off.z, v: f.off_rate.z }, Spring { x: f.off_turn, v: f.off_turn_rate })
+    let quick = mix(15.0, 30.0, a.running)
+    sx.settle(0.0, quick, dt)
+    sy.settle(0.0, quick, dt)
+    sz.settle(0.0, quick, dt)
+    st.settle(0.0, 13.0, dt)
+    f.off = v3(sx.x, sy.x, sz.x)
+    f.off_rate = v3(sx.v, sy.v, sz.v)
+    f.off_turn = st.x
+    f.off_turn_rate = st.v
+    f.roll.settle(0.0, 15.0, dt)
+    let at = w.goal.add(f.off)
+    let end = w.tilt.mul(ry(f.off_turn).mul(w.turn).nlerp(ry(w.face + f.off_turn), f.flat.x)).mul(rx(-f.roll.x))
+    if w.walking {
+        let line = at.sub(w.hip)
+        let far = line.length()
+        at = w.hip.add(line.scale(soft(far, w.whole) / std.f32.max(far, 0.01)))
+    }
+    if w.contact {
+        at = above(a, f, side, w, at, end, w.walking && !f.spent)
+    }
+    (at, end)
+}
+
+/// Keeps a foot out of the ground. One that is about to land comes down gently to where the leg reaches.
+priv fn above(a: Animator, f: Foot, side: u64, w: Way, from: math.Vec3, end: math.Quat, lands: bool) -> math.Vec3 {
+    let at = from
+    let lowest: f32 = 1.0
+    for k in 0u64..3u64 {
+        // Bent toes do not dig in when the foot lifts.
+        let bent = if k == 2u64 { f.toes.x * 0.10 } else { 0.0 }
+        lowest = std.f32.min(lowest, at.add(end.mul_vec3(sole_point(a, side, k))).y + bent - FLOOR + a.sole - f.height)
+    }
+    if lowest < 0.0 {
+        at.y -= lowest
+    } else if lands {
+        at.y -= lowest * w.soon
+    }
+    if lands {
+        // Instead of pulling the hips down to it. Those of a runner sink anyway.
+        let down = w.hip.y - 0.020 * a.running - at.y
+        let out = std.f32.hypot(at.x - w.hip.x, at.z - w.hip.z)
+        let wide = std.f32.sqrt(std.f32.max(w.whole * w.whole * mix(0.984, 0.958, a.running) - down * down, 0.01))
+        let keep = mix(1.0, soft_from(out, wide * 0.90, wide) / std.f32.max(out, 0.01), w.soon)
+        at.x = mix(at.x, w.hip.x + (at.x - w.hip.x) * keep, 1.0 - a.moving * (1.0 - std.f32.abs(std.f32.sin(a.turn))))
+        at.z = w.hip.z + (at.z - w.hip.z) * keep
+    }
+    at
+}
+
 /// Moves one foot for this step and bends its leg to match.
 priv fn plant(mut a: Animator, mut b: Bones, side: u64, near: dasp.col.ShapeSet, m: Motion, root: Root, stride: Stride, other_steps: bool, dt: f32) {
     let f = a.feet[side]
@@ -818,6 +944,18 @@ priv fn plant(mut a: Animator, mut b: Bones, side: u64, near: dasp.col.ShapeSet,
     let turn = b.turn[bone]
     let ankle = b.joint[bone]
     let floor = FLOOR - a.sole
+    let hip = b.joint[LEGS[side]]
+    let whole = a.rig.joints[LEGS[side]].distance(a.rig.joints[LEGS[side] + 1u64]) + a.rig.joints[LEGS[side] + 1u64].distance(a.rig.joints[bone])
+    let recorded = ankle.distance(hip)
+    // How close it is to coming down, in the recording.
+    let soon: f32 = 0.0
+    if grounded && a.moving > 0.45 {
+        let k = (if a.running > 0.5 { 4u64 } else { 0u64 }) + side * 2u64
+        let ahead = if a.way > 0.0 { a.touches[k] - a.phase } else { a.phase - a.touches[k + 1u64] }
+        ahead -= std.f32.floor(ahead)
+        // A step later than that, it still has to touch the ground.
+        soon = if ahead > 0.90 && f.hold == 0u32 { 1.0 } else { 1.0 - ramp(0.0, 0.13, ahead - 0.01) }
+    }
 
     // The recorded foot, with its step stretched and turned the way the body goes.
     if grounded {
@@ -831,6 +969,15 @@ priv fn plant(mut a: Animator, mut b: Bones, side: u64, near: dasp.col.ShapeSet,
         let x = mix(rel.x, wide - mid.x * (1.0 - across), a.moving * (1.0 - 0.5 * m.crouch))
         let along = ry(stride.turn * a.moving).mul_vec3(v3(0.0, 0.0, rel.z * mix(1.0, stride.stretch, a.moving)))
         ankle = v3(mid.x, ankle.y, mid.z).add(along).add(ry(a.hip_turn).mul_vec3(v3(x, 0.0, 0.0)))
+        // A longer step swings the leg wider. Behind the body it does not pull it straight.
+        let line = ankle.sub(hip)
+        let far = line.length()
+        let front = ry(stride.turn).mul_vec3(math.Vec3.NEG_Z).dot(line) * (if a.way > 0.0 { 1.0 } else { -1.0 }) / whole
+        let long = soft(mix(recorded, far, mix(0.30 * (1.0 - a.running), 1.0, ramp(-0.15, 0.20, front))), whole)
+        let move_by = line.scale((long / std.f32.max(far, 0.01) - 1.0) * a.moving)
+        // Without leaving its track.
+        let aside = ry(a.hip_turn).mul_vec3(math.Vec3.X)
+        ankle = ankle.add(move_by.sub(aside.scale(move_by.dot(aside))))
     }
 
     // What it stands on, or is about to.
@@ -864,17 +1011,19 @@ priv fn plant(mut a: Animator, mut b: Bones, side: u64, near: dasp.col.ShapeSet,
     if !heel && !ball {
         f.spent = false
     }
-    f.flat = ease(f.flat, if grounded && heel && ball { 1.0 } else { 0.0 }, 22.0, dt)
+    f.flat.settle(if grounded && heel && ball { 1.0 } else { 0.0 }, 34.0, dt)
     let face = heading(turn)
     let aim = face + f.off_turn
     let loose = ry(f.off_turn).mul(turn)
-    let posed = tilt.mul(loose.nlerp(ry(aim), f.flat))
+    let posed = tilt.mul(loose.nlerp(ry(aim), f.flat.x))
     let goal = ankle.add(v3(0.0, f.height, 0.0))
 
     // Small steps to get comfortable again after stopping or turning on the spot.
     if f.step >= 0.0 {
         if walking || !grounded {
             f.off = f.from.lerp(goal, ramp(0.0, 1.0, f.step)).sub(goal)
+            f.off_rate = math.Vec3.ZERO
+            f.off_turn_rate = 0.0
             f.step = -1.0
         } else {
             f.step += dt / 0.34
@@ -882,6 +1031,15 @@ priv fn plant(mut a: Animator, mut b: Bones, side: u64, near: dasp.col.ShapeSet,
     }
     let end = posed
     let at = goal.add(f.off)
+    let off_was = f.off
+    let turn_was = f.off_turn
+    let held_was = f.hold
+    let way = Way { goal, turn, face, tilt, hip, whole, soon, walking, contact }
+    if f.hold == 0u32 && f.step < 0.0 {
+        let (x, y) = drift(a, mut f, side, way, dt)
+        at = x
+        end = y
+    }
     if f.step >= 0.0 {
         let t = ramp(0.0, 1.0, f.step)
         at = f.from.lerp(goal, t).add(v3(0.0, 0.065 * std.f32.sin(std.f32.PI * std.f32.min(f.step, 1.0)), 0.0))
@@ -894,7 +1052,16 @@ priv fn plant(mut a: Animator, mut b: Bones, side: u64, near: dasp.col.ShapeSet,
             f.off_turn = 0.0
         }
     } else {
+        let stood = false
         let want = if !grounded || f.spent || !level { 0u32 } else if ball { 2u32 } else if heel { 1u32 } else { 0u32 }
+        if want == 2u32 && f.hold != 2u32 && walking {
+            // It stands on what is lowest, and rolls onto the ball only once that has come down.
+            let back = end.mul_vec3(sole_point(a, side, 0u64)).y
+            let front = end.mul_vec3(sole_point(a, side, 1u64)).y
+            if front > back + 0.004 && (heel || f.hold == 0u32) {
+                want = 1u32
+            }
+        }
         if want != 0u32 {
             let k = if want == 2u32 { 1u64 } else { 0u64 }
             let arm_of = end.mul_vec3(sole_point(a, side, k))
@@ -917,9 +1084,39 @@ priv fn plant(mut a: Animator, mut b: Bones, side: u64, near: dasp.col.ShapeSet,
             }
             if f.hold != 0u32 {
                 let held = into_root(a, root, f.at)
+                stood = true
                 f.off_turn = wrap(f.facing + root.yaw - face)
-                let kept = ry(f.off_turn).mul(turn).nlerp(ry(face + f.off_turn), f.flat)
+                let kept = ry(f.off_turn).mul(turn).nlerp(ry(face + f.off_turn), f.flat.x)
                 end = math.Quat.from_rotation_arc(math.Vec3.Y, f.tilt).mul(kept)
+                let roll: f32 = 0.0
+                let over = false
+                if f.hold == 2u32 && walking {
+                    // A leg that is stretched out behind lifts its heel, as people do, and the hips stay up.
+                    let ball_at = sole_point(a, side, 1u64)
+                    let most = std.f32.max(1.08 + pitch_of(ry(-heading(end)).mul(end)), 0.0)
+                    let limit_at = most
+                    let reach_to = soft_from(held.sub(end.mul_vec3(ball_at)).distance(hip), whole * (STANDS - 0.014), whole * STANDS)
+                    for _ in 0u64..12u64 {
+                        let half = (roll + most) * 0.5
+                        let foot = held.sub(end.mul(rx(-half)).mul_vec3(ball_at))
+                        if foot.distance(hip) > reach_to { roll = half } else { most = half }
+                    }
+                    let behind = -ry(stride.turn).mul_vec3(math.Vec3.NEG_Z).dot(held.sub(hip)) * (if a.way > 0.0 { 1.0 } else { -1.0 }) / whole
+                    roll *= ramp(-0.06, 0.08, behind)
+                    // On the tips of the toes, or about to be torn off them: time to leave the ground.
+                    if (roll > limit_at - 0.01 && roll > 0.02) || (held_was == 2u32 && roll - f.roll.x > 11.0 * dt) {
+                        over = true
+                    }
+                }
+                if over {
+                    // It goes on from where it was.
+                } else if held_was == 2u32 {
+                    f.roll.v = std.f32.clamp((roll - f.roll.x) / dt, -3.0, 3.0)
+                    f.roll.x = roll
+                } else {
+                    f.roll.settle(roll, 30.0, dt)
+                }
+                end = end.mul(rx(-f.roll.x))
                 at = held.sub(end.mul_vec3(sole_point(a, side, if f.hold == 2u32 { 1u64 } else { 0u64 })))
                 f.off = at.sub(ankle.add(v3(0.0, f.height, 0.0)))
                 let apart = std.f32.hypot(f.off.x, f.off.z)
@@ -927,6 +1124,13 @@ priv fn plant(mut a: Animator, mut b: Bones, side: u64, near: dasp.col.ShapeSet,
                     // Holding on would twist or tear the leg.
                     f.spent = walking
                     let_go(mut f)
+                }
+                if over {
+                    f.spent = true
+                    let_go(mut f)
+                    stood = false
+                    f.off = off_was
+                    f.off_turn = turn_was
                 }
                 if !walking && !other_steps && (apart > 0.07 || std.f32.abs(f.off_turn) > 0.42) {
                     let_go(mut f)
@@ -937,38 +1141,23 @@ priv fn plant(mut a: Animator, mut b: Bones, side: u64, near: dasp.col.ShapeSet,
         } else {
             f.hold = 0u32
         }
-        if f.hold == 0u32 && f.step < 0.0 {
-            f.off = f.off.scale(std.f32.exp(-11.0 * dt))
-            f.off_turn *= std.f32.exp(-9.0 * dt)
+        if f.hold == 0u32 && f.step < 0.0 && held_was != 0u32 && !stood {
+            let (x, y) = drift(a, mut f, side, way, dt)
+            at = x
+            end = y
+        } else if stood {
+            f.off_rate = if held_was != 0u32 { limit(f.off.sub(off_was).scale(1.0 / dt), 6.0) } else { math.Vec3.ZERO }
+            f.off_turn_rate = if held_was != 0u32 { std.f32.clamp((f.off_turn - turn_was) / dt, -6.0, 6.0) } else { 0.0 }
         }
     }
     if f.hold != 0u32 {
         f.at = f.at.add(m.carry.scale(dt))
     }
-    // Nothing reaches below the ground.
-    let lowest: f32 = 1.0
-    let near_ground: f32 = 0.0
-    if contact {
-        for k in 0u64..3u64 {
-            // Bent toes do not dig in when the foot lifts.
-            let bent = if k == 2u64 { f.toes * 0.10 } else { 0.0 }
-            let low = at.add(end.mul_vec3(sole_point(a, side, k))).y + bent - floor - f.height
-            lowest = std.f32.min(lowest, low)
-            if f.hold == 0u32 && low < 0.0 {
-                at.y -= low
-            }
-        }
-        if f.hold == 0u32 && walking && !f.spent && lowest > 0.0 {
-            // It comes down gently to where it is about to stand.
-            let k = (if a.running > 0.5 { 4u64 } else { 0u64 }) + side * 2u64
-            let ahead = if a.way > 0.0 { a.touches[k] - a.phase } else { a.phase - a.touches[k + 1u64] }
-            near_ground = 1.0 - ramp(0.0, 0.11, ahead - std.f32.floor(ahead) - 0.01)
-            at.y -= lowest * near_ground * 0.85
-        }
+    if f.step >= 0.0 && contact {
+        at = above(a, f, side, way, at, end, false)
     }
+    let near_ground = if contact && f.hold == 0u32 && walking && !f.spent { soon } else { 0.0 }
     // Hips come down as far as a planted foot needs.
-    let whole = a.rig.joints[LEGS[side]].distance(a.rig.joints[LEGS[side] + 1u64]) + a.rig.joints[LEGS[side] + 1u64].distance(a.rig.joints[bone])
-    let hip = b.joint[LEGS[side]]
     let across = std.f32.hypot(hip.x - at.x, hip.z - at.z)
     let up = std.f32.sqrt(std.f32.max(whole * whole * 0.992 - across * across, 0.05))
     let need = hip.y - at.y - up
@@ -982,7 +1171,7 @@ priv fn plant(mut a: Animator, mut b: Bones, side: u64, near: dasp.col.ShapeSet,
     } else if near_ground > 0.0 {
         a.drop = std.f32.max(a.drop, std.f32.clamp(need, 0.0, 0.40) * near_ground)
     }
-    f.toes = ease(f.toes, if f.hold == 2u32 { 1.0 } else { 0.0 }, 20.0, dt)
+    f.toes.settle(if f.hold == 2u32 { 1.0 } else { 0.0 }, 24.0, dt)
     a.feet[side] = f
     // Targets are kept in the bones until the hips have settled.
     b.joint[bone] = at
@@ -1079,6 +1268,73 @@ priv fn use_hands(a: Animator, mut b: Bones) {
         let palm = b.turn[bone + 2u64].nlerp(ry(h.palm_yaw).mul(rx(2.3)), h.weight * 0.85)
         reach(mut b, a.rig, bone, to, palm)
     }
+}
+
+/// How far the knuckles and the middle joints bend, thumb first and then from the index to the little finger: in a hand
+/// that hangs at ease, in the loose fist of a runner, and around a ledge.
+priv const EASE_NEAR: [f32; 5] = [0.14, 0.26, 0.34, 0.42, 0.50]
+priv const EASE_FAR: [f32; 5] = [0.20, 0.40, 0.48, 0.54, 0.58]
+priv const FIST_NEAR: [f32; 5] = [0.34, 0.66, 0.76, 0.84, 0.90]
+priv const FIST_FAR: [f32; 5] = [0.42, 0.98, 1.08, 1.12, 1.14]
+priv const GRIP_NEAR: [f32; 5] = [0.10, 0.40, 0.42, 0.44, 0.46]
+priv const GRIP_FAR: [f32; 5] = [0.20, 1.10, 1.15, 1.15, 1.10]
+/// How quickly each finger follows, and its own slow rhythms in hundredths of a turn per second. The little finger is the laziest.
+priv const QUICK: [f32; 5] = [12.0, 14.0, 12.5, 11.0, 9.5]
+priv const SLOW: [f32; 5] = [0.13, 0.17, 0.11, 0.19, 0.23]
+priv const BRISK: [f32; 5] = [0.41, 0.37, 0.53, 0.47, 0.31]
+
+/// Nobody recorded fingers, so they are loose things on springs: they close as the arm comes forward and open as it
+/// goes back, trail the hand when it changes speed, and never quite rest.
+priv fn move_fingers(mut a: Animator, b: Bones, m: Motion, dt: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(40u64)
+    let turn = std.f32.TAU
+    a.clock += dt
+    if a.clock >= 100.0 {
+        a.clock -= 100.0
+    }
+    let step = std.f32.min(dt, 0.033)
+    let climb = std.f32.clamp(a.climbing, 0.0, 1.0)
+    let run = a.running * (1.0 - climb)
+    let open = std.f32.clamp(std.f32.max(a.in_air, std.f32.max(a.sliding, a.dip.x * 3.0)), 0.0, 1.0) * (1.0 - climb)
+    for s in 0u64..2u64 {
+        let hand = b.joint[ARMS[s] + 2u64]
+        let rate = if a.started { limit(hand.sub(a.palm[s]).scale(1.0 / dt), 12.0) } else { math.Vec3.ZERO }
+        let push = limit(rate.sub(a.palm_rate[s]).scale(1.0 / dt), 40.0)
+        a.palm[s] = hand
+        a.palm_rate[s] = a.palm_rate[s].lerp(rate, 1.0 - std.f32.exp(-30.0 * dt))
+        let ahead = std.f32.clamp((b.joint[ARMS[s]].z - hand.z) * 3.2, -1.0, 1.0)
+        let flat = std.f32.clamp(a.hands[s].weight, 0.0, 1.0)
+        let phase = a.clock + s.to_f32() * 37.0
+        // Now and then, somebody who waits lets a wave run through the fingers.
+        let mood = std.f32.max(std.f32.sin(turn * 0.07 * phase), 0.0)
+        let wave = mood * mood * mood * mood * mood * mood * (1.0 - a.moving) * (1.0 - a.acting())
+        for i in 0u64..5u64 {
+            let near = mix(mix(EASE_NEAR[i], FIST_NEAR[i], run), GRIP_NEAR[i], climb)
+            let far = mix(mix(EASE_FAR[i], FIST_FAR[i], run), GRIP_FAR[i], climb)
+            let own = std.f32.sin(turn * SLOW[i] * phase) + 0.5 * std.f32.sin(turn * BRISK[i] * phase + i.to_f32())
+            let swing = a.moving * ahead * mix(0.20, 0.12, run) * (1.0 - climb)
+            let pulled = std.f32.clamp(-push.z * 0.010 + push.y * 0.008, -0.16, 0.16) * (1.0 - climb)
+            let little = own * mix(0.055, 0.030, a.moving) + wave * 0.16 * std.f32.sin(turn * 0.90 * phase - i.to_f32() * 0.75)
+            let loose = (1.0 - 0.55 * open) * (1.0 - 0.88 * flat)
+            let weigh: f32 = if i == 0u64 { 0.45 } else { 0.85 + 0.10 * i.to_f32() }
+            let k = s * 10u64 + i * 2u64
+            a.curl[k].pull(std.f32.max((near + (swing + pulled + little) * weigh) * loose, -0.05), QUICK[i], 0.55, step)
+            a.curl[k + 1u64].pull(std.f32.max((far + (swing * 1.25 + pulled + little) * weigh) * loose, 0.0), QUICK[i] * 0.82, 0.50, step)
+            if !a.started {
+                a.curl[k] = Spring { x: near }
+                a.curl[k + 1u64] = Spring { x: far }
+            }
+        }
+        a.fan[s].pull(std.f32.clamp(0.14 + 0.06 * std.f32.sin(turn * 0.09 * phase) - 0.10 * run + 0.75 * open + 0.65 * flat - push.z * 0.006, 0.0, 1.1), 11.0, 0.6, step)
+        for i in 0u64..5u64 {
+            let (near, far) = (a.curl[s * 10u64 + i * 2u64].x, a.curl[s * 10u64 + i * 2u64 + 1u64].x)
+            // The last joint follows the middle one: they share a tendon.
+            for v in [std.f32.clamp(near, -0.10, 1.5), std.f32.clamp(far, 0.0, 1.6), std.f32.clamp(far * 0.62, 0.0, 1.0), a.fan[s].x] {
+                out.push(v)
+            }
+        }
+    }
+    out
 }
 
 // --- Waiting ----------------------------------------------------------------------------------------
@@ -1233,14 +1489,103 @@ priv fn look_around(mut a: Animator, mut b: Bones, m: Motion, root: Root, dt: f3
     b.turn[HEAD] = b.turn[HEAD].nlerp(level.mul(a.idle_head), mix(0.80, 0.93, a.moving) * calm)
 }
 
+/// Keeps the weight where the push from the ground goes through it. Somebody who speeds up by `x` stays upright only
+/// when leaning by the angle whose tangent is `x / g`, and by the same angle back to brake. The feet and hips take part
+/// of that as one piece. The trunk, which is more than 40% of the weight, does the rest on its own: it bends further into a
+/// start, and folds forward over hips that go back and down in a stop. The muscles of the back hold it like a spring that is
+/// not quite stiff enough, so it is left behind by every push and swings a little past where it is going.
+priv fn balance(mut a: Animator, firm: f32, dt: f32) {
+    let along = -a.accel.z
+    let whole = std.f32.clamp(std.f32.atan2(along, 9.81) * 0.55, -0.25, 0.34)
+    // Nobody throws themselves into a stroll.
+    if whole > 0.0 {
+        whole *= mix(0.50, 1.0, ramp(1.2, 2.8, a.pace))
+    }
+    a.lean_ahead.pull((whole + a.pace * 0.008) * firm, 10.5, 0.80, dt)
+    // Mean lean in steady walking and running grows with speed: Thorstensson and others (1984).
+    let steady = a.moving * mix(0.050, mix(0.025, 0.125, ramp(5.5, 8.0, a.pace)), a.running) * a.way
+    let counter = if whole > 0.0 { whole * 0.55 } else { -whole * 1.65 }
+    a.trunk.v -= std.f32.clamp(along, -14.0, 14.0) * 0.30 * firm * dt
+    a.trunk.pull((steady + counter) * firm, 12.0, 0.62, dt)
+    a.trunk.x = std.f32.clamp(a.trunk.x, -0.20, 0.60)
+    let brake = ramp(1.5, 9.0, -along) * firm
+    a.sit.pull(brake * mix(0.025, 0.105, ramp(1.0, 4.0, a.pace)), 11.0, 0.80, dt)
+    // Legs lean into a turn further than the trunk does.
+    let side = std.f32.clamp(std.f32.atan2(a.accel.x, 9.81) * 0.60, -0.38, 0.38) * firm
+    a.lean_side.pull(side, 9.5, 0.80, dt)
+    a.trunk_side.pull(-side * 0.38, 8.0, 0.60, dt)
+}
+
+/// How active a muscle is at `c` of a stride when it works hardest at `at`, for `wide` to either side.
+priv fn burst(c: f32, at: f32, wide: f32) -> f32 {
+    let d = c - at
+    d -= std.f32.floor(d + 0.5)
+    let x = std.f32.max(1.0 - std.f32.abs(d) / (wide * 1.6), 0.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Muscles on each side, in this order: seat, front and back of the thigh, calf, shin, shoulder, front and back of the
+/// upper arm, back, and belly. When each of them works in a stride follows the phases in D. Thompson's summary of
+/// muscle activity in the gait cycle: 0 is where the foot comes down, and 0.62 where it lifts.
+priv fn use_muscles(mut a: Animator, m: Motion, dt: f32) {
+    let ground = a.moving * (1.0 - a.in_air) * (1.0 - a.climbing) * (1.0 - a.sliding)
+    let hard = mix(mix(0.30, 0.48, ramp(1.0, 2.2, a.pace)), mix(0.70, 1.0, ramp(4.0, 8.0, a.pace)), a.running)
+    let along = -a.accel.z
+    let push = ramp(1.0, 9.0, along) * (1.0 - a.in_air)
+    let brake = ramp(1.0, 9.0, -along) * (1.0 - a.in_air)
+    let bent = std.f32.clamp(m.crouch * 0.55 + std.f32.max(a.dip.x, 0.0) * 3.5 + a.sit.x * 5.0, 0.0, 1.0)
+    for s in 0u64..2u64 {
+        let way: f32 = if s == 0u64 { -1.0 } else { 1.0 }
+        let down = a.touches[s * 2u64] + wrap((a.touches[4u64 + s * 2u64] - a.touches[s * 2u64]) * std.f32.TAU) / std.f32.TAU * a.running
+        let up = a.touches[s * 2u64 + 1u64] + wrap((a.touches[5u64 + s * 2u64] - a.touches[s * 2u64 + 1u64]) * std.f32.TAU) / std.f32.TAU * a.running
+        let c = a.phase - down
+        c -= std.f32.floor(c)
+        let stands = up - down
+        stands = std.f32.clamp(stands - std.f32.floor(stands), 0.15, 0.80)
+        // The same order of muscles for a run, which stands for a smaller part of each stride.
+        c = if c < stands { c / stands * 0.62 } else { 0.62 + (c - stands) / (1.0 - stands) * 0.38 }
+        let carried = if c < 0.62 { 1.0 } else { 0.35 }
+        let swing = way * std.f32.cos((a.phase - a.rate * (CHEST_LAG + ARM_LAG)) * std.f32.TAU) * ground
+        let arms = mix(0.16, 0.62, a.running)
+        let want: [f32; 10] = [
+            (burst(c, 0.05, 0.10) + 0.5 * burst(c, 0.95, 0.06)) * hard * ground + (0.75 * push + 0.2 * brake) * carried + 0.55 * bent
+            (burst(c, 0.09, 0.11) + 0.4 * burst(c, 0.60, 0.06)) * hard * ground + (0.35 * push + 0.90 * brake) * carried + 0.80 * bent
+            (burst(c, 0.93, 0.10) + 0.5 * burst(c, 0.05, 0.07)) * hard * ground + 0.45 * push * carried + 0.20 * bent
+            burst(c, 0.43, 0.15) * hard * ground * 1.1 + 0.55 * push * carried + 0.06
+            (burst(c, 0.03, 0.06) + 0.7 * burst(c, 0.70, 0.09)) * hard * ground + 0.50 * brake
+            arms * (0.35 + 0.65 * std.f32.abs(swing)) * ground + 0.5 * a.hands[s].weight + 0.35 * brake
+            arms * (0.55 + 0.45 * swing) * ground + 0.5 * a.hands[s].weight
+            arms * (0.35 - 0.50 * swing) * ground + 0.4 * a.hands[s].weight
+            (burst(c, 0.04, 0.07) + 0.9 * burst(c, 0.54, 0.07)) * hard * ground * 0.7 + std.f32.max(a.trunk.x, 0.0) * 1.1
+            std.f32.max(-a.trunk.x - a.lean_ahead.x, 0.0) * 2.5 + 0.35 * a.effort + 0.25 * brake
+        ]
+        for i in 0u64..10u64 {
+            let to = std.f32.clamp(want[i], 0.0, 1.0)
+            let k = s * 10u64 + i
+            // Muscles tighten faster than they let go.
+            a.work[k] = ease(a.work[k], to, if to > a.work[k] { 26.0 } else { 12.0 }, dt)
+        }
+        // Relaxed flesh swings 10 to 13 times a second after a step, and dies down sooner the harder the muscle works.
+        let hit = burst(c, 0.02, 0.025) * ground * mix(1.0, 9.0, a.running * ramp(2.0, 7.0, a.pace)) + std.f32.max(a.dip.v, 0.0) * 3.0
+        for part in 0u64..2u64 {
+            let tone = if part == 0u64 { std.f32.max(a.work[s * 10u64 + 1u64], a.work[s * 10u64 + 2u64]) } else { a.work[s * 10u64 + 3u64] }
+            let k = s * 2u64 + part
+            let steps = std.f32.clamp(std.f32.ceil(dt * 240.0), 1.0, 12.0)
+            for _ in 0u64..steps.to_u64() {
+                a.flesh[k].v -= hit * (if part == 0u64 { 5.0 } else { 3.2 }) * dt / steps
+                a.flesh[k].pull(0.0, if part == 0u64 { 62.0 } else { 80.0 }, 0.16 + 0.30 * tone, std.f32.min(dt / steps, 0.0083))
+            }
+            a.flesh[k].x = std.f32.clamp(a.flesh[k].x, -0.010, 0.010)
+        }
+    }
+}
+
 priv fn feel(mut a: Animator, m: Motion, v: math.Vec3, dt: f32) {
     let push = limit(v.sub(a.velocity).scale(1.0 / dt), 60.0)
     a.velocity = v
     a.accel = a.accel.lerp(push, 1.0 - std.f32.exp(-16.0 * dt))
     let firm: f32 = if m.mode is .Ground { 1.0 } else { 0.25 }
-    let ahead = std.f32.clamp(-a.accel.z * 0.045, -0.24, 0.26) + a.pace * 0.008
-    a.lean_ahead.pull(ahead * firm, 9.0, 0.85, dt)
-    a.lean_side.pull(std.f32.clamp(a.accel.x * 0.050, -0.34, 0.34) * firm, 9.0, 0.85, dt)
+    balance(mut a, firm, dt)
     if m.landing > 0.0 {
         let shock = ramp(5.0, 11.0, m.landing)
         a.dip_rate = mix(11.0, 6.0, shock)
@@ -1376,7 +1721,26 @@ priv fn choose(mut a: Animator, m: Motion, v: math.Vec3) -> Pose {
         p.rot[forearm] = ry(way * flex * 0.38).mul(rx(out * 0.4)).mul(p.rot[forearm])
         p.rot[wrist] = rz(way * (0.055 * loose + 0.26 * flex)).mul(rx(flex)).mul(p.rot[wrist])
     }
-    p.hips = p.hips.add(v3(0.0, -a.dip.x, std.f32.max(a.dip.x, 0.0) * 0.30))
+    p.hips = p.hips.add(v3(0.0, -a.dip.x - std.f32.max(a.sit.x, 0.0), std.f32.max(a.dip.x, 0.0) * 0.30))
+
+    // The trunk bends at the hips first and then along the back. The legs stay as they were.
+    let over = free * (1.0 - m.crouch * 0.6)
+    let hinge = rz(-a.trunk_side.x * over * 0.25).mul(rx(-a.trunk.x * over * 0.42))
+    let pelvis = p.rot[HIPS]
+    p.rot[HIPS] = hinge.mul(pelvis)
+    for s in 0u64..2u64 {
+        p.rot[LEGS[s]] = p.rot[HIPS].conjugate().mul(pelvis).mul(p.rot[LEGS[s]])
+        // Arms go out in front when the weight goes back, and the outer one out to the side in a turn.
+        let way: f32 = if s == 0u64 { -1.0 } else { 1.0 }
+        let back = std.f32.max(-a.lean_ahead.x, 0.0) * free * (1.0 - a.hands[s].weight)
+        let outer = std.f32.max(-way * a.lean_side.x, 0.0) * free * (1.0 - a.hands[s].weight)
+        p.rot[ARMS[s]] = rz(way * (back * 0.55 + outer * 0.9)).mul(rx(back * 1.5)).mul(p.rot[ARMS[s]])
+        p.rot[ARMS[s] + 1u64] = rx(back * 1.1).mul(p.rot[ARMS[s] + 1u64])
+    }
+    for b in SPINE..NECK {
+        let share: [f32; 3] = [0.24, 0.20, 0.14]
+        p.rot[b] = rz(-a.trunk_side.x * over * 0.25).mul(rx(-a.trunk.x * over * share[b - SPINE])).mul(p.rot[b])
+    }
 
     // The whole body tips over its feet: into a turn, or against a stop.
     let tip = rz(-a.lean_side.x).mul(rx(-a.lean_ahead.x - a.stagger.x * 0.35))
@@ -1464,6 +1828,7 @@ pub fn Animator.step(mut a: Animator, m: Motion, near: dasp.col.ShapeSet, dt: f3
     a.sliding = ease(a.sliding, if m.mode is .Slide { 1.0 } else { 0.0 }, if m.mode is .Slide { 11.0 } else { 7.0 }, dt)
     a.climbing = ease(a.climbing, if m.mode is .Climb { 1.0 } else { 0.0 }, if m.mode is .Climb { 16.0 } else { 9.0 }, dt)
     feel(mut a, m, v, dt)
+    use_muscles(mut a, m, dt)
     wait_on(mut a, m, speed, dt)
 
     let p = choose(mut a, m, v)
@@ -1493,12 +1858,13 @@ pub fn Animator.step(mut a: Animator, m: Motion, near: dasp.col.ShapeSet, dt: f3
         let toe = bone + 3u64
         b.joint[toe] = b.joint[bone + 2u64].add(ends[s].mul_vec3(a.rig.joints[toe].sub(a.rig.joints[bone + 2u64])))
         let on_ground = math.Quat.from_rotation_arc(math.Vec3.Y, a.feet[s].tilt).mul(ry(heading(ends[s])))
-        b.turn[toe] = ends[s].nlerp(on_ground, a.feet[s].toes)
+        b.turn[toe] = ends[s].nlerp(on_ground, a.feet[s].toes.x)
     }
     relaxed_arms(mut a, mut b, m, dt)
     find_holds(mut a, b, near, m, root, dt)
     use_hands(a, mut b)
     look_around(mut a, mut b, m, root, dt)
+    let fingers = move_fingers(mut a, b, m, dt)
 
     // Cloth feels the body speed up as weight pulling the other way.
     let felt = ry(root.yaw).mul_vec3(limit(world_v.sub(a.speed_was).scale(1.0 / dt), 40.0))
@@ -1508,7 +1874,7 @@ pub fn Animator.step(mut a: Animator, m: Motion, near: dasp.col.ShapeSet, dt: f3
     }
     let weight = v3(0.0, -9.81, 0.0).sub(v3(std.f32.clamp(felt.x, -7.0, 7.0), std.f32.clamp(felt.y, -8.0, 16.0), std.f32.clamp(felt.z, -7.0, 7.0)).scale(0.85))
     let ground = std.f32.min(a.feet[0].height, a.feet[1].height)
-    a.now = Snapshot { root, turn: b.turn, joint: b.joint, gravity: a.was.gravity.lerp(weight, 0.35), air: v.neg(), ground: FLOOR - a.sole + (if grounded { ground } else { -2.0 }) }
+    a.now = Snapshot { root, turn: b.turn, joint: b.joint, gravity: a.was.gravity.lerp(weight, 0.35), air: v.neg(), ground: FLOOR - a.sole + (if grounded { ground } else { -2.0 }), fingers, muscles: strained(a) }
     a.speed_was = world_v
     if fresh {
         a.was = a.now.clone()
@@ -1566,6 +1932,36 @@ pub fn Animator.bones(a: Animator, t: f32) -> Vec<f32> {
         out[k] = if k / 12u64 == HEAD { rigid[k % 12u64] } else { old[k] + (out[k] - old[k]) * t }
     }
     out
+}
+
+/// How the fingers are bent between the last two steps, in radians: for each finger of the left and then the right hand,
+/// thumb first, its knuckle, middle joint, and last joint, and then how far the hand is spread, from 0 to 1.
+pub fn Animator.fingers(a: Animator, t: f32) -> Vec<f32> {
+    if !a.started || a.was.fingers.len() != a.now.fingers.len() {
+        return a.now.fingers.clone()
+    }
+    Vec.from_fn(a.now.fingers.len()) { i => a.was.fingers[i] + (a.now.fingers[i] - a.was.fingers[i]) * t }
+}
+
+priv fn strained(a: Animator) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(24u64)
+    for s in 0u64..2u64 {
+        for i in 0u64..10u64 {
+            out.push(a.work[s * 10u64 + i])
+        }
+        out.push(a.flesh[s * 2u64].x)
+        out.push(a.flesh[s * 2u64 + 1u64].x)
+    }
+    out
+}
+/// How hard the muscles work between the last two steps, from 0 to 1: for the left and then the right side the seat, front
+/// and back of the thigh, calf, shin, shoulder, front and back of the upper arm, back, and belly. Then how far the flesh of
+/// the thigh and the calf is off, in metres.
+pub fn Animator.muscles(a: Animator, t: f32) -> Vec<f32> {
+    if !a.started || a.was.muscles.len() != a.now.muscles.len() {
+        return a.now.muscles.clone()
+    }
+    Vec.from_fn(a.now.muscles.len()) { i => a.was.muscles[i] + (a.now.muscles[i] - a.was.muscles[i]) * t }
 }
 
 /// Places the character's space in the world, between the last two steps.

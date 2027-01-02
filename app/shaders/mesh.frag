@@ -35,6 +35,6 @@ void main() {
   else { vec3 base = m.tint; float rough = m.rough;
     if (m.metal < .3) { vec3 a = abs(homeN); vec2 g = a.y > .5 ? home.xz : a.x > .5 ? home.zy : home.xy; base *= 1. - .32 * grid(g) - .10 * grid(g * 4.); float s = noise(g * 9.) * .6 + noise(g * 41.) * .4; base *= .93 + .14 * s; rough = clamp(rough + (s - .5) * .25, .1, 1.); N = bump(N, world, noise(g * 240.) * .00035 * smoothstep(.02, .002, length(fwidth(g)))); }
     l = Look(base * (1. - m.metal), N, rough, mix(.04, lum(base), m.metal), m.metal, 0., SOLID); if (m.metal > .5) l.base = base; }
-  outBase = vec4(l.base, float(l.kind)); outN = vec4(l.N, l.rough); outMore = vec4(l.f0, l.sheen, l.extra, m.mode == 1 || m.mode == 2 ? 1. + m.behind : 0.); outGeo = vec4(G, m.behind != 0. || m.flags != 0 ? distance(place(gl_FragCoord.xy / vec2(F.size), gl_FragCoord.z), F.eye) - distance(world, F.eye) : 0.);   // How far its depth was moved.
+  outBase = vec4(l.base, float(l.kind)); outN = vec4(l.N, l.rough); outMore = vec4(l.f0, l.sheen, l.extra, m.mode == 1 || m.mode == 2 ? 1. + m.behind : 0.); outGeo = vec4(G, m.behind != 0. || m.flags != 0 || m.sheer > 0. || m.spare.x > 0. ? distance(place(gl_FragCoord.xy / vec2(F.size), gl_FragCoord.z), F.eye) - distance(world, F.eye) : 0.);   // How far its depth was moved.
   outMove = (now.xy / now.w - old.xy / old.w) * vec2(.5, -.5);
 }

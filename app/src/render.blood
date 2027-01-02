@@ -96,8 +96,12 @@ struct Frame {
     light_vp_far: math.Mat4 = math.Mat4.IDENTITY
     shadow_far: [i32; 4] = [0; 4]
     look: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    fingers: [[f32; 4]; 10] = [[0.0; 4]; 10]
+    knuckles: [[f32; 4]; 10] = [[0.0; 4]; 10]
+    muscles: [[f32; 4]; 6] = [[0.0; 4]; 6]
+    limbs: [[f32; 4]; 6] = [[0.0; 4]; 6]
 }
-const FRAME_SIZE: u64 = 4544u64
+const FRAME_SIZE: u64 = 5056u64
 test "the card and the program agree on a frame" { assert std.mem.size_of<Frame>() == FRAME_SIZE }
 
 @repr(C)
@@ -966,6 +970,10 @@ fn Renderer.about(r: Renderer, view: View, hero: Vec<app.hero.Hero>, w: u32, h: 
     let footprint = f.pixel * view.eye.distance(face_at) / hero[0].c.get(app.dial.HEIGHT)
     f.pores = hero[0].c.get(app.dial.PORES) * (1.0 - 0.55 * app.shape.smooth(0.00045, 0.0025, footprint))
     f.motion = [hero[0].motion(0u64), hero[0].motion(1u64)]
+    f.fingers = hero[0].fingers()
+    f.knuckles = app.hero.knuckles_of(hero[0].c.pick(app.pick.BODY))
+    f.muscles = hero[0].muscles()
+    f.limbs = hero[0].limbs()
     f.skin_controls = [hero[0].c.get(app.dial.PORE_SCALE), hero[0].c.get(app.dial.SKIN_ROUGH), hero[0].c.get(app.dial.SKIN_DETAIL), hero[0].c.get(app.dial.PUPIL)]
     f.age = hero[0].c.get(app.dial.AGE)
     f.oil = hero[0].c.get(app.dial.OIL)

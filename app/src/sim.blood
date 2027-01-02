@@ -12,6 +12,10 @@ pub struct Pose {
     /// Which part of each foot stands: 0 none, 1 heel, 2 ball.
     pub held: [f32; 2]
     pub relax: [f32; 2] = [0.0, 0.0]
+    /// How the fingers are bent, see `dasp.anim.Animator.fingers`.
+    pub fingers: Vec<f32> = []
+    /// How hard the muscles work, see `dasp.anim.Animator.muscles`.
+    pub muscles: Vec<f32> = []
     /// How much of a gesture shows. The eyes then go with the head.
     pub acting: f32 = 0.0
     pub model: math.Mat4
@@ -47,7 +51,10 @@ pub fn Rig.new(joints: Vec<f32>, soles: Vec<f32>, clips: Vec<app.body.Clip>, sca
 pub fn Rig.walk(mut r: Rig, dt: f32, speed: f32, look: math.Vec3) -> Pose {
     let n = r.walker.pose(dt, speed, look, mut r.out)
     assert n >= HEAD
-    pose_of(r.out)
+    let p = pose_of(r.out)
+    p.fingers = r.walker.fingers()
+    p.muscles = r.walker.muscles()
+    p
 }
 
 /// The course.
@@ -75,5 +82,11 @@ pub fn Game.frame(mut g: Game, size: u64, dt: f32, aspect: f32, buttons: u32, go
     let _ = g.it.play(dt, aspect, buttons, go, look, mut g.out)
 }
 pub fn Game.pose(mut g: Game) -> Option<Pose> {
-    if g.it.pose(mut g.pose) >= HEAD { .Some(pose_of(g.pose)) } else { .None }
+    if g.it.pose(mut g.pose) < HEAD {
+        return .None
+    }
+    let p = pose_of(g.pose)
+    p.fingers = g.it.fingers()
+    p.muscles = g.it.muscles()
+    .Some(p)
 }
