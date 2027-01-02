@@ -1,0 +1,254 @@
+/// The skin as it is drawn: the points of the body, those that the seams of its picture add, and finer ones in between, which
+/// round off what the coarse body would show as corners. Everything else goes on using the body itself.
+namespace app.fine
+
+pub struct Fine {
+    at: Vec<math.Vec3>
+    normal: Vec<math.Vec3>
+    arm: Vec<f32>
+    color: Vec<u32>
+    marks: Vec<u32>
+    map: Vec<u32>
+    holds: Vec<app.shape.Hold>
+    /// The bones a point follows beyond four.
+    more: Vec<app.shape.Hold>
+    /// The two points each one lies between. Those of the body are between themselves.
+    from: Vec<[u32; 2]>
+    tris: Vec<u32>
+    /// Where the pieces of each triangle of the body start, counted in triangles, and at last where all end.
+    first: Vec<u32>
+}
+pub fn Fine.none() -> Fine { Fine { at: [], normal: [], arm: [], color: [], marks: [], map: [], holds: [], more: [], from: [], tris: [], first: [] } }
+
+/// The longest edge that stays whole, in metres, on the trunk and elsewhere.
+priv const TRUNK: f32 = 0.0070
+priv const LIMB: f32 = 0.0110
+
+priv fn key(a: u32, b: u32) -> u64 { (std.num.min(a, b).to_u64() << 32u64) | std.num.max(a, b).to_u64() }
+/// Each of `n` small numbers packed into one, halfway.
+priv fn half_way(a: u32, b: u32, wide: u32) -> u32 {
+    let mask = (1u32 << wide) - 1u32
+    let out = 0u32
+    let at = 0u32
+    while at < 32u32 {
+        out |= ((((a >> at) & mask) + ((b >> at) & mask)) / 2u32) << at
+        at += wide
+    }
+    out
+}
+/// How much of a point goes with each bone. Between two points there can be twice as many as either follows.
+priv struct Pull { bone: [u8; 8], part: [f32; 8] }
+priv fn pull_of(h: app.shape.Hold) -> Pull {
+    Pull { bone: [h.bone[0], h.bone[1], h.bone[2], h.bone[3], 0u8, 0u8, 0u8, 0u8], part: [h.share(0u64), h.share(1u64), h.share(2u64), h.share(3u64), 0.0, 0.0, 0.0, 0.0] }
+}
+/// Halfway between two pulls, strongest first.
+priv fn between(a: Pull, b: Pull) -> Pull {
+    let much: [f32; 32] = [0.0; 32]
+    for k in 0u64..8u64 {
+        much[a.bone[k].to_u64() % 32u64] += 0.5 * a.part[k]
+        much[b.bone[k].to_u64() % 32u64] += 0.5 * b.part[k]
+    }
+    let out = Pull { bone: [0u8; 8], part: [0.0; 8] }
+    for k in 0u64..8u64 {
+        let best = 0u64
+        for i in 1u64..32u64 {
+            if much[i] > much[best] { best = i }
+        }
+        if much[best] <= 0.0 { break }
+        out.bone[k] = best.to_u8()
+        out.part[k] = much[best]
+        much[best] = 0.0
+    }
+    out
+}
+/// The same in steps of 1/255 that add up to one: the four strongest, and the others.
+priv fn holds_of(p: Pull) -> [app.shape.Hold; 2] {
+    let all: f32 = 0.0
+    for x in p.part { all += x }
+    let part: [i32; 8] = [0i32; 8]
+    let over: [f32; 8] = [0.0; 8]
+    let left = 255i32
+    for k in 0u64..8u64 {
+        let x = p.part[k] / std.f32.max(all, 0.000001) * 255.0
+        part[k] = x.to_i32()
+        over[k] = x - part[k].to_f32()
+        left -= part[k]
+    }
+    while left > 0i32 {
+        let best = 0u64
+        for k in 1u64..8u64 {
+            if over[k] > over[best] { best = k }
+        }
+        part[best] += 1i32
+        over[best] = -1.0
+        left -= 1i32
+    }
+    [
+        app.shape.Hold { bone: [p.bone[0], p.bone[1], p.bone[2], p.bone[3]], part: [part[0].to_u8(), part[1].to_u8(), part[2].to_u8(), part[3].to_u8()] }
+        app.shape.Hold { bone: [p.bone[4], p.bone[5], p.bone[6], p.bone[7]], part: [part[4].to_u8(), part[5].to_u8(), part[6].to_u8(), part[7].to_u8()] }
+    ]
+}
+priv fn sign_of(x: f32) -> f32 { std.f32.copysign(1.0, x) }
+/// Halfway between two points on a surface that is round, as far as it faces another way at each of them.
+priv fn rounded(a: math.Vec3, na: math.Vec3, b: math.Vec3, nb: math.Vec3) -> math.Vec3 {
+    let d = b.sub(a)
+    // Where it turns one way at one end and the other way at the other, it is no ball, and the two would pull against each other.
+    let u = d.dot(nb)
+    let v = -d.dot(na)
+    if u * v <= 0.0 {
+        return a.add(b).scale(0.5)
+    }
+    let even = sign_of(u) * std.f32.min(std.f32.abs(u), std.f32.abs(v))
+    let out = na.add(nb).normalize_or_zero().scale(0.25 * even)
+    let most = 0.05 * d.length()
+    a.add(b).scale(0.5).add(out.scale(std.f32.min(1.0, most / std.f32.max(out.length(), 0.000001))))
+}
+
+/// `moving` are the points that expressions move. Nothing is added there, since those are listed one by one.
+pub fn Fine.new(b: app.body.Body, moving: Vec<u32>) -> Fine {
+    let n = b.at.len()
+    let f = Fine { at: b.at.clone(), normal: b.normal.clone(), arm: b.arm.clone(), color: b.color.clone(), marks: b.marks.clone(), map: b.map.clone(), holds: b.holds.clone(), more: [], from: [], tris: [], first: [] }
+    let still: Vec<bool> = Vec.filled(n, false)
+    for i in moving { still[i.to_u64()] = true }
+    // Points on both sides of a seam are one place.
+    let place: Vec<u32> = Vec.from_fn(n) { i => i.to_u32() }
+    for t in b.twin {
+        let i = t.to_u64()
+        place.push(t)
+        f.at.push(b.at[i])
+        f.normal.push(b.normal[i])
+        f.arm.push(b.arm[i])
+        f.color.push(b.color[i])
+        f.marks.push(b.marks[i])
+        f.holds.push(b.holds[i])
+        still.push(still[i])
+    }
+    for p in place {
+        f.from.push([p, p])
+        f.more.push(app.shape.Hold { bone: [0u8, 0u8, 0u8, 0u8], part: [0u8, 0u8, 0u8, 0u8] })
+    }
+    let pulls: Vec<Pull> = Vec.from_fn(f.holds.len()) { i => pull_of(f.holds[i]) }
+    let tris: Vec<[u32; 3]> = Vec.from_fn(b.cut.len() / 3u64) { t => [b.cut[t * 3u64], b.cut[t * 3u64 + 1u64], b.cut[t * 3u64 + 2u64]] }
+    let of: Vec<u32> = Vec.from_fn(tris.len()) { t => t.to_u32() }
+    for _ in 0u64..3u64 {
+        let mid: Map<u64, u32> = Map.with_capacity(tris.len())
+        let same: Map<u64, u32> = Map.with_capacity(tris.len())
+        let next: Vec<[u32; 3]> = Vec.with_capacity(tris.len() * 3u64)
+        let next_of: Vec<u32> = Vec.with_capacity(tris.len() * 3u64)
+        for t in 0u64..tris.len() {
+            let v = tris[t]
+            let m = [app.body.NONE, app.body.NONE, app.body.NONE]
+            let count = 0u64
+            for k in 0u64..3u64 {
+                let a = v[k]
+                let c = v[(k + 1u64) % 3u64]
+                // The same way round from both sides.
+                if place[a.to_u64()] > place[c.to_u64()] {
+                    let o = a
+                    a = c
+                    c = o
+                }
+                let i = a.to_u64()
+                let j = c.to_u64()
+                if app.body.kind(f.color[i]) != 0u32 || app.body.kind(f.color[j]) != 0u32 || still[i] || still[j] {
+                    continue
+                }
+                let trunk = f.arm[i] + f.arm[j] < 0.6 && f.at[i].y + f.at[j].y > -0.44
+                if f.at[i].sub(f.at[j]).length() <= (if trunk { TRUNK } else { LIMB }) {
+                    continue
+                }
+                let new = f.at.len().to_u32()
+                let slot = mid.ensure(key(a, c), new)
+                let got = mid.values_view()[slot]
+                if got == new {
+                    let spot = same.ensure(key(place[i], place[j]), new)
+                    let one = same.values_view()[spot]
+                    place.push(one)
+                    if one == new {
+                        f.at.push(rounded(f.at[i], f.normal[i], f.at[j], f.normal[j]))
+                        f.normal.push(f.normal[i].add(f.normal[j]).try_normalize() ?? f.normal[i])
+                    } else {
+                        f.at.push(f.at[one.to_u64()])
+                        f.normal.push(f.normal[one.to_u64()])
+                    }
+                    f.arm.push(0.5 * (f.arm[i] + f.arm[j]))
+                    f.color.push(half_way(f.color[i], f.color[j], 8u32))
+                    f.marks.push(half_way(f.marks[i], f.marks[j], 8u32))
+                    f.map.push(half_way(f.map[i], f.map[j], 16u32))
+                    let pull = between(pulls[i], pulls[j])
+                    let held = holds_of(pull)
+                    pulls.push(pull)
+                    f.holds.push(held[0])
+                    f.more.push(held[1])
+                    f.from.push([a, c])
+                    still.push(false)
+                }
+                m[k] = got
+                count += 1u64
+            }
+            let cut: Vec<[u32; 3]> = []
+            if count == 0u64 {
+                cut.push(v)
+            } else if count == 3u64 {
+                cut.push([v[0], m[0], m[2]])
+                cut.push([m[0], v[1], m[1]])
+                cut.push([m[2], m[1], v[2]])
+                cut.push([m[0], m[1], m[2]])
+            } else {
+                // Turned so that the first edge is cut, and with two, that the third is whole.
+                let k = 0u64
+                while m[k] == app.body.NONE || count == 2u64 && m[(k + 2u64) % 3u64] != app.body.NONE { k += 1u64 }
+                let (p, q, r) = (v[k], v[(k + 1u64) % 3u64], v[(k + 2u64) % 3u64])
+                let e = m[k]
+                if count == 1u64 {
+                    cut.push([p, e, r])
+                    cut.push([e, q, r])
+                } else {
+                    let g = m[(k + 1u64) % 3u64]
+                    cut.push([e, q, g])
+                    cut.push([p, e, g])
+                    cut.push([p, g, r])
+                }
+            }
+            for c in cut {
+                next.push(c)
+                next_of.push(of[t])
+            }
+        }
+        tris = next
+        of = next_of
+    }
+    let t = 0u32
+    for k in 0u64..tris.len() {
+        while t <= of[k] {
+            f.first.push(k.to_u32())
+            t += 1u32
+        }
+        for i in tris[k] { f.tris.push(i) }
+    }
+    while f.first.len() <= b.cut.len() / 3u64 { f.first.push(tris.len().to_u32()) }
+    f
+}
+test "a point halfway on a ball lies on the ball" {
+    let a = math.Vec3.new(0.1, 0.0, 0.0)
+    let b = math.Vec3.new(0.0998 * 0.98, 0.0199, 0.0).normalize_or_zero().scale(0.1)
+    let m = rounded(a, a.scale(10.0), b, b.scale(10.0))
+    assert std.f32.abs(m.length() - 0.1) < 0.00001
+    assert a.add(b).scale(0.5).length() < 0.09996
+}
+test "what lies between keeps its whole weight" {
+    let h = between(pull_of(app.shape.Hold { bone: [1u8, 2u8, 3u8, 0u8], part: [100u8, 100u8, 55u8, 0u8] }), pull_of(app.shape.Hold { bone: [2u8, 4u8, 5u8, 6u8], part: [200u8, 25u8, 20u8, 10u8] }))
+    let held = holds_of(h)
+    let all = 0i32
+    let sixth = 0i32
+    for o in held {
+        for k in 0u64..4u64 {
+            all += o.part[k].to_i32()
+            if o.bone[k] == 6u8 { sixth = o.part[k].to_i32() }
+        }
+    }
+    assert all == 255i32 && held[0].bone[0] == 2u8
+    // Nothing is dropped, however little it is.
+    assert sixth >= 4i32 && sixth <= 6i32
+    assert half_way(0x00100020u32, 0x00300040u32, 16u32) == 0x00200030u32
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "veil"
+    version: "0.1.0"
+    src: "."
+    entry: "veil.main"
+}

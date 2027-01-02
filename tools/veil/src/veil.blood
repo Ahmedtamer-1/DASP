@@ -1,0 +1,87 @@
+/// A band of tarnished silver that covers both eyes, flat. All measures are metres: x around the head, y up from the
+/// eyes, and z away from the skin. fit_alt.py bends it around a head.
+namespace veil
+
+priv const SPIKES: [[f32; 3]; 11] = [
+    [0.000, 0.050, 0.0], [0.015, 0.033, 0.002], [0.030, 0.043, 0.005], [0.045, 0.026, 0.008], [0.060, 0.034, 0.012], [0.076, 0.019, 0.014]
+    [-0.015, 0.035, -0.002], [-0.030, 0.014, -0.001], [-0.045, 0.030, -0.009], [-0.060, 0.032, -0.013], [-0.076, 0.020, -0.015]
+]
+priv fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+priv fn bump(x: f32, w: f32) -> f32 { std.f32.exp(-(x * x) / (w * w)) }
+/// The edges of the band above and below.
+priv fn top(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    0.030 * smooth(0.095, 0.145, a) + 0.0225 - 0.0165 * smooth(0.060, 0.120, a) + 0.0075 * bump(a, 0.011) + 0.0030 * bump(a - 0.045, 0.012)
+}
+priv fn low(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    0.030 * smooth(0.095, 0.145, a) - 0.0205 + 0.0145 * smooth(0.055, 0.120, a) + 0.0125 * bump(a, 0.0125) - 0.0060 * bump(a - 0.040, 0.014)
+}
+priv fn box2(x: f32, y: f32, a: f32, b: f32) -> f32 {
+    let p = std.f32.abs(x) - a
+    let q = std.f32.abs(y) - b
+    std.f32.hypot(std.f32.max(p, 0.0), std.f32.max(q, 0.0)) + std.f32.min(std.f32.max(p, q), 0.0)
+}
+/// A cross with arms that widen towards their ends.
+priv fn cross(x: f32, y: f32, s: f32) -> f32 {
+    let w = 0.0012 * s
+    std.f32.min(box2(x, y, w + 0.055 * std.f32.abs(y), 0.0118 * s), box2(x, y - 0.0025 * s, 0.0066 * s, w + 0.055 * std.f32.abs(x)))
+}
+priv fn spike(p: bloodshot.V3, s: [f32; 3]) -> f32 {
+    let y0 = top(s[0]) - 0.004
+    let t = std.f32.clamp((p.y - y0) / (s[1] + 0.004), 0.0, 1.0)
+    // Thick at the root, and a small bead above it.
+    let r = 0.0021 * (1.0 - t) + 0.00045 + 0.0011 * bump(p.y - y0 - 0.0075, 0.0011)
+    let d = std.f32.hypot(p.x - s[0] - s[2] * t * t, p.z - 0.0014)
+    std.f32.max(d - r, std.f32.max(p.y - y0 - s[1] - 0.004, y0 - p.y)) * 0.8
+}
+@derive(Copy)
+struct Band { on: bool = true }
+impl bloodshot.SdfField for Band {
+    fn dist(f: Self, p: bloodshot.V3) -> f32 {
+        let a = std.f32.abs(p.x)
+        // The outline, with what the slope of it does to distances taken out.
+        let edge = std.f32.max(p.y - top(p.x), low(p.x) - p.y) * 0.82
+        let hole = cross(a - 0.0345, p.y + 0.0005, 1.0)
+        let small = std.f32.min(cross(a - 0.0690, p.y - 0.0020, 0.50), cross(a, p.y - 0.0125, 0.55))
+        let open = std.f32.min(hole, small)
+        let d = std.f32.max(edge, -open)
+        // Raised along the outline and around the crosses, with a groove beside it.
+        let rim = smooth(0.0022, 0.0016, -edge) + smooth(0.0016, 0.0011, open)
+        let line = bump(-edge - 0.0038, 0.00035) + bump(open - 0.0026, 0.00030)
+        // Hammered a little by hand.
+        let dent = 0.00016 * std.f32.sin(p.x * 410.0 + 2.0 * std.f32.sin(p.y * 260.0)) * std.f32.sin(p.y * 370.0 + 1.7 * std.f32.sin(p.x * 190.0))
+        let thick = 0.0012 + 0.0011 * std.f32.min(rim, 1.0) - 0.0004 * std.f32.min(line, 1.0) + dent
+        let plate = bloodshot.sdf_smax_quad(d, std.f32.max(p.z - thick, -p.z), 0.0006)
+        let out = plate
+        for s in SPIKES {
+            out = bloodshot.sdf_smin_quad(out, spike(p, s), 0.0014)
+        }
+        // Rivets toward the temples.
+        for x in [0.084f32, 0.094, 0.104] {
+            let mid = (top(x) + low(x)) * 0.5
+            out = std.f32.min(out, bloodshot.sdf_sphere(bloodshot.v3(a - x, p.y - mid, p.z - 0.0010), 0.0021))
+        }
+        out
+    }
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let r = try {
+            bloodshot.sdf_mesh_field(Band {}, bloodshot.SdfGrid { min: bloodshot.v3(-0.2922, -0.032, -0.0015), max: bloodshot.v3(0.2922, 0.088, 0.0060), nx: 1000u32, ny: 204u32, nz: 14u32, lipschitz: 2.0 })?
+        } catch { e => {
+            std.sys.Stdio.eprintln(e.detail)
+            return 1u8
+        } }
+        std.sys.Stdio.eprintln("${r.stats.tris} triangles before")
+        let m = r.mesh.welded(0.00002).decimated(bloodshot.DecimateSpec { target_tris: 26000u32, crease_deg: 40.0 })
+        let b: Vec<u8> = []
+        for p in m.positions { b.push_str("v ${p.x} ${p.y} ${p.z}\n") }
+        for i in 0u64..(m.indices.len() / 3u64) { b.push_str("f ${m.indices[i * 3u64] + 1u32} ${m.indices[i * 3u64 + 1u64] + 1u32} ${m.indices[i * 3u64 + 2u64] + 1u32}\n") }
+        try { std.sys.Stdio.write_out(b.into_str_lossy())? } catch { _ => return 1u8 }
+    }
+    0u8
+}

@@ -63,7 +63,7 @@ priv fn Lid.share(l: Lid, p: math.Vec3, on: u64) -> math.Vec2 {
         let far = std.f32.hypot(p.y - l.mid.y, p.z - l.mid.z) / l.ball
         w = app.shape.smooth(if on_upper { 1.05 } else { 0.95 }, 0.22, past) * app.shape.smooth(2.3, 1.45, far) * app.shape.smooth(0.55, 0.75, far)
         if on_upper {
-            w *= app.shape.smooth(0.0165, 0.0095, p.y - l.mid.y)
+            w *= app.shape.smooth(0.0090, 0.0040, p.y - l.mid.y) // Nothing is left of it where brows begin.
         }
     }
     w *= std.f32.max(up - low, 0.0) * app.shape.smooth(l.from - 0.004, l.from + 0.0015, p.x) * app.shape.smooth(l.to + 0.004, l.to - 0.0015, p.x)
@@ -416,6 +416,16 @@ priv fn Moods.normals(m: Moods, at: Vec<math.Vec3>) -> Vec<math.Vec3> {
     }
     n
 }
+/// The points that some expression moves further than `least`.
+pub fn Moods.movers(m: Moods, least: f32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in 0u64..m.points.len() {
+        let most: f32 = 0.0
+        for w in m.far[k] { most = std.f32.max(most, w.length()) }
+        if most > least { out.push(m.points[k]) }
+    }
+    out
+}
 /// `shaped` is where each point of the body is once sculpted.
 pub fn Moods.fit(m: Moods, b: app.body.Body, shaped: Vec<math.Vec3>, s: app.shape.Shape) -> Fitted needs { std.tasks.Tasks } {
     let moved: Vec<[math.Vec3; 16]> = Vec.filled(m.points.len(), STILL)
@@ -477,7 +487,11 @@ pub fn Moods.fit_brows(m: Moods, mut out: Vec<Shift>, at: Vec<math.Vec3>, points
     for j in 0u64..at.len() {
         let p = at[j]
         let root = at[j - j % points]
-        shift_hair(mut out, p, ways_of(Spot { p, root, jaw: 0.0, inside: false, strand: true, lash: 0u64 }, m.mouth, m.lids[0], m.lids[1]), s)
+        let o = ways_of(Spot { p, root, jaw: 0.0, inside: false, strand: true, lash: 0u64 }, m.mouth, m.lids[0], m.lids[1])
+        for k in [BLINK, BLINK + 1u64, ARC, ARC + 1u64, SQUINT, WIDE] {
+            o[k] = math.Vec3.ZERO // Lids close below the brows and leave them alone.
+        }
+        shift_hair(mut out, p, o, s)
     }
 }
 
@@ -637,6 +651,24 @@ priv fn lids_of(from: [f32; 16], shut: f32) -> [f32; 16] {
     w[SQUINT] *= std.f32.min(open, 0.5) * 2.0
     w[WIDE] *= open
     w
+}
+test "closing the eyes shuts the lids and leaves the brows where they are" {
+    provide { std.sys.Host } {
+        for sex in ["f", "m"] {
+            let b = app.body.Body.read("play/web", sex)?
+            let up = b.eyes[0].at.y
+            let most: f32 = 0.0
+            for j in 0u64..b.moods.points.len() {
+                let p = b.at[b.moods.points[j].to_u64()]
+                let down = std.f32.max(b.moods.far[j][BLINK].length(), b.moods.far[j][BLINK + 1u64].length())
+                if p.y > up + 0.0112 && p.z < -0.03 {
+                    assert down < 0.0002
+                }
+                most = std.f32.max(most, down)
+            }
+            assert most > 0.006
+        }
+    }
 }
 test "orbiting the camera leaves expression weights alone" {
     let fixed = Mind.new()

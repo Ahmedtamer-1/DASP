@@ -29,12 +29,35 @@ python3 app/build.py --windows --package   # out/DASP-windows/DASP.exe
 
 <table>
   <tr>
-    <td align="center" width="46%"><img src="docs/assets/app_path.jpg" alt="A character in path traced light" width="100%"><br><sub>Path traced</sub></td>
+    <td align="center" width="36%"><img src="docs/assets/app_outfit.gif" alt="A character in a studded jacket, plaid skirt, and knee boots, turning around" width="100%"><br><sub>Studded jacket, plaid and chain, knee boots</sub></td>
+    <td align="center" width="64%"><img src="docs/assets/app_sliders.gif" alt="The weight and muscle sliders changing a body, with the clothes following" width="100%"><br><sub>Body sliders, with the clothes and jewelry following</sub></td>
+  </tr>
+</table>
+
+### Clothes and silver
+
+![Four outfits: studded jacket with plaid skirt, gambeson, corset with leather pants, and studded jacket with leather pants](docs/assets/app_outfits.jpg)
+
+![Close-ups: thorned veil, back of the jacket, collar and cross chain, plaid](docs/assets/app_details.jpg)
+
+A studded jacket, corset, gambeson, plaid skirt with a chain, leather pants, and knee boots, in their own colors and metal. The Jewelry page has a studded collar, a cross chain, two rings, and a veil that covers the eyes. Everything fits both bodies and every slider.
+
+### Hair, skin, and light
+
+![Five hairstyles: bob, curly, long, ponytail, and bun](docs/assets/app_hair.jpg)
+
+<table>
+  <tr>
+    <td align="center" width="46%"><img src="docs/assets/app_path.jpg" alt="The studded jacket and thorned veil in path traced light" width="100%"><br><sub>Path traced</sub></td>
     <td align="center" width="54%"><img src="docs/assets/app_skin.jpg" alt="Skin with pores, freckles, and fine hairs" width="100%"><br><sub>Pores, relief, freckles, and fine hairs</sub></td>
   </tr>
 </table>
 
-Body and face have dials, every garment comes off and combines with any other, and a plain base layer always stays. More in [`app/README.md`](app/README.md).
+### In the course
+
+![A character in a gambeson running and jumping through the course](docs/assets/app_course.gif)
+
+Body and face have sliders, every garment comes off and combines with any other, and a plain base layer always stays. The new clothes and jewelry, except the veil, are adapted from models by Teliri, Leon Steiner, MarbleBallStudio, Yasmany Batista, wolfgar74, Flenehens, SpaceCat, Tiko, Binhou, and Aren Boada, under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); links and changes are in [`CLOTHES.md`](tools/characters/CLOTHES.md). More in [`app/README.md`](app/README.md).
 
 ---
 
@@ -208,7 +231,7 @@ blood build dasp_demo.main -o dasp_demo
 ./dasp_demo
 ```
 
-The workspace currently passes **197/197** unit and integration tests with **0 lint warnings**.
+The workspace currently passes **273/273** unit and integration tests. Build the app once before testing it, so that its shaders exist.
 
 ---
 

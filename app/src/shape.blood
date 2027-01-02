@@ -16,6 +16,11 @@ pub struct Shape {
     priv d: Vec<f32>
     priv rest: Vec<math.Vec3>
     priv eyes: [math.Vec3; 2]
+    /// Empty where nothing measured applies.
+    priv grid: Vec<f32>
+    priv her: f32
+    /// This is the shape of what is worn: pulled tight, it passes over the small hollows of the chest.
+    priv tight: bool
     /// Nothing is sculpted.
     pub plain: bool
 }
@@ -35,6 +40,71 @@ pub fn spot(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32) -> f32 {
 }
 pub fn sign(x: f32) -> f32 { std.f32.copysign(1.0, x) }
 
+/// The measured part of the form, as movements in metres at the points of a grid over one half of the trunk and the thighs.
+/// See `app.form`.
+priv const CELLS: u64 = 5440u64
+priv fn digit(b: u8) -> i32 {
+    let v = b.to_i32()
+    if v >= 97i32 { v - 71i32 } else if v >= 65i32 { v - 65i32 } else if v >= 48i32 { v + 4i32 } else if v == 43i32 { 62i32 } else { 63i32 }
+}
+priv fn add_grid(mut out: Vec<f32>, rows: [str; 30], much: f32) {
+    if much == 0.0 {
+        return
+    }
+    let at = 0u64
+    for i in 0u64..30u64 {
+        for k in 0u64..(rows[i].len() / 2u64) {
+            out[at] += much * 0.00005 * (digit(rows[i].byte(k * 2u64)) * 64i32 + digit(rows[i].byte(k * 2u64 + 1u64)) - 2048i32).to_f32()
+            at += 1u64
+        }
+    }
+}
+/// Growth leaves the middle where it is. What shrinks takes the middle along, or a ridge would be left standing there.
+priv fn sink_middle(mut out: Vec<f32>, much: f32) {
+    let g: Vec<f32> = Vec.filled(3u64 * CELLS, 0.0)
+    add_grid(mut g, app.form.GROWTH, 1.0)
+    for j in 0u64..app.form.NY {
+        let high = much * smooth(0.0, 0.06, app.form.LOW[0] + j.to_f32() * app.form.STEP)
+        for k in 0u64..app.form.NZ {
+            let side = g[(2u64 * app.form.NY + j) * app.form.NZ + k + 2u64 * CELLS]
+            for u in 0u64..2u64 {
+                let at = (u * app.form.NY + j) * app.form.NZ + k + 2u64 * CELLS
+                out[at] += high * std.f32.max(side - g[at], 0.0)
+            }
+        }
+    }
+}
+/// The three points around `u`, and the share of each, so that the movement is smooth from cell to cell.
+priv fn near(u: f32) -> (i32, [f32; 3]) {
+    let i = std.f32.floor(u + 0.5)
+    let f = u - i
+    (i.to_i32() - 1i32, [0.5 * (0.5 - f) * (0.5 - f), 0.75 - f * f, 0.5 * (0.5 + f) * (0.5 + f)])
+}
+priv fn held(i: i32, n: u64) -> u64 { std.num.clamp(i, 0i32, n.to_i32() - 1i32).to_u64() }
+/// How the measured form moves a point whose x is not negative.
+priv fn Shape.measured(s: Shape, x: f32, y: f32, z: f32) -> math.Vec3 {
+    let h = app.form.STEP
+    let (i, a) = near(std.f32.min(x / h - 0.5, app.form.NX.to_f32() - 1.0))
+    let (j, b) = near(std.f32.clamp((y - app.form.LOW[0]) / h, 0.0, app.form.NY.to_f32() - 1.0))
+    let (k, c) = near(std.f32.clamp((z - app.form.LOW[1]) / h, 0.0, app.form.NZ.to_f32() - 1.0))
+    let o = math.Vec3.ZERO
+    for l in 0i32..3i32 {
+        // Across the middle is the other side, where x moves the other way.
+        let over = i + l < 0i32
+        let u = held(if over { -1i32 - i - l } else { i + l }, app.form.NX)
+        for m in 0i32..3i32 {
+            for n in 0i32..3i32 {
+                let w = a[l.to_u64()] * b[m.to_u64()] * c[n.to_u64()]
+                let at = (u * app.form.NY + held(j + m, app.form.NY)) * app.form.NZ + held(k + n, app.form.NZ)
+                o.x += (if over { -w } else { w }) * s.grid[at]
+                o.y += w * s.grid[at + CELLS]
+                o.z += w * s.grid[at + 2u64 * CELLS]
+            }
+        }
+    }
+    o
+}
+
 pub fn Shape.new(c: app.character.Character, joints: Vec<math.Vec3>, eyes: [math.Vec3; 2]) -> Shape {
     let d: Vec<f32> = []
     let plain = true
@@ -44,7 +114,25 @@ pub fn Shape.new(c: app.character.Character, joints: Vec<math.Vec3>, eyes: [math
             plain = false
         }
     }
-    Shape { d, rest: joints.clone(), eyes, plain }
+    let her: f32 = if c.female() { 1.0 } else { 0.0 }
+    plain = plain && her == 0.0
+    // Who loses weight loses some of it there.
+    let size = std.f32.max(c.get(app.dial.SEAT_SIZE) + 0.5 * std.f32.min(c.get(app.dial.WEIGHT), 0.0), -1.0)
+    let grid: Vec<f32> = []
+    if her != 0.0 || size != 0.0 {
+        grid = Vec.from_fn(3u64 * CELLS) { _ => 0.0f32 }
+        add_grid(mut grid, app.form.HERS, her)
+        add_grid(mut grid, app.form.GROWTH, (if size > 0.0 { 1.3 } else { 0.9 }) * size)
+        if size < 0.0 {
+            sink_middle(mut grid, 0.9 * size)
+        }
+    }
+    Shape { d, rest: joints.clone(), eyes, grid, her, tight: false, plain }
+}
+pub fn Shape.cloth(s: Shape) -> Shape {
+    let out = s.clone()
+    out.tight = true
+    out
 }
 pub fn Shape.same(s: Shape, o: Shape) -> bool {
     for k in 0u64..app.dial.COUNT {
@@ -52,7 +140,7 @@ pub fn Shape.same(s: Shape, o: Shape) -> bool {
             return false
         }
     }
-    true
+    s.her == o.her
 }
 /// How far arms hang from where they were: wider shoulders and a wider body push them out.
 priv fn Shape.arms_out(s: Shape) -> f32 {
@@ -71,6 +159,143 @@ pub fn Shape.joints(s: Shape) -> Vec<f32> {
     out
 }
 
+/// A ridge down either side. Their sum is smooth across the middle, where one of them alone would leave an edge.
+priv fn pair(x: f32, at: f32, wide: f32) -> f32 { bell(x, at, wide) + bell(-x, at, wide) }
+/// How the seat, the hips, and the bust move a point of the trunk or the thighs. It depends on the place alone, so what is worn
+/// there moves along with the skin.
+priv fn Shape.curves(s: Shape, p: math.Vec3) -> math.Vec3 {
+    let d = s.d.view_of()
+    let x = std.f32.abs(p.x)
+    let y = p.y
+    let o = if !s.grid.is_empty() && y > -0.50 && y < 0.36 { s.measured(x, y, p.z) } else { math.Vec3.ZERO }
+    if y > -0.30 && y < 0.34 {
+        // The hips, all around.
+        o.z += (p.z - 0.050) * 0.13 * d[app.dial.HIP_DEPTH] * bell(y, 0.045, 0.095)
+        o.x -= 0.015 * d[app.dial.HIP_DIPS] * smooth(0.08, 0.16, x) * bell(y, 0.045, 0.036)
+    }
+    let behind = smooth(-0.06, 0.14, p.z)
+    if behind > 0.0 && y > -0.36 && y < 0.34 {
+        // Both sides close up, most in the middle, and the fullest part comes along. Less than all the way, so nothing folds.
+        let close = std.f32.clamp(0.70 * s.her - 0.70 * d[app.dial.SEAT_GAP], -0.60, 0.74)
+        o.x -= x * close * std.f32.exp(-(x * x) / 0.0036) * smooth(-0.20, -0.07, y) * smooth(0.13, 0.05, y) * smooth(0.02, 0.07, p.z)
+        let over = pair(x, 0.082, 0.070) * behind
+        let core = pair(x, 0.082, 0.050) * bell(y, 0.015, 0.052)
+        let all = pair(x, 0.082, 0.085) * bell(y, 0.015, 0.100)
+        o.z += over * (0.030 * d[app.dial.SEAT_OUT] * bell(y, 0.015, 0.075) + (if d[app.dial.SEAT_UPPER] > 0.0 { 0.018 * bell(y, 0.082, 0.050) } else { 0.013 * bell(y, 0.088, 0.066) }) * d[app.dial.SEAT_UPPER] + 0.019 * d[app.dial.SEAT_LOWER] * bell(y, -0.040, 0.044))
+        o.z += 0.032 * d[app.dial.SEAT_ROUND] * (core - 0.55 * all) * behind
+        o.x += 0.024 * d[app.dial.SEAT_WIDE] * smooth(0.05, 0.14, x) * bell(y, 0.000, 0.080) * behind
+        // Firm is carried higher, with a clear end below. Soft hangs.
+        let firm = d[app.dial.SEAT_FIRM]
+        o.y += over * (0.019 * d[app.dial.SEAT_LIFT] * bell(y, 0.005, 0.090) + 0.008 * firm * bell(y, -0.030, 0.060))
+        o.z += over * firm * (0.004 * bell(y, 0.040, 0.050) - 0.007 * bell(y, -0.075, 0.035))
+    }
+    let ahead = smooth(0.045, -0.045, p.z)
+    if s.her > 0.0 && ahead > 0.0 && y > 0.19 && y < 0.60 {
+        // It grows away from where it sits on the ribs, to all sides.
+        let size = d[app.dial.BUST_SIZE] * (if d[app.dial.BUST_SIZE] > 0.0 { 1.0 } else { 0.75 })
+        let form = pair(x, 0.080, 0.060) * bell(y, 0.385, 0.062) * ahead
+        let over = pair(x, 0.080, 0.058) * ahead
+        o.z -= form * (0.024 * size + 0.022 * d[app.dial.BUST_OUT])
+        o.x += (x - 0.072) * form * (0.22 * size + 0.24 * d[app.dial.BUST_WIDE]) * smooth(0.0, 0.04, x)
+        o.y += (y - 0.392) * form * 0.20 * size
+        o.z -= over * (0.016 * d[app.dial.BUST_UPPER] * bell(y, 0.428, 0.040) + 0.015 * d[app.dial.BUST_LOWER] * bell(y, 0.352, 0.032))
+        o.x += 0.012 * d[app.dial.BUST_APART] * smooth(0.0, 0.06, x) * smooth(0.175, 0.10, x) * bell(y, 0.385, 0.065) * ahead
+        let firm = d[app.dial.BUST_FIRM]
+        let lift = d[app.dial.BUST_LIFT]
+        // What hangs takes the fold below along, or it would end in a shelf.
+        o.y += over * (if lift > 0.0 { 0.012 * lift * bell(y, 0.385, 0.065) } else { 0.012 * lift * bell(y, 0.350, 0.078) })
+        o.y += over * (if firm > 0.0 { 0.008 * firm * bell(y, 0.370, 0.050) } else { 0.008 * firm * bell(y, 0.342, 0.066) })
+        o.z += over * 0.005 * std.f32.max(-lift, 0.0) * bell(y, 0.345, 0.030)
+        o.z -= over * firm * (0.004 * bell(y, 0.415, 0.035) - 0.003 * bell(y, 0.340, 0.028))
+    }
+    math.Vec3.new(o.x * sign(p.x), o.y, o.z)
+}
+
+/// How far bones and muscles stand out of the trunk, in metres, away from its middle.
+priv fn Shape.relief(s: Shape, p: math.Vec3) -> f32 {
+    let thin = std.f32.max(-s.d[app.dial.WEIGHT], 0.0)
+    let strong = std.f32.max(s.d[app.dial.MUSCLE], 0.0)
+    let cut = s.d[app.dial.CUT]
+    if thin + strong + cut <= 0.0 {
+        return 0.0
+    }
+    let x = std.f32.abs(p.x)
+    let y = p.y
+    let ahead = smooth(0.045, -0.015, p.z)
+    let behind = smooth(0.060, 0.105, p.z)
+    let o: f32 = 0.0
+    // Fat hides bones until little of it is left.
+    let bare = thin * (0.35 + 0.65 * thin)
+    // The collarbone lies closest to the skin, so it shows first, also on someone trained.
+    let collar = 1.3 * std.f32.min(thin * (0.9 + 0.1 * thin) + 0.40 * cut, 1.0)
+    if collar > 0.0 {
+        // It rises to the shoulder, with a hollow above it and a shallow one below.
+        let over = y - (0.506 + 0.28 * x)
+        let there = smooth(0.012, 0.035, x) * smooth(0.165, 0.130, x) * smooth(0.075, 0.035, p.z)
+        o += collar * there * (0.0095 * bell(over, 0.0, 0.010) - 0.0095 * bell(over, 0.026, 0.013) - 0.0050 * bell(over, -0.024, 0.014))
+    }
+    if bare > 0.0 {
+        // Ribs run down to the front. The bust lies over some of them.
+        let wave = std.f32.cos((y - 0.38 * (p.z - 0.05)) * 6.2831853 / 0.029)
+        let side = smooth(-0.045, 0.0, p.z) * smooth(0.130, 0.085, p.z)
+        let low = smooth(0.236, 0.262, y) * smooth(0.352, 0.326, y) * smooth(0.030, 0.060, x)
+        let flank = side * smooth(0.090, 0.115, x) * smooth(0.236, 0.262, y) * smooth(0.440, 0.390, y)
+        let high = ahead * bell(x, 0.040, 0.022) * smooth(0.430, 0.450, y) * smooth(0.495, 0.475, y) * 0.5
+        o += bare * 0.0024 * wave * std.f32.max(std.f32.max(low * smooth(0.130, 0.085, p.z), flank), high)
+        // Where the ribs end, the belly falls in, down to the hip bones.
+        o += bare * ahead * (0.0045 * bell(y, 0.335 - 0.95 * x, 0.016) * smooth(0.015, 0.035, x) * smooth(0.120, 0.095, x) - 0.0080 * bell(y, 0.190, 0.060) * smooth(0.120, 0.060, x))
+        o += bare * (0.0095 * spot(x, y, 0.108, 0.116, 0.019, 0.022) * ahead - 0.0045 * spot(x, y, 0.068, 0.105, 0.020, 0.035) * ahead)
+        o += bare * 0.0050 * bell(y, 0.150, 0.018) * smooth(0.100, 0.130, x)
+        // The back: each vertebra, and the blades with their inner edge.
+        o += bare * behind * bell(x, 0.0, 0.012) * (0.0025 + 0.0022 * std.f32.cos(y * 6.2831853 / 0.034)) * smooth(0.17, 0.21, y) * smooth(0.58, 0.54, y)
+        let blade = smooth(0.335, 0.375, y) * smooth(0.500, 0.465, y) * behind
+        o += bare * blade * (0.0070 * bell(x, 0.066, 0.016) - 0.0050 * bell(x, 0.034, 0.014))
+    }
+    let lines = std.f32.min(cut + 0.25 * strong, 1.15)
+    if lines > 0.0 {
+        // The straight muscle of the belly: two rows, parted down the middle and by three sinews, and set off to the sides.
+        let belly = ahead * smooth(0.100, 0.150, y) * smooth(0.350, 0.315, y)
+        let rows = bell(y, 0.205, 0.0085) + bell(y, 0.250, 0.0085) + bell(y, 0.295, 0.0085)
+        o += lines * belly * (0.0042 * bell(x, 0.030, 0.021) - 0.0052 * bell(x, 0.0, 0.0095) - 0.0042 * rows * smooth(0.058, 0.040, x) - 0.0058 * bell(x, 0.067 - 0.10 * (0.25 - y), 0.012))
+        o += lines * 0.0035 * bell(y, 0.155, 0.030) * smooth(0.085, 0.115, x) * smooth(0.10, 0.05, p.z)
+        // Saw teeth on the ribs, where the side muscle starts.
+        o += lines * 0.0014 * std.f32.cos((y - 0.5 * p.z) * 6.2831853 / 0.032) * smooth(0.270, 0.300, y) * smooth(0.400, 0.370, y) * smooth(0.100, 0.120, x) * smooth(0.080, 0.045, p.z)
+        // The furrow of the back between two long ridges, and the blades.
+        let long = behind * smooth(0.130, 0.170, y) * smooth(0.500, 0.440, y)
+        o += lines * long * (0.0034 * bell(x, 0.033, 0.019) * smooth(0.340, 0.270, y) - 0.0048 * bell(x, 0.0, 0.0125))
+        o += lines * behind * (0.0045 * spot(x, y, 0.082, 0.440, 0.034, 0.030) - 0.0035 * bell(y, 0.395 - 0.25 * (x - 0.08), 0.014) * smooth(0.030, 0.055, x) * smooth(0.150, 0.120, x))
+    }
+    if strong > 0.0 {
+        // The broad back, the cowl beside the neck, and a man's chest.
+        o += strong * (0.0105 * bell(y, 0.365, 0.065) * smooth(0.070, 0.115, x) * smooth(0.0, 0.05, p.z) + 0.0060 * spot(x, y, 0.065, 0.500, 0.045, 0.035) * behind)
+        if s.her == 0.0 {
+            o += strong * ahead * (0.0110 * spot(x, y, 0.072, 0.415, 0.050, 0.040) - 0.0040 * bell(y, 0.358, 0.013) * smooth(0.020, 0.045, x) * smooth(0.130, 0.105, x) - 0.0035 * bell(x, 0.0, 0.012) * bell(y, 0.415, 0.045))
+        }
+    }
+    o
+}
+/// The same for a limb. `u` points away from its bone, `t` goes from 0 to 1 along it, and `i` is its place in `LIMBS`.
+priv fn Shape.muscles(s: Shape, i: u64, t: f32, u: math.Vec3, side: f32) -> f32 {
+    let strong = std.f32.max(s.d[app.dial.MUSCLE], 0.0)
+    let lines = std.f32.min(s.d[app.dial.CUT] + 0.25 * strong, 1.15)
+    if strong + lines <= 0.0 {
+        return 0.0
+    }
+    let front = smooth(0.0, 0.9, -u.z)
+    let back = smooth(0.0, 0.9, u.z)
+    let out = smooth(0.0, 0.9, u.x * side)
+    let inner = smooth(0.0, 0.9, -u.x * side)
+    let much = 0.80 * strong + 0.65 * lines
+    match i {
+        // The cap of the shoulder, the biceps, and the triceps, with a groove between.
+        0u64 | 2u64 => much * (0.0080 * out * bell(t, 0.20, 0.20) + 0.0085 * front * bell(t, 0.58, 0.19) + 0.0075 * back * bell(t, 0.48, 0.22)) - lines * 0.0050 * out * bell(t, 0.40, 0.075)
+        1u64 | 3u64 => much * 0.0040 * (0.5 + 0.5 * out) * bell(t, 0.27, 0.22)
+        // The front of the thigh and the drop above the knee, its outer side, and behind.
+        4u64 | 6u64 => much * (0.0105 * front * bell(t, 0.48, 0.24) + 0.0075 * inner * front * bell(t, 0.84, 0.080) + 0.0060 * out * bell(t, 0.55, 0.22) + 0.0070 * back * bell(t, 0.55, 0.20)) - lines * 0.0055 * out * back * 2.0 * bell(t, 0.60, 0.22)
+        // The calf has two heads, the inner one lower. They end in the sinew.
+        _ => much * (0.0125 * back * bell(t, 0.27, 0.13) + 0.0055 * inner * bell(t, 0.32, 0.11)) - lines * 0.0025 * back * bell(t, 0.56, 0.08)
+    }
+}
 /// Where a point goes that follows its bones.
 pub fn Shape.follow(s: Shape, p: math.Vec3, h: Hold) -> math.Vec3 {
     if s.plain { p } else { s.bend(p, h.bone, h.shares()) }
@@ -84,6 +309,56 @@ pub fn Shape.bend(s: Shape, p: math.Vec3, bones: [u8; 4], share: [f32; 4]) -> ma
     for k in 0u64..4u64 {
         part[bones[k].to_u64() % BONES] += share[k]
     }
+    s.bend_by(p, part)
+}
+/// The same for a point that follows up to eight bones.
+pub fn Shape.follow_all(s: Shape, p: math.Vec3, h: Hold, more: Hold) -> math.Vec3 { if s.plain { p } else { s.bend_by(p, parts_of(h, more)) } }
+/// The eight bones that count most, in two halves. Their shares add up to one.
+pub fn holds_of(part: [f32; 22]) -> (Hold, Hold) {
+    let left = part
+    let bone: [u8; 8] = [0u8; 8]
+    let much: [f32; 8] = [0.0; 8]
+    let sum: f32 = 0.0
+    for k in 0u64..8u64 {
+        let best = 0u64
+        for i in 1u64..BONES {
+            if left[i] > left[best] {
+                best = i
+            }
+        }
+        bone[k] = best.to_u8()
+        much[k] = left[best]
+        sum += left[best]
+        left[best] = 0.0
+    }
+    // What is lost by rounding goes to the first.
+    let share: [u8; 8] = [0u8; 8]
+    let rest = 255u32
+    for k in 1u64..8u64 {
+        share[k] = (much[k] / std.f32.max(sum, 0.000001) * 255.0).to_u8()
+        rest -= share[k].to_u32()
+    }
+    share[0] = rest.to_u8()
+    (Hold { bone: [bone[0], bone[1], bone[2], bone[3]], part: [share[0], share[1], share[2], share[3]] }, Hold { bone: [bone[4], bone[5], bone[6], bone[7]], part: [share[4], share[5], share[6], share[7]] })
+}
+test "shares of many bones fit into two holds" {
+    let part: [f32; 22] = [0.0; 22]
+    part[3] = 1.0
+    part[4] = 2.0
+    part[5] = 1.0
+    let (one, two) = holds_of(part)
+    assert one.bone[0] == 4u8 && one.part[0] >= 127u8 && one.part[0] <= 129u8
+    assert one.part[0].to_u32() + one.part[1].to_u32() + one.part[2].to_u32() == 255u32 && two.part[0] == 0u8
+}
+pub fn parts_of(h: Hold, more: Hold) -> [f32; 22] {
+    let part: [f32; 22] = [0.0; 22]
+    for k in 0u64..4u64 {
+        part[h.bone[k].to_u64() % BONES] += h.share(k)
+        part[more.bone[k].to_u64() % BONES] += more.share(k)
+    }
+    part
+}
+priv fn Shape.bend_by(s: Shape, p: math.Vec3, part: [f32; 22]) -> math.Vec3 {
     let weight = s.d[app.dial.WEIGHT]
     let muscle = s.d[app.dial.MUSCLE]
     let o = p
@@ -96,10 +371,22 @@ pub fn Shape.bend(s: Shape, p: math.Vec3, bones: [u8; 4], share: [f32; 4]) -> ma
             let along = s.rest[LIMBS[i][1]].sub(a)
             let t = std.f32.clamp(p.sub(a).dot(along) / along.length_sq(), -0.1, 1.1)
             let belly = bell(t, if arm { 0.45 } else { 0.38 }, 0.42)
-            let much = if arm { 0.20 * s.d[app.dial.ARMS] + 0.16 * weight + 0.17 * muscle * belly } else { 0.15 * s.d[app.dial.LEGS] + 0.15 * weight + 0.10 * muscle * belly }
+            // Joints are bone: they stay as wide as they are when the rest gets thin.
+            let fat = if weight > 0.0 { if arm { 0.16 } else { 0.15 } } else { (if arm { 0.38 } else { 0.30 }) * (0.15 + 0.95 * belly) }
+            let much = if arm { 0.20 * s.d[app.dial.ARMS] + fat * weight + 0.25 * muscle * belly } else { 0.15 * s.d[app.dial.LEGS] + fat * weight + 0.14 * muscle * belly }
             let local = if i == 1u64 || i == 3u64 { 0.18 * s.d[app.dial.FOREARM] * belly } else if i == 5u64 || i == 7u64 { 0.20 * s.d[app.dial.CALF] * belly } else { 0.0 }
             let end = smooth(1.05, 0.72, t)
-            o = o.add(p.sub(a).sub(along.scale(t)).scale((much + local) * part[b] * (0.35 + 0.65 * end)))
+            let away = p.sub(a).sub(along.scale(t))
+            // No limb is thicker than 20 cm to one side. What is further away only belongs to it in name.
+            let near_it = std.f32.min(1.0, 0.20 / std.f32.max(away.length(), 0.001))
+            let by = away.scale((much + local) * part[b] * (0.35 + 0.65 * end) * near_it)
+            // Above the legs the middle belongs to both. Thighs that get thin would pull it apart.
+            if !arm && weight < 0.0 {
+                by.x *= 1.0 - smooth(0.050, 0.0, std.f32.abs(p.x)) * smooth(-0.080, 0.020, p.y)
+            }
+            o = o.add(by)
+            let u = away.scale(1.0 / std.f32.sqrt(away.length_sq() + 0.0004))
+            o = o.add(u.scale(s.muscles(i, t, u, sign(a.x)) * part[b]))
         }
     }
     let arm = part[7] + part[8] + part[9] + part[11] + part[12] + part[13]
@@ -118,13 +405,21 @@ pub fn Shape.bend(s: Shape, p: math.Vec3, bones: [u8; 4], share: [f32; 4]) -> ma
         o.z += 0.010 * s.d[app.dial.BACK] * back * trunk
         o.x += 0.065 * p.x * s.d[app.dial.BACK] * back * trunk
     }
+    if arm < 1.0 {
+        o = o.add(s.curves(p).scale(1.0 - arm))
+        if p.y > 0.05 && p.y < 0.62 {
+            let z = p.z - 0.050
+            o = o.add(math.Vec3.new(p.x, 0.0, z).scale(s.relief(p) * (if s.tight { 1.0 - 0.85 * std.f32.max(smooth(0.235, 0.275, p.y), smooth(0.03, 0.08, p.z)) } else { 1.0 }) * (1.0 - arm) * (1.0 - part[HEAD]) * smooth(0.05, 0.09, p.y) / std.f32.sqrt(p.x * p.x + z * z + 0.0016)))
+        }
+    }
     if part[4] > 0.0 {
         let much = (0.14 * s.d[app.dial.NECK] + 0.08 * weight + 0.08 * muscle) * part[4]
         o.x += p.x * much
         o.z += (p.z - 0.060) * much
     }
     if p.y > 0.55 {
-        let head = std.f32.max(part[HEAD], smooth(0.62, 0.66, p.y))
+        // It sets in slowly. A step would tear the skin above the collarbones.
+        let head = std.f32.max(part[HEAD] * smooth(0.55, 0.60, p.y), smooth(0.62, 0.66, p.y))
         o = o.add(s.face(p).sub(p).scale(head))
         let c = math.Vec3.new(0.0, 0.60, 0.050)
         o = o.lerp(c.add(o.sub(c).scale(1.0 + 0.07 * s.d[app.dial.HEAD])), head)
@@ -152,6 +447,10 @@ priv fn Shape.face(s: Shape, p: math.Vec3) -> math.Vec3 {
     let full = spot(f.x, f.y, 0.046, -0.058, 0.020, 0.022) * front
     o.x += 0.0050 * d[app.dial.WEIGHT] * full
     o.z -= 0.0030 * d[app.dial.WEIGHT] * full
+    // A thin face: the cheek falls in below its bone.
+    let bare = std.f32.max(-d[app.dial.WEIGHT], 0.0)
+    o.x += 0.0028 * bare * cheek - 0.0035 * bare * full
+    o.z -= 0.0016 * bare * cheek - 0.0024 * bare * full
     // Small regional forms stay clear of the eye sockets and share the same warp as hair.
     o.z -= 0.006 * d[app.dial.FOREHEAD] * spot(f.x, f.y, 0.026, 0.063, 0.046, 0.031) * front * smooth(0.028, 0.045, f.y)
     o.z -= 0.005 * d[app.dial.CHEEK_FULL] * full
@@ -191,17 +490,18 @@ priv fn Shape.face(s: Shape, p: math.Vec3) -> math.Vec3 {
     math.Vec3.new(o.x * side, o.y + up, o.z)
 }
 /// The same for a direction standing on the surface.
-pub fn Shape.bend_normal(s: Shape, p: math.Vec3, n: math.Vec3, h: Hold) -> math.Vec3 {
+pub fn Shape.bend_normal(s: Shape, p: math.Vec3, n: math.Vec3, h: Hold) -> math.Vec3 { s.bend_normal_all(p, n, h, Hold { bone: [0u8, 0u8, 0u8, 0u8], part: [0u8, 0u8, 0u8, 0u8] }) }
+pub fn Shape.bend_normal_all(s: Shape, p: math.Vec3, n: math.Vec3, h: Hold, more: Hold) -> math.Vec3 {
     if s.plain {
         return n
     }
     let t = (if std.f32.abs(n.x) < 0.8 { math.Vec3.X.cross(n) } else { math.Vec3.Y.cross(n) }).normalize_or_zero()
     let b = n.cross(t)
     let e: f32 = 0.0006
-    let share = h.shares()
-    let at = s.bend(p, h.bone, share)
-    let u = s.bend(p.add(t.scale(e)), h.bone, share).sub(at)
-    let v = s.bend(p.add(b.scale(e)), h.bone, share).sub(at)
+    let part = parts_of(h, more)
+    let at = s.bend_by(p, part)
+    let u = s.bend_by(p.add(t.scale(e)), part).sub(at)
+    let v = s.bend_by(p.add(b.scale(e)), part).sub(at)
     u.cross(v).try_normalize() ?? n
 }
 
@@ -223,7 +523,9 @@ priv fn a_body() -> Vec<math.Vec3> {
 }
 priv const EYES: [math.Vec3; 2] = [math.Vec3 { x: -0.0336, y: 0.7323, z: -0.057 }, math.Vec3 { x: 0.0336, y: 0.7323, z: -0.057 }]
 test "untouched dials change nothing" {
-    let s = Shape.new(app.character.Character.new(), a_body(), EYES)
+    let c = app.character.Character.new()
+    c.choose(app.pick.BODY, "m")
+    let s = Shape.new(c, a_body(), EYES)
     let p = math.Vec3.new(0.1, 0.2, 0.0)
     assert s.plain && s.bend(p, [0u8, 0u8, 0u8, 0u8], [1.0, 0.0, 0.0, 0.0]) == p
 }
@@ -257,6 +559,7 @@ test "every dial moves something a little and never folds the face" {
 
 test "the added geometry dials invalidate shape, not the material dials" {
     let usual = app.character.Character.new()
+    usual.choose(app.pick.BODY, "m")
     let before = Shape.new(usual, a_body(), EYES)
     for d in app.dial.FOREHEAD..app.dial.COUNT {
         let c = usual.clone()
@@ -264,5 +567,98 @@ test "the added geometry dials invalidate shape, not the material dials" {
         let changed = Shape.new(c, a_body(), EYES)
         assert before.same(changed) != app.dial.geometry(d)
         assert changed.plain != app.dial.geometry(d)
+    }
+}
+
+/// Nothing folds, and left stays left of right.
+priv fn sound(s: Shape, seat: bool) {
+    let whole: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    let bones = [0u8, 0u8, 0u8, 0u8]
+    let e: f32 = 0.001
+    for i in 0i32..=20 {
+        for j in 0i32..=30 {
+            for k in -8i32..=12 {
+                let p = math.Vec3.new(i.to_f32() * 0.01, (if seat { -0.30f32 } else { 0.20 }) + j.to_f32() * (if seat { 0.02f32 } else { 0.0133 }), k.to_f32() * 0.02)
+                let at = s.bend(p, bones, whole)
+                assert at.x > -0.000001 && at.distance(p) < 0.16
+                assert s.bend(p.add(math.Vec3.X.scale(e)), bones, whole).x > at.x
+                assert s.bend(p.add(math.Vec3.Y.scale(e)), bones, whole).y > at.y
+                assert s.bend(p.add(math.Vec3.Z.scale(e)), bones, whole).z > at.z
+            }
+        }
+    }
+}
+test "builds differ, and bones and muscles never fold" {
+    let past: Vec<Shape> = []
+    for o in app.character.options(app.pick.BUILD) {
+        for body in ["f", "m"] {
+            let c = app.character.Character.new()
+            c.choose(app.pick.BODY, body)
+            c.take_form(app.pick.BUILD, o.key)
+            let s = Shape.new(c, a_body(), EYES)
+            for other in past { assert !s.same(other) }
+            past.push(move s)
+        }
+    }
+    for body in ["f", "m"] {
+        for v in [-1.0f32, 1.0] {
+            let c = app.character.Character.new()
+            c.choose(app.pick.BODY, body)
+            c.set(app.dial.WEIGHT, v)
+            c.set(app.dial.MUSCLE, 1.0)
+            c.set(app.dial.CUT, 1.0)
+            let s = Shape.new(c, a_body(), EYES)
+            sound(s, true)
+            sound(s, false)
+        }
+    }
+}
+test "forms of the seat and the bust differ, and never fold or cross the middle" {
+    for pick in [app.pick.SEAT, app.pick.BUST] {
+        let seat = pick == app.pick.SEAT
+        let past: Vec<Shape> = []
+        for o in app.character.options(pick) {
+            for v in [-1.0f32, 0.0, 1.0] {
+                let c = app.character.Character.new()
+                c.take_form(pick, o.key)
+                c.set(if seat { app.dial.SEAT_SIZE } else { app.dial.BUST_SIZE }, v)
+                let s = Shape.new(c, a_body(), EYES)
+                for other in past { assert !s.same(other) }
+                sound(s, seat)
+                past.push(move s)
+            }
+        }
+    }
+}
+test "every dial of the seat, the hips, and the bust moves something, and together they never fold" {
+    let whole: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    let usual = Shape.new(app.character.Character.new(), a_body(), EYES)
+    for d in app.dial.SEAT_SIZE..=app.dial.BUST_LOWER {
+        let seat = d != app.dial.BUST_SIZE && d != app.dial.BUST_LIFT && d < app.dial.BUST_OUT
+        let c = app.character.Character.new()
+        c.set(d, 1.0)
+        let s = Shape.new(c, a_body(), EYES)
+        let most: f32 = 0.0
+        for i in 0i32..=16 {
+            for j in 0i32..=30 {
+                let p = math.Vec3.new(i.to_f32() * 0.01, (if seat { -0.15f32 } else { 0.25 }) + j.to_f32() * 0.01, if seat { 0.15f32 } else { -0.08 })
+                most = std.f32.max(most, s.bend(p, [0u8, 0u8, 0u8, 0u8], whole).distance(usual.bend(p, [0u8, 0u8, 0u8, 0u8], whole)))
+            }
+        }
+        assert most > 0.003
+    }
+    // All the way in either direction at once, in mixed ways.
+    let at = 2463534242u32
+    for _ in 0u64..24u64 {
+        let c = app.character.Character.new()
+        for d in app.dial.SEAT_SIZE..=app.dial.BUST_LOWER {
+            at ^= at << 13u32
+            at ^= at >> 17u32
+            at ^= at << 5u32
+            c.set(d, if at & 64u32 == 0u32 { -1.0 } else { 1.0 })
+        }
+        let s = Shape.new(c, a_body(), EYES)
+        sound(s, true)
+        sound(s, false)
     }
 }

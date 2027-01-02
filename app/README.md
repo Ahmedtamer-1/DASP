@@ -70,9 +70,9 @@ Two more are for checks. `--script steps.txt` plays written-down clicks and keys
 
 The shaders are in `shaders`; `build.py` compiles them into `data/shaders`. `tools/vk_abi.py` writes `src/vk_abi.blood`. For Windows, `windows/crt.c` supplies the few startup symbols that Microsoft's runtime would, and MinGW's import libraries are used under Microsoft's names.
 
-Skin is drawn by `shaders/skin.glsl`: a height field of pores, creases, and lines in several sizes, chosen by the part of the body, from which the normals, roughness, and small shadows follow. Fine hairs are real strands that grow wherever skin is bare. Freckles, moles, scars, redness, age, and makeup are separate layers.
+Skin is drawn by `shaders/skin.glsl`: a height field of pores, creases, and lines in several sizes, chosen by the part of the body, from which the normals, roughness, and small shadows follow. Fine hairs are real strands that grow wherever skin is bare. Freckles, moles, scars, redness, age, and makeup are separate layers. On top of that come three pictures of real skin, `skin_c`, `skin_h`, and `skin_r`: only how color, height, and roughness differ from place to place, so they go with every tone. `tools/bake_skin.py` makes them.
 
-Each garment can be taken off and combined with any other. A plain base layer always stays. Trousers, skirts, tees, and hoodies are simulated; the tank, shirts, jackets, and the suit move with the body.
+Each garment can be taken off and combined with any other. Underwear shows once they are off, and its top and bottom can be changed or left out. The glutes and the bust each have a choice of shapes, and sliders for the rest; their shapes were measured on Meta's MHR bodies by `tools/bake_form.py`. A build sets weight, muscle, and definition at once. Bones show as weight drops, and muscles as definition rises. For now the creator shows underwear only: `WARDROBE` in `creator.blood` brings the outfits back. Trousers, skirts, tees, and hoodies are simulated; the tank, shirts, jackets, and the suit move with the body.
 
 The interface uses [Inter](https://rsms.me/inter/) (SIL Open Font License). Where bodies, clothes, hair, and movement come from is in [`tools/characters`](../tools/characters/README.md).
 

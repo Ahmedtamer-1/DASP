@@ -27,6 +27,8 @@ pub enum Item {
     Hair { name: str, it: app.body.Hair }
     Picture { name: str, it: image.Image }
 }
+/// The pictures of the skin: how its color, its height, and its roughness differ from place to place.
+pub const SKIN: [str; 3] = ["skin_c", "skin_h", "skin_r"]
 pub struct Library {
     pub assets: str
     pub bodies: Shelf<app.body.Body>
@@ -91,6 +93,11 @@ pub fn Library.ready(l: Library, c: app.character.Character) -> bool {
     let sex = c.pick(app.pick.BODY)
     if l.bodies.find(sex) is .None {
         return false
+    }
+    for p in SKIN {
+        if l.pictures.find(p) is .None {
+            return false
+        }
     }
     for n in c.worn() {
         let .Some(g) = l.garments.find("${n}_$sex") else { return false }

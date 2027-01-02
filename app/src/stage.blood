@@ -71,11 +71,13 @@ pub fn Stage.new(move r: app.render.Renderer, assets: str, move store: app.store
     let ui = app.ui.Ui.new(assets)?
     let presets = app.shots.presets(assets)?
     let c = if store.last is .Some(last) { last.clone() } else { presets[0].clone() }
+    app.creator.dress_down(mut c)
     let lib = app.library.Library.new(assets)
     let hero: Vec<app.hero.Hero> = []
     // A kept character that cannot be worn any more must not keep the program from starting.
     try { hero.push(app.hero.Hero.new(mut lib, mut r.gpu, c, move Option.None<app.hero.Hero>)?) } catch { app.pack.Trouble { .. } => {
         c = presets[0].clone()
+        app.creator.dress_down(mut c)
         hero.push(app.hero.Hero.new(mut lib, mut r.gpu, c, move Option.None<app.hero.Hero>)?)
     } }
     let floors: Vec<Vec<app.mesh.Piece>> = []
@@ -119,7 +121,7 @@ priv fn Stage.fetch(mut s: Stage, c: app.character.Character) -> bool needs { ap
 }
 /// What cannot be changed while the clothes hang: these need a new fitting.
 priv fn needs_fitting(a: app.character.Character, b: app.character.Character) -> bool {
-    let picks: [u64; 12] = [app.pick.BASE_BOTTOM, app.pick.BASE_STYLE, app.pick.BODY, app.pick.HAIR, app.pick.TOP, app.pick.TUCK, app.pick.BOTTOM, app.pick.RIPS, app.pick.LEGS, app.pick.SHOES, app.pick.TOP_STUFF, app.pick.BOTTOM_STUFF]
+    let picks: [u64; 15] = [app.pick.NECK, app.pick.RING, app.pick.EYES, app.pick.BASE_BOTTOM, app.pick.BASE_STYLE, app.pick.BODY, app.pick.HAIR, app.pick.TOP, app.pick.TUCK, app.pick.BOTTOM, app.pick.RIPS, app.pick.LEGS, app.pick.SHOES, app.pick.TOP_STUFF, app.pick.BOTTOM_STUFF]
     for p in picks {
         if a.pick(p) != b.pick(p) {
             return true

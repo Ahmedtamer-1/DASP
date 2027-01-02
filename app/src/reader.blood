@@ -76,6 +76,11 @@ pub fn Reader.ask(mut r: Reader, lib: app.library.Library, c: app.character.Char
     if body is .None {
         r.note("body_$sex", Want.Body { sex: sex.clone() }, mut wants)
     }
+    for p in app.library.SKIN {
+        if lib.pictures.find(p) is .None {
+            r.note(p, Want.Picture { name: p.clone() }, mut wants)
+        }
+    }
     for name in c.worn() {
         let key = "${name}_$sex"
         if lib.garments.find(key) is .Some(g) {

@@ -27,6 +27,9 @@ void relaxHand(inout Rest r) {
   float amount = 0.;
   for (int j = 0; j < 4; ++j)
     if (int((r.bone >> (8*j)) & 255u) == 9 + side * 4) amount += shares[j];
+  shares = four(r.shareToo);
+  for (int j = 0; j < 4; ++j)
+    if (int((r.boneToo >> (8*j)) & 255u) == 9 + side * 4) amount += shares[j];
   amount *= F.motion[side].w;
   if (amount <= 0.) return;
   float way = sign(r.at.x);

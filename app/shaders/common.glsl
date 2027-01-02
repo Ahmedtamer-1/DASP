@@ -11,7 +11,7 @@ const int BONES = 22;
 const int NOTHING = 0, SKIN = 1, EYE = 2, FABRIC = 3, HAIR = 4, SOLID = 5, GLOW = 6, FLOOR = 7, FLAG = 8;
 
 // A point as it was made. `at` is where patterns are measured, `shaped` where the sculpted body has it.
-struct Rest { vec3 at; float arm; vec4 info; uint dye, marks, bone, share; vec3 shaped; vec3 nrm; };
+struct Rest { vec3 at; float arm; vec4 info; uint dye, marks, bone, share; vec3 shaped; vec3 nrm; uint map, boneToo, shareToo; };
 // The same point in this frame.
 struct Live { vec3 pos; vec3 nrm; float strain; float damage; };
 layout(buffer_reference, scalar) readonly buffer Rests { Rest v[]; };
@@ -71,16 +71,11 @@ void mood_at(bool hair, uint i, bool was, inout vec3 at, inout vec3 n) {
 mat3x4 bones_of(Rest r, bool was) {
   mat3x4 m = mat3x4(0.); vec4 share = four(r.share);
   for (int i = 0; i < 4; i++) { int k = int((r.bone >> (8 * i)) & 255u) * 3; if (was) m += mat3x4(F.bonesWas[k], F.bonesWas[k + 1], F.bonesWas[k + 2]) * share[i]; else m += mat3x4(F.bones[k], F.bones[k + 1], F.bones[k + 2]) * share[i]; }
+  if (r.shareToo != 0u) { share = four(r.shareToo); for (int i = 0; i < 4; i++) { int k = int((r.boneToo >> (8 * i)) & 255u) * 3; if (was) m += mat3x4(F.bonesWas[k], F.bonesWas[k + 1], F.bonesWas[k + 2]) * share[i]; else m += mat3x4(F.bones[k], F.bones[k + 1], F.bones[k + 2]) * share[i]; } }
   return m;
 }
 vec3 through(mat3x4 m, vec4 p) { return vec3(dot(m[0], p), dot(m[1], p), dot(m[2], p)); }
 vec3 place(vec2 uv, float depth) { vec4 p = F.inv * vec4(uv.x * 2. - 1., 1. - uv.y * 2., depth, 1.); return p.xyz / p.w; }
-
-/* The plain fitted shorts that stay on when everything else is off. Negative inside, in metres to the edge. */
-const float UNDER_TOP = .285;   // Where the plain fitted top ends that she wears below any other.
-/* Whether a point of kind `kind` belongs to that top, whose points are marked as the layer. */
-bool under_top(float y, float kind, int hers) { return hers > 0 && kind > 2. && y > UNDER_TOP && y < .6; }
-float layer_edge(vec3 at, float arm, int hers) { return arm > .5 ? 1. : max(at.y - .125, (hers > 0 ? -.215 : -.168) - at.y); }
 
 // Shared surface parameters for rasterization, screen-space diffusion and secondary rays.
 const vec3 SKIN_DEPTH = vec3(.00175, .00072, .00042);
@@ -89,8 +84,8 @@ float skinZone(vec3 p) {
   return smoothstep(-.15, -.10, q.y) * (1. - smoothstep(-.01, .03, p.z));
 }
 vec2 irisCoord(vec3 at, vec4 eye) {
-  vec2 local = (at.xy - eye.xy) / max(eye.w * .84, 1e-5);
-  vec2 gaze = F.gaze / max(eye.w * .84, 1e-5);
+  vec2 local = (at.xy - eye.xy) / max(eye.w * .77, 1e-5);
+  vec2 gaze = F.gaze / max(eye.w * .77, 1e-5);
   vec2 axis = gaze / max(length(gaze), 1e-5);
   vec2 q = local - gaze;
   return q + axis * dot(axis, q) * min(.18, dot(gaze, gaze) * .22);

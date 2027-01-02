@@ -7,9 +7,9 @@ pub struct Style { ragged: f32, spread: f32, tip: f32, frizz: f32, loose: f32, r
 pub const FACE_STYLE: Style = Style { ragged: 0.3, spread: 0.0004, tip: 0.6, frizz: 0.0001, loose: 1.0, rate: 20.0, reach: 0.0, rough: 0.5 }
 priv fn style_of(name: str) -> Style {
     match name {
-        "bob" => Style { ragged: 0.16, spread: 0.0040, tip: 0.56, frizz: 0.0009, loose: 0.28, rate: 13.0, reach: 0.55, rough: 0.25 }
-        "curly" => Style { ragged: 0.35, spread: 0.0046, tip: 0.42, frizz: 0.0034, loose: 0.22, rate: 19.0, reach: 0.30, rough: 0.75 }
-        "long" => Style { ragged: 0.30, spread: 0.0044, tip: 0.50, frizz: 0.0016, loose: 0.30, rate: 8.5, reach: 1.0, rough: 0.30 }
+        "bob" => Style { ragged: 0.15, spread: 0.0040, tip: 0.80, frizz: 0.0009, loose: 0.28, rate: 13.0, reach: 0.55, rough: 0.25 }
+        "curly" => Style { ragged: 0.45, spread: 0.0052, tip: 0.34, frizz: 0.0026, loose: 0.22, rate: 19.0, reach: 0.30, rough: 0.75 }
+        "long" => Style { ragged: 0.44, spread: 0.0044, tip: 0.50, frizz: 0.0016, loose: 0.30, rate: 8.5, reach: 1.0, rough: 0.30 }
         "ponytail" => Style { ragged: 0.26, spread: 0.0032, tip: 0.58, frizz: 0.0012, loose: 0.46, rate: 7.5, reach: 1.25, rough: 0.25 }
         _ => Style { ragged: 0.10, spread: 0.0028, tip: 0.90, frizz: 0.0008, loose: 1.0, rate: 20.0, reach: 0.0, rough: 0.25 }
     }
@@ -79,6 +79,7 @@ priv struct Part {
     /// What sculpting has moved since the cloth was hung, in the resting body.
     drift: Vec<math.Vec3>
     worn: Vec<Worn>
+    below: Below
 }
 // Local displacement in metres. Each anchor follows the pelvis and felt root acceleration.
 @derive(Copy)
@@ -203,10 +204,10 @@ priv fn binds(h: Vec<app.shape.Hold>) -> Vec<f32> {
 }
 /// How far skin is drawn in where clothes cover it, so that it stays below them. Near a collar that is most, and a
 /// little at the edge too: the neck bends and carries this skin along, more than the cloth over it. Further down it
-/// fades out towards the bare skin. `tops` and `bottoms` have the bits of what is worn.
-priv fn drawn_in(at: Vec<math.Vec3>, tris: Vec<u32>, hidden: Vec<u32>, tops: u32, bottoms: u32) -> Vec<f32> {
+/// fades out towards the bare skin. `tops`, `bottoms`, and `unders` have the bits of what is worn.
+priv fn drawn_in(at: Vec<math.Vec3>, tris: Vec<u32>, hidden: Vec<u32>, tops: u32, bottoms: u32, unders: u32) -> Vec<f32> {
     let out: Vec<f32> = Vec.filled(at.len(), 0.0)
-    if tops | bottoms == 0u32 {
+    if tops | bottoms | unders == 0u32 {
         return out
     }
     // Points in the same place have to stay together.
@@ -221,6 +222,11 @@ priv fn drawn_in(at: Vec<math.Vec3>, tris: Vec<u32>, hidden: Vec<u32>, tops: u32
             low[k] = 0.004 + 0.005 * app.shape.smooth(0.24, 0.32, at[i].y)
         } else if hidden[i] & bottoms != 0u32 {
             low[k] = std.f32.max(low[k], 0.003)
+        }
+        // Underwear sits tight and presses in a little.
+        if hidden[i] & unders != 0u32 {
+            low[k] = std.f32.max(low[k], PRESS)
+            much[k] = std.f32.max(much[k], PRESS)
         }
     }
     let corners = tris.map { i => same[i.to_u64()].to_u64() }
@@ -255,14 +261,16 @@ priv fn drawn_in(at: Vec<math.Vec3>, tris: Vec<u32>, hidden: Vec<u32>, tops: u32
     }
     out
 }
+priv const PRESS: f32 = 0.0022
 priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 test "covered skin near the collar is drawn in, and its edge a little" {
     // A strip up the neck. Only its two lowest points are covered, and the last one is in the same place as the third.
     let at = [math.Vec3.new(0.0, 0.50, 0.0), math.Vec3.new(0.1, 0.50, 0.0), math.Vec3.new(0.0, 0.52, 0.0), math.Vec3.new(0.1, 0.54, 0.0), math.Vec3.new(0.0, 0.56, 0.0), math.Vec3.new(0.0, 0.52, 0.0)].to_vec()
     let tris = [0u32, 1u32, 2u32, 5u32, 3u32, 4u32].to_vec()
     let hidden = [2u32, 2u32, 0u32, 0u32, 0u32, 0u32].to_vec()
-    assert drawn_in(at, tris, hidden, 2u32, 0u32) == [0.012, 0.012, 0.008, 0.0, 0.0, 0.008]
-    assert drawn_in(at, tris, hidden, 4u32, 8u32) == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert drawn_in(at, tris, hidden, 2u32, 0u32, 0u32) == [0.012, 0.012, 0.008, 0.0, 0.0, 0.008]
+    assert drawn_in(at, tris, hidden, 4u32, 8u32, 16u32) == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert drawn_in(at, tris, hidden, 0u32, 0u32, 2u32) == [PRESS, PRESS, 0.0, 0.0, 0.0, 0.0]
 }
 /// The bits of what is worn on the upper body, and on the legs.
 priv fn bits_of(parts: Vec<Part>) -> (u32, u32) {
@@ -277,34 +285,57 @@ priv fn bits_of(parts: Vec<Part>) -> (u32, u32) {
     }
     (tops, bottoms)
 }
-/// `draw` is how far each point is drawn in, and `tops` has the bits of the tops that are worn. Below those she wears a
-/// plain fitted top, see `UNDER_TOP` in common.glsl.
-priv fn rest_of_body(b: app.body.Body, s: app.shape.Shape, draw: Vec<f32>, tops: u32, hers: bool) -> Vec<app.mesh.Rest> needs { std.tasks.Tasks } {
-    let out: Vec<app.mesh.Rest> = Vec.filled(b.at.len(), app.mesh.Rest {})
+/// `draw` is how far each point is drawn in.
+priv fn rest_of_body(b: app.body.Body, s: app.shape.Shape, draw: Vec<f32>) -> Vec<app.mesh.Rest> needs { std.tasks.Tasks } {
+    let f = b.fine
+    let out: Vec<app.mesh.Rest> = Vec.filled(f.at.len(), app.mesh.Rest {})
+    let draw = draw.clone()
+    for i in b.at.len()..f.at.len() {
+        draw.push(0.5 * (draw[f.from[i][0].to_u64()] + draw[f.from[i][1].to_u64()]))
+    }
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), 512u64) { c, mut part =>
         for j in 0u64..part.len {
             let i = c * 512u64 + j
-            let h = b.holds[i]
-            let n = s.bend_normal(b.at[i], b.normal[i], h)
-            let at = s.follow(b.at[i], h).sub(n.scale(draw[i]))
+            let h = f.holds[i]
+            let n = s.bend_normal_all(f.at[i], f.normal[i], h, f.more[i])
+            let full = s.follow_all(f.at[i], h, f.more[i])
+            // The further a chest is sculpted forward, the tighter it pushes into a top, so covered skin gives way more.
+            let y = f.at[i].y
+            let ahead = std.f32.clamp(f.at[i].z - full.z, 0.0, 0.045) * app.shape.smooth(0.27, 0.33, y) * app.shape.smooth(0.50, 0.44, y) * app.shape.smooth(0.0, -0.03, f.at[i].z)
+            let at = full.sub(n.scale(draw[i] + 0.5 * ahead * std.f32.min(draw[i] / 0.006, 1.0)))
             // Store normalized reach and the rest-axis components for the hand corrective.
-            let hand = if b.at[i].x < 0.0 { 9u64 } else { 13u64 }
+            let hand = if f.at[i].x < 0.0 { 9u64 } else { 13u64 }
             let wrist = s.rest_joint(hand)
             let axis = wrist.sub(s.rest_joint(hand - 1u64)).normalize_or_zero()
-            let reach = b.at[i].sub(wrist).dot(axis)
-            let dye = b.color[i]
-            if hers && b.arm[i] < 0.5 && b.at[i].y > 0.22 && b.at[i].y < 0.58 && (b.hidden[i] & tops != 0u32 || b.at[i].y < 0.465) {
-                dye = app.body.as_layer(dye)
-            }
+            let reach = f.at[i].sub(wrist).dot(axis)
             part[j] = app.mesh.Rest {
-                at: app.mesh.three(b.at[i]), arm: b.arm[i], info: [b.arm[i], reach, axis.x, axis.z], dye, marks: b.marks[i], bone: h.bone, share: h.part
-                shaped: app.mesh.three(at), nrm: app.mesh.three(n)
+                at: app.mesh.three(f.at[i]), arm: f.arm[i], info: [f.arm[i], reach, axis.x, axis.z], dye: f.color[i], marks: f.marks[i], bone: h.bone, share: h.part
+                shaped: app.mesh.three(at), nrm: app.mesh.three(n), map: f.map[i], bone_too: f.more[i].bone, share_too: f.more[i].part
             }
         }
     }
     out
 }
-priv fn rest_of(g: app.body.Garment, s: app.shape.Shape) -> Vec<app.mesh.Rest> needs { std.tasks.Tasks } {
+/// Where the points of a garment go, without what is stretched over the seat.
+priv fn followed(at: Vec<math.Vec3>, holds: Vec<app.shape.Hold>, s: app.shape.Shape) -> Vec<math.Vec3> {
+    Vec.from_fn(at.len()) { i => s.follow(at[i], holds[i]) }
+}
+/// Where the points of a simulated garment are sewn.
+priv fn sewn_of(g: app.body.Garment, s: app.shape.Shape) -> Vec<math.Vec3> {
+    let to = followed(g.at, g.holds, s.cloth())
+    let span = app.span.Span.of(to, if g.about.slot == app.body.TOP { [] } else { g.tris.clone() })
+    to.map { p => span.over(p, 0.0) }
+}
+priv fn rest_of(g: app.body.Garment, skin: app.shape.Shape) -> Vec<app.mesh.Rest> needs { std.tasks.Tasks } {
+    let s = skin.cloth()
+    let to = followed(g.at, g.holds, s)
+    let span = app.span.Span.of(to, if g.about.slot == app.body.TOP || g.about.slot == app.body.SHOES { [] } else { g.tris.clone() })
+    // The rolled ends of underwear keep their shape. What lies further in is stretched.
+    let lies = Vec.from_fn(to.len()) { i =>
+        let much = if g.about.slot == app.body.UNDER { app.shape.smooth(0.0, 0.020, g.verts[i * 6u64 + 3u64]) } else { 1.0 }
+        to[i].lerp(span.over(to[i], 0.0), much)
+    }
+    let faces = app.body.point_normals(lies, g.tris)
     let out: Vec<app.mesh.Rest> = Vec.filled(g.at.len(), app.mesh.Rest {})
     let printed = g.about.tex.len() > 0u64 && g.about.slot == app.body.TOP
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), 512u64) { c, mut part =>
@@ -314,8 +345,193 @@ priv fn rest_of(g: app.body.Garment, s: app.shape.Shape) -> Vec<app.mesh.Rest> n
             let v = g.verts.view_of()[i * 6u64..i * 6u64 + 6u64]
             part[j] = app.mesh.Rest {
                 at: [v[0], v[1], v[2]], arm: if printed { v[5] } else { 0.0 }, info: [v[3], v[4], v[5], app.body.on_arm(h)], bone: h.bone, share: h.part
-                shaped: app.mesh.three(s.follow(g.at[i], h)), nrm: app.mesh.three(s.bend_normal(g.at[i], g.normals[i], h))
+                shaped: app.mesh.three(lies[i]), nrm: app.mesh.three(s.bend_normal(g.at[i], g.normals[i], h).lerp(faces[i], span.share(to[i], 0.0)).normalize_or_zero())
             }
+        }
+    }
+    out
+}
+/// Points sorted into cubes of 12 mm, to find the closest ones quickly.
+priv struct Cells { low: math.Vec3, many: [u64; 3], first: Vec<u32>, of: Vec<u32> }
+priv const CELL: f32 = 0.012
+priv fn Cells.place(c: Cells, v: f32, low: f32, axis: u64) -> u64 {
+    std.num.min(std.f32.max((v - low) / CELL, 0.0).to_u64(), c.many[axis] - 1u64)
+}
+priv fn Cells.number(c: Cells, p: math.Vec3) -> u64 {
+    (c.place(p.x, c.low.x, 0u64) * c.many[1] + c.place(p.y, c.low.y, 1u64)) * c.many[2] + c.place(p.z, c.low.z, 2u64)
+}
+priv fn Cells.of(at: Vec<math.Vec3>, low: math.Vec3, high: math.Vec3) -> Cells {
+    let size = high.sub(low).scale(1.0 / CELL)
+    let c = Cells { low, many: [size.x.to_u64() + 1u64, size.y.to_u64() + 1u64, size.z.to_u64() + 1u64], first: [], of: [] }
+    let count = c.many[0] * c.many[1] * c.many[2]
+    let first: Vec<u32> = Vec.filled(count + 1u64, 0u32)
+    for p in at {
+        first[c.number(p) + 1u64] += 1u32
+    }
+    for i in 0u64..count {
+        first[i + 1u64] += first[i]
+    }
+    let next = first.clone()
+    let of: Vec<u32> = Vec.filled(at.len(), 0u32)
+    for i in 0u64..at.len() {
+        let n = c.number(at[i])
+        of[next[n].to_u64()] = i.to_u32()
+        next[n] += 1u32
+    }
+    c.first = first
+    c.of = of
+    c
+}
+/// The square of the distance to the closest point, and in `out` at least all whose square is less than `more` above it.
+priv fn Cells.around(c: Cells, at: Vec<math.Vec3>, p: math.Vec3, more: f32, mut out: Vec<u32>) -> f32 {
+    let mid = [c.place(p.x, c.low.x, 0u64), c.place(p.y, c.low.y, 1u64), c.place(p.z, c.low.z, 2u64)]
+    let most = std.num.max(c.many[0], std.num.max(c.many[1], c.many[2]))
+    let least = std.f32.MAX
+    for r in 1u64..most + 1u64 {
+        out.clear()
+        least = std.f32.MAX
+        for x in (mid[0] - std.num.min(mid[0], r))..std.num.min(mid[0] + r + 1u64, c.many[0]) {
+            for y in (mid[1] - std.num.min(mid[1], r))..std.num.min(mid[1] + r + 1u64, c.many[1]) {
+                for z in (mid[2] - std.num.min(mid[2], r))..std.num.min(mid[2] + r + 1u64, c.many[2]) {
+                    let n = (x * c.many[1] + y) * c.many[2] + z
+                    for k in c.first[n]..c.first[n + 1u64] {
+                        let i = c.of[k.to_u64()]
+                        least = std.f32.min(least, at[i.to_u64()].sub(p).length_sq())
+                        out.push(i)
+                    }
+                }
+            }
+        }
+        // Nothing closer than this is outside of what was looked at.
+        let seen = r.to_f32() * CELL
+        if least + more < seen * seen {
+            break
+        }
+    }
+    least
+}
+test "the closest points are found in cells" {
+    let at: Vec<math.Vec3> = []
+    for i in 0u64..400u64 {
+        let k = i.to_f32()
+        at.push(math.Vec3.new(0.05 * std.f32.sin(k * 1.7), 0.05 * std.f32.sin(k * 2.3 + 1.0), 0.05 * std.f32.sin(k * 3.1 + 2.0)))
+    }
+    let c = Cells.of(at, math.Vec3.splat(-0.06), math.Vec3.splat(0.06))
+    for p in [math.Vec3.ZERO, math.Vec3.new(0.05, -0.02, 0.01), math.Vec3.splat(-0.055)] {
+        let best = std.f32.MAX
+        for q in at {
+            best = std.f32.min(best, q.sub(p).length_sq())
+        }
+        let want = at.filter { q => q.sub(p).length_sq() < best + 0.0003 }.len()
+        let out: Vec<u32> = []
+        assert c.around(at, p, 0.0003, mut out) == best
+        assert out.filter { i => at[i.to_u64()].sub(p).length_sq() < best + 0.0003 }.len() == want
+    }
+}
+/// Which skin lies below each point of what is worn around the neck. No shape and no pose changes that.
+priv struct Below {
+    /// The points of the body that count, and for each point of the garment how much some of them do: up to 24, whose
+    /// shares add up to one.
+    skin: Vec<u32>
+    of: Vec<[u32; 24]>
+    much: Vec<[f32; 24]>
+    bones: Vec<[app.shape.Hold; 2]>
+}
+priv fn Below.none() -> Below { Below { skin: [], of: [], much: [], bones: [] } }
+priv fn below(g: app.body.Garment, b: app.body.Body) -> Below needs { std.tasks.Tasks } {
+    if g.about.name != "collar" && g.about.name != "crosses" {
+        return Below.none()
+    }
+    let (low, high) = (math.Vec3.splat(std.f32.MAX), math.Vec3.splat(-std.f32.MAX))
+    for p in g.at {
+        low = low.min(p)
+        high = high.max(p)
+    }
+    low = low.sub(math.Vec3.splat(0.02))
+    high = high.add(math.Vec3.splat(0.02))
+    let f = b.fine
+    let skin: Vec<u32> = []
+    let near: Vec<math.Vec3> = []
+    for i in 0u64..f.at.len() {
+        let p = f.at[i]
+        if app.body.kind(f.color[i]) == 0u32 && f.arm[i] < 0.5 && p.x > low.x && p.y > low.y && p.z > low.z && p.x < high.x && p.y < high.y && p.z < high.z {
+            skin.push(i.to_u32())
+            near.push(p)
+        }
+    }
+    if near.is_empty() {
+        return Below.none()
+    }
+    let cells = Cells.of(near, low, high)
+    let all: Vec<([u32; 24], [f32; 24], [app.shape.Hold; 2])> = Vec.filled(g.at.len(), ([0u32; 24], [0.0; 24], [g.holds[0], g.holds[0]]))
+    std.tasks.par_for_chunks_mut(mut all.view_of_mut(), 256u64) { c, mut part =>
+        for j in 0u64..part.len {
+            let p = g.at[c * 256u64 + j]
+            let around: Vec<u32> = []
+            let least = cells.around(near, p, 0.0003, mut around)
+            // The closest skin counts, and a little of what is around it, so that links and studs keep their shape.
+            let of: [u32; 24] = [0u32; 24]
+            let much: [f32; 24] = [0.0; 24]
+            let last = 0u64
+            for one in around {
+                let d = near[one.to_u64()].sub(p).length_sq() - least
+                let w = if d < 0.0003 { std.f32.exp(-d / 0.00006) } else { 0.0 }
+                if w > much[last] {
+                    of[last] = one
+                    much[last] = w
+                    last = 0u64
+                    for n in 1u64..24u64 {
+                        if much[n] < much[last] {
+                            last = n
+                        }
+                    }
+                }
+            }
+            let sum: f32 = 0.0
+            for n in 0u64..24u64 {
+                sum += much[n]
+            }
+            let share: [f32; 22] = [0.0; 22]
+            for n in 0u64..24u64 {
+                much[n] /= sum
+                if much[n] > 0.0 {
+                    let i = skin[of[n].to_u64()].to_u64()
+                    let own = app.shape.parts_of(f.holds[i], f.more[i])
+                    for k in 0u64..22u64 {
+                        share[k] += own[k] * much[n]
+                    }
+                }
+            }
+            let (one, two) = app.shape.holds_of(share)
+            part[j] = (of, much, [one, two])
+        }
+    }
+    Below { skin, of: all.map { x => x.0 }, much: all.map { x => x.1 }, bones: all.map { x => x.2 } }
+}
+/// What lies around the neck goes where the skin below it goes, in every pose and for every shape. With bones of its
+/// own it would sink in when the head turns.
+priv fn laid_on(move rest: Vec<app.mesh.Rest>, g: app.body.Garment, b: app.body.Body, on: Below, s: app.shape.Shape) -> Vec<app.mesh.Rest> needs { std.tasks.Tasks } {
+    if on.skin.is_empty() {
+        return rest
+    }
+    let f = b.fine
+    let moved = on.skin.map { x =>
+        let i = x.to_u64()
+        s.follow_all(f.at[i], f.holds[i], f.more[i]).sub(f.at[i])
+    }
+    let out = move rest
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), 256u64) { c, mut part =>
+        for j in 0u64..part.len {
+            let i = c * 256u64 + j
+            let go = math.Vec3.ZERO
+            for n in 0u64..24u64 {
+                go = go.add(moved[on.of[i][n].to_u64()].scale(on.much[i][n]))
+            }
+            part[j].shaped = app.mesh.three(g.at[i].add(go))
+            part[j].bone = on.bones[i][0].bone
+            part[j].share = on.bones[i][0].part
+            part[j].bone_too = on.bones[i][1].bone
+            part[j].share_too = on.bones[i][1].part
         }
     }
     out
@@ -348,14 +564,18 @@ priv fn worn_of(g: app.body.Garment, s: app.shape.Shape) -> Vec<Worn> {
 /// What the simulation needs to know of a garment: where it is sewn, what is held, and how it hangs at rest.
 priv fn hang(g: app.body.Garment, s: app.shape.Shape) -> Vec<f32> needs { std.tasks.Tasks } {
     let out: Vec<f32> = Vec.filled(g.at.len() * 7u64, 0.0)
+    let sewn = sewn_of(g, s)
+    let hung = followed(g.drape, g.holds, s.cloth())
+    let over: Vec<u32> = if g.about.slot == app.body.TOP { [] } else { g.tris.clone() }
+    let hung_span = app.span.Span.of(hung, over)
     std.tasks.par_for_chunks_mut(mut out.view_of_mut(), 3584u64) { c, mut part =>
         for j in 0u64..(part.len / 7u64) {
             let i = c * 512u64 + j
             let low = g.verts[i * 6u64 + 5u64]
             // A waistband or a collar stays where it was sewn. So does a hood, which is marked by a negative value.
             let held = if g.about.tex.len() > 0u64 { low > 0.5 } else if g.about.slot == app.body.BOTTOM { low < 0.006 } else { low < 0.012 || g.verts[i * 6u64 + 3u64] < 0.0 }
-            let a = s.follow(g.at[i], g.holds[i])
-            let d = s.follow(g.drape[i], g.holds[i])
+            let a = sewn[i]
+            let d = hung_span.over(hung[i], 0.0)
             let all = [a.x, a.y, a.z, if held { 1.0 } else { 0.0 }, d.x, d.y, d.z]
             for k in 0u64..7u64 {
                 part[j * 7u64 + k] = all[k]
@@ -370,6 +590,9 @@ priv fn skin_of(b: app.body.Body, s: app.shape.Shape, shod: bool) -> Vec<f32> {
     for i in 0u64..b.skin.len() {
         at.push(s.follow(b.skin[i], b.skin_holds[i]))
     }
+    // Cloth is not drawn into the seat either.
+    let span = app.span.Span.of(at, b.skin_tris)
+    at = at.map { p => span.over(p, 0.0) }
     let n = app.body.point_normals(at, b.skin_tris)
     let out: Vec<f32> = Vec.with_capacity(at.len() * 4u64)
     for i in 0u64..at.len() {
@@ -431,13 +654,16 @@ priv fn cut_guides(h: app.body.Hair, s: app.shape.Shape, c: app.character.Charac
 /// The second part is where expressions take the lashes. The third buffer is `grow_brows`' to fill.
 priv fn moods_of(mut g: app.gpu.Gpu, b: app.body.Body, rest: Vec<app.mesh.Rest>, s: app.shape.Shape) -> ([app.gpu.Buffer; 3], Vec<app.face.Shift>) needs { app.gpu.Card, std.Unsafe, std.tasks.Tasks } {
     let shaped: Vec<math.Vec3> = Vec.with_capacity(rest.len())
-    for r in rest {
+    for r in rest.view_of()[0u64..b.at.len()] {
         shaped.push(math.Vec3.new(r.shaped[0], r.shaped[1], r.shaped[2]))
     }
     let m = b.moods.fit(b, shaped, s)
     let which: Vec<u32> = Vec.filled(rest.len(), app.body.NONE)
     for k in 0u64..b.moods.points.len() {
         which[b.moods.points[k].to_u64()] = k.to_u32()
+    }
+    for k in 0u64..b.twin.len() {
+        which[b.at.len() + k] = which[b.twin[k].to_u64()]
     }
     let out = [g.fixed(which), g.fixed(m.body), app.gpu.Buffer {}]
     (out, m.hairs.clone())
@@ -498,6 +724,9 @@ pub fn bare_rig(b: app.body.Body, c: app.character.Character) -> app.sim.Rig { n
 pub fn gather(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.character.Character) -> () needs { app.gpu.Card, std.Unsafe, std.sys.Fs } fails { app.pack.Trouble } {
     let sex = c.pick(app.pick.BODY).to_owned()
     let _ = lib.body(sex)?
+    for p in app.library.SKIN {
+        let _ = lib.texture(mut g, p)?
+    }
     for n in c.worn() {
         let k = lib.garment(n, sex)?
         let tex = lib.garments.items[k].about.tex.clone()
@@ -537,19 +766,22 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
         rig.walker.reshape(shape.joints(), lib.bodies.items[b].soles, c.get(app.dial.HEIGHT), sole)
     }
     let pose = if same { old[0].pose.clone() } else { rig.walk(TICK, 0.0, math.Vec3.ZERO) }
-    let (tops, bottoms) = (0u32, 0u32)
+    let (tops, bottoms, unders) = (0u32, 0u32, 0u32)
     for w in worn {
         let about = lib.garments.items[w].about
         if about.slot == app.body.TOP {
             tops |= about.bit
         } else if about.slot == app.body.BOTTOM {
             bottoms |= about.bit
+        } else if about.slot == app.body.UNDER {
+            unders |= about.bit
         }
     }
-    let draw = drawn_in(lib.bodies.items[b].at, lib.bodies.items[b].tris, lib.bodies.items[b].hidden, tops, bottoms)
-    let body_rest = rest_of_body(lib.bodies.items[b], shape, draw, tops, c.female())
+    let draw = drawn_in(lib.bodies.items[b].at, lib.bodies.items[b].tris, lib.bodies.items[b].hidden, tops, bottoms, unders)
+    let body_rest = rest_of_body(lib.bodies.items[b], shape, draw)
     let pieces: Vec<app.mesh.Piece> = []
-    pieces.push(app.mesh.Piece.new(mut g, body_rest, lib.bodies.items[b].tris, false, app.mesh.BODY, app.mesh.Mesh { mode: 0 }))
+    let maps = [lib.texture(mut g, app.library.SKIN[0])?.to_i32(), lib.texture(mut g, app.library.SKIN[1])?.to_i32(), lib.texture(mut g, app.library.SKIN[2])?.to_i32()]
+    pieces.push(app.mesh.Piece.new(mut g, body_rest, lib.bodies.items[b].fine.tris, false, app.mesh.BODY, app.mesh.Mesh { mode: 0, tex: maps[0], creases: maps[1], art: maps[2] }))
     let .Some(look) = dasp_play.look_of(skin_of(lib.bodies.items[b], shape, sole > 0.0), lib.bodies.items[b].skin_tris, binds(lib.bodies.items[b].skin_holds), room_for(c, lib, worn)) else {
         fail app.pack.Trouble { why: "the body could not be built" }
     }
@@ -564,7 +796,7 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
         let about = lib.garments.items[w].about.clone()
         let stuff = app.body.stuff_in(c, about)
         let n = lib.garments.items[w].at.len()
-        let part = Part { g: w, slot: about.slot, bit: about.bit, stuff, sim: about.moving, number: count, start: at, drift: [], worn: [] }
+        let part = Part { g: w, slot: about.slot, bit: about.bit, stuff, sim: about.moving, number: count, start: at, drift: [], worn: [], below: below(lib.garments.items[w], lib.bodies.items[b]) }
         if about.moving {
             let moved = if keep && !hand { old[0].drifted(lib, w, stuff) } else { [] }
             let taken = if keep { old[0].hand_over(w, stuff) } else { [] }
@@ -583,7 +815,7 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
             at += n * 8u64
             part.worn = worn_of(lib.garments.items[w], shape)
         }
-        let rest = rest_of(lib.garments.items[w], shape)
+        let rest = laid_on(move rest_of(lib.garments.items[w], shape), lib.garments.items[w], lib.bodies.items[b], part.below, shape)
         let mesh = app.mesh.Mesh { mode: if about.moving { 2 } else { 1 }, cut: app.body.cut_of(about.name) }
         if about.tex.len() > 0u64 {
             mesh.tex = lib.texture(mut g, about.tex)?.to_i32()
@@ -592,7 +824,8 @@ pub fn Hero.new(mut lib: app.library.Library, mut g: app.gpu.Gpu, c: app.charact
         let thin = about.slot == app.body.LEGS
         let seen = if lib.garments.items[w].has_seen { lib.garments.items[w].seen.clone() } else { lib.garments.items[w].tris.clone() }
         let piece = app.mesh.Piece.new(mut g, rest, seen, about.moving, if thin { app.mesh.NEVER } else { app.mesh.CLOTH }, mesh)
-        if !thin {
+        // What was modeled with all its edges stays as it is.
+        if !thin && mesh.cut != app.body.OWN {
             piece.refine(mut g, rest, lib.garments.items[w].seams, seen)
         }
         pieces.push(move piece)
@@ -682,7 +915,7 @@ pub fn Hero.paint(mut h: Hero, lib: app.library.Library, c: app.character.Charac
     h.c = c.clone()
     let tucked = c.tucked()
     let base_top = c.has(app.pick.TOP, "none")
-    let has_top = !base_top || c.has(app.pick.BASE_STYLE, "tank") || c.female() && c.has(app.pick.BASE_STYLE, "auto")
+    let has_top = !base_top || c.has(app.pick.BASE_STYLE, "tank")
     let over = !tucked && has_top && !base_top && !c.has(app.pick.TOP, "shirt")
     let waist: f32 = -9.0
     for p in h.parts {
@@ -696,7 +929,9 @@ pub fn Hero.paint(mut h: Hero, lib: app.library.Library, c: app.character.Charac
     h.pieces[0].mesh.mode = if clay { 3 } else { 0 }
     h.pieces[0].mesh.metal = if clay { 0.31 } else { 0.0 }
     h.pieces[0].mesh.tint = if clay { [0.48, 0.56, 0.63] } else { app.character.dyed(c.dye(app.dye.BASE)) }
-    h.pieces[0].mesh.flags = if c.female() { 1 } else { 0 }
+    // Below a top the chest and what is on it sort behind it.
+    let covered = if base_top || clay { 0 } else { 1 }
+    h.pieces[0].mesh.flags = covered
     h.pieces[0].mesh.behind = behind
     for i in 0u64..h.parts.len() {
         let slot = h.parts[i].slot
@@ -704,6 +939,7 @@ pub fn Hero.paint(mut h: Hero, lib: app.library.Library, c: app.character.Charac
         m.tint = match slot {
             app.body.TOP => app.character.dyed(c.dye(if base_top { app.dye.BASE } else { app.dye.TOP }))
             app.body.BOTTOM => app.character.dyed(c.dye(app.dye.BOTTOM))
+            app.body.UNDER => app.character.dyed(c.dye(app.dye.BASE))
             app.body.SHOES => app.character.dyed(c.dye(app.dye.SHOES))
             _ => [0.018, 0.016, 0.022]
         }
@@ -711,12 +947,15 @@ pub fn Hero.paint(mut h: Hero, lib: app.library.Library, c: app.character.Charac
         m.stuff = h.parts[i].stuff.to_i32()
         m.art = if slot == app.body.TOP && c.can_print() { place_in(["plain", "stripes", "band", "sun", "check", "dots"], c.pick(app.pick.PRINT)) } else { 0 }
         m.tuck = if slot == app.body.TOP && tucked { waist } else if slot == app.body.LEGS { -0.05 } else { -9.0 }
-        m.pull = if slot != app.body.BOTTOM || !has_top { 0.0 } else if over { 0.006 } else { -0.006 }
+        // What was modeled with an inside would turn inside out.
+        m.pull = if slot != app.body.BOTTOM || !has_top || c.own_colors(app.pick.BOTTOM) { 0.0 } else if over { 0.006 } else { -0.006 }
         m.behind = match slot {
             app.body.BOTTOM => if over { 0.045 } else { -0.030 }
             app.body.LEGS => std.f32.max(behind - 0.003, 0.0)
+            app.body.UNDER => behind
             _ => 0.0
         }
+        m.flags = if slot == app.body.UNDER { covered } else { 0 }
         m.sheer = if slot != app.body.LEGS { 0.0 } else if c.has(app.pick.LEGS, "sheer") { 0.52 } else { 0.90 }
         h.pieces[i + 1u64].mesh = m
     }
@@ -740,25 +979,23 @@ pub fn Hero.sculpt(mut h: Hero, lib: app.library.Library, mut g: app.gpu.Gpu, c:
         h.rig.walker.reshape(shape.joints(), lib.bodies.items[b].soles, c.get(app.dial.HEIGHT), h.sole)
     }
     if bent {
-        let (tops, _) = bits_of(h.parts)
-        h.body_rest = rest_of_body(lib.bodies.items[b], shape, h.draw, tops, h.c.female())
+        h.body_rest = rest_of_body(lib.bodies.items[b], shape, h.draw)
         h.pieces[0].resculpt(mut g, h.body_rest, app.body.Seams.none())
         for i in 0u64..h.parts.len() {
             let k = h.parts[i].g
-            h.pieces[i + 1u64].resculpt(mut g, rest_of(lib.garments.items[k], shape), lib.garments.items[k].seams)
+            h.pieces[i + 1u64].resculpt(mut g, laid_on(move rest_of(lib.garments.items[k], shape), lib.garments.items[k], lib.bodies.items[b], h.parts[i].below, shape), lib.garments.items[k].seams)
             if h.parts[i].sim {
                 h.parts[i].worn = worn_of(lib.garments.items[k], shape)
                 let n = lib.garments.items[k].at.len()
                 if h.parts[i].drift.is_empty() {
                     h.parts[i].drift = Vec.filled(n, math.Vec3.ZERO)
                 }
-                let was = h.shape.clone()
+                let was = sewn_of(lib.garments.items[k], h.shape)
+                let now = sewn_of(lib.garments.items[k], shape)
                 std.tasks.par_for_chunks_mut(mut h.parts[i].drift.view_of_mut(), 512u64) { c, mut part =>
                     for j in 0u64..part.len {
                         let x = c * 512u64 + j
-                        let v = lib.garments.items[k].at[x]
-                        let o = lib.garments.items[k].holds[x]
-                        part[j] = part[j].add(shape.follow(v, o).sub(was.follow(v, o)))
+                        part[j] = part[j].add(now[x].sub(was[x]))
                     }
                 }
             }
@@ -806,19 +1043,73 @@ priv fn untucked(g: app.body.Garment, tris: Vec<u32>, tuck: f32) -> Vec<u32> {
     }
     out
 }
-/// Leaves out the skin that nobody can see: in shoes, in sleeves, around the hips, and below a collar or a
-/// fitted top. All the rest stays below the clothes, for a look under a hem or through a tear.
+/// How far down a top reaches, for each of 32 directions around the body.
+priv fn hem_of(at: Vec<math.Vec3>, arm: Vec<f32>) -> Vec<f32> {
+    let low: Vec<f32> = Vec.filled(32u64, std.f32.MAX)
+    for i in 0u64..at.len() {
+        if arm[i] < 0.3 {
+            let k = toward(at[i])
+            low[k] = std.f32.min(low[k], at[i].y)
+        }
+    }
+    low
+}
+priv fn toward(p: math.Vec3) -> u64 { ((std.f32.atan2(p.x, 0.02 - p.z) / (2.0 * std.f32.PI) + 0.5) * 32.0).to_u64() % 32u64 }
+/// Those of the triangles that are not well above the hem. Buckles and chains under a thin top would stick through it.
+priv fn below_hem(at: Vec<math.Vec3>, tris: Vec<u32>, low: Vec<f32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(tris.len())
+    for t in 0u64..(tris.len() / 3u64) {
+        let keep = false
+        for k in 0u64..3u64 {
+            let p = at[tris[t * 3u64 + k].to_u64()]
+            let way = toward(p)
+            // The hem swings, and may be higher a little to the side.
+            let hem = std.f32.max(low[way], std.f32.max(low[(way + 1u64) % 32u64], low[(way + 31u64) % 32u64]))
+            keep = keep || p.y < hem + 0.035
+        }
+        if keep {
+            for k in 0u64..3u64 {
+                out.push(tris[t * 3u64 + k])
+            }
+        }
+    }
+    out
+}
+test "what a top covers of a skirt is left out" {
+    let ring: Vec<math.Vec3> = Vec.new()
+    for i in 0u64..64u64 {
+        let a = i.to_f32() * 0.0981748
+        ring.push(math.Vec3.new(0.2 * std.f32.sin(a), 0.1, 0.02 - 0.2 * std.f32.cos(a)))
+    }
+    let low = hem_of(ring, Vec.filled(64u64, 0.0))
+    let at = [math.Vec3.new(0.0, 0.2, -0.1), math.Vec3.new(0.01, 0.2, -0.1), math.Vec3.new(0.0, 0.19, -0.1), math.Vec3.new(0.0, 0.05, -0.1)].to_vec()
+    assert below_hem(at, [0u32, 1u32, 2u32, 0u32, 1u32, 3u32].to_vec(), low) == [0u32, 1u32, 3u32]
+    // Without a top in front, everything is kept.
+    assert below_hem(at, [0u32, 1u32, 2u32].to_vec(), hem_of(ring, Vec.filled(64u64, 1.0))).len() == 3u64
+}
+/// The whole body stays below underwear, and near every opening of the clothes: a look under a hem or into a collar
+/// finds skin. Only what clothes cover all around is left out. There it could only stick through when they move.
 priv fn Hero.cover(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library) needs { app.gpu.Card, std.Unsafe } {
     let (tops, bottoms) = bits_of(h.parts)
-    let bits = 0u32
+    let (bits, swinging) = (0u32, 0u32)
+    let hem = std.f32.MAX
     for p in h.parts {
-        bits |= p.bit
+        if p.slot != app.body.UNDER {
+            bits |= p.bit
+        }
+        // Tops that hang on the body itself know exactly where they are closed. The others swing.
+        if p.slot == app.body.TOP && p.sim {
+            swinging |= p.bit
+            for v in lib.garments.items[p.g].at {
+                hem = std.f32.min(hem, v.y)
+            }
+        }
     }
-    // Keep skin behind moving hems. The packed underwear is a separate set of triangles.
-    let original_top = h.c.has(app.pick.BASE_STYLE, "original") && tops == 0u32
-    let original_bottom = bottoms == 0u32 && !h.c.has(app.pick.BASE_STYLE, "clay") && (h.c.has(app.pick.BASE_BOTTOM, "original") || !h.c.female() && h.c.has(app.pick.BASE_BOTTOM, "auto"))
     let open_legs = h.c.can_rip() && !h.c.has(app.pick.BOTTOM, "none")
-    let loose = if h.c.has(app.pick.TOP, "shirt") || h.c.tucked() { 0u32 } else { tops }
+    let loose = if h.c.has(app.pick.TOP, "shirt") || h.c.tucked() { 0u32 } else { swinging }
+    // The packed underwear is a separate set of triangles.
+    let original_top = h.c.has(app.pick.BASE_STYLE, "original") && tops == 0u32
+    let original_bottom = bottoms == 0u32 && !h.c.has(app.pick.BASE_STYLE, "clay") && h.c.has(app.pick.BASE_BOTTOM, "original")
     let b = h.body
     let keep: Vec<u32> = Vec.with_capacity(lib.bodies.items[b].tris.len())
     for t in 0u64..(lib.bodies.items[b].tris.len() / 3u64) {
@@ -833,12 +1124,13 @@ priv fn Hero.cover(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library) ne
         for k in 0u64..3u64 {
             let i = lib.bodies.items[b].tris[t * 3u64 + k].to_u64()
             let y = lib.bodies.items[b].at[i].y
-            let open = (if lib.bodies.items[b].arm[i] < 0.5 && y < 0.44 { loose } else { 0u32 }) | (if y < -0.24 || open_legs && y < -0.12 { bottoms } else { 0u32 })
+            // A moving top brushes against the body. Skin higher up would show through it, and can't be seen from below.
+            let open = (if lib.bodies.items[b].arm[i] < 0.5 && y < hem + 0.09 { loose } else { 0u32 }) | (if y < -0.24 || open_legs && y < -0.12 { bottoms } else { 0u32 })
             all &= lib.bodies.items[b].hidden[i] & bits & ~open
         }
         if all == 0u32 {
-            for k in 0u64..3u64 {
-                keep.push(lib.bodies.items[b].tris[t * 3u64 + k])
+            for k in (lib.bodies.items[b].fine.first[t] * 3u32)..(lib.bodies.items[b].fine.first[t + 1u64] * 3u32) {
+                keep.push(lib.bodies.items[b].fine.tris[k.to_u64()])
             }
         }
     }
@@ -849,6 +1141,19 @@ priv fn Hero.cover(mut h: Hero, mut g: app.gpu.Gpu, lib: app.library.Library) ne
             let k = h.parts[i].g
             let all = if lib.garments.items[k].has_seen { lib.garments.items[k].seen.clone() } else { lib.garments.items[k].tris.clone() }
             h.pieces[i + 1u64].set_index(mut g, untucked(lib.garments.items[k], all, tuck), lib.garments.items[k].seams)
+        }
+        if h.parts[i].slot == app.body.BOTTOM && !h.parts[i].sim && h.c.own_colors(app.pick.BOTTOM) {
+            let k = h.parts[i].g
+            let all = if lib.garments.items[k].has_seen { lib.garments.items[k].seen.clone() } else { lib.garments.items[k].tris.clone() }
+            if !h.c.tucked() && !h.c.own_colors(app.pick.TOP) {
+                for p in h.parts {
+                    if p.slot == app.body.TOP {
+                        let arm = lib.garments.items[p.g].holds.map { x => app.body.on_arm(x) }
+                        all = below_hem(lib.garments.items[k].at, all, hem_of(lib.garments.items[p.g].at, arm))
+                    }
+                }
+            }
+            h.pieces[i + 1u64].set_index(mut g, all, lib.garments.items[k].seams)
         }
     }
 }

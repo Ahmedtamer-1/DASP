@@ -2,11 +2,14 @@
 namespace app.creator
 
 @derive(Copy, Eq)
-pub enum Tab { People, Body, Face, Skin, Hair, Makeup, Top, Bottom, Shoes }
-priv const TABS: [Tab; 9] = [Tab.People, Tab.Body, Tab.Face, Tab.Skin, Tab.Hair, Tab.Makeup, Tab.Top, Tab.Bottom, Tab.Shoes]
-priv const ICONS: [str; 9] = ["people", "body", "face", "skin", "hair", "makeup", "top", "bottom", "shoes"]
-priv const NAMES: [str; 9] = ["Characters", "Body", "Face", "Skin", "Hair", "Makeup", "Top", "Bottom", "Legs and shoes"]
-priv const VIEWS: [str; 9] = ["full", "full", "face", "face", "face", "face", "upper", "legs", "feet"]
+pub enum Tab { People, Body, Face, Skin, Hair, Makeup, Under, Top, Bottom, Shoes, Silver }
+/// Whether the outer clothes can be chosen. They are all still there. While this is off, everyone wears the base layer alone.
+pub const WARDROBE: bool = true
+/// The last four are the wardrobe.
+priv const TABS: [Tab; 11] = [Tab.People, Tab.Body, Tab.Face, Tab.Skin, Tab.Hair, Tab.Makeup, Tab.Under, Tab.Top, Tab.Bottom, Tab.Shoes, Tab.Silver]
+priv const ICONS: [str; 11] = ["people", "body", "face", "skin", "hair", "makeup", "top", "top", "bottom", "shoes", "silver"]
+priv const NAMES: [str; 11] = ["Characters", "Body", "Face", "Skin", "Hair", "Makeup", "Underwear", "Top", "Bottom", "Legs and shoes", "Jewelry"]
+priv const VIEWS: [str; 11] = ["full", "full", "face", "face", "face", "face", "full", "upper", "legs", "feet", "upper"]
 priv fn place_of(t: Tab) -> u64 {
     match t {
         .People => 0u64
@@ -15,9 +18,11 @@ priv fn place_of(t: Tab) -> u64 {
         .Skin => 3u64
         .Hair => 4u64
         .Makeup => 5u64
-        .Top => 6u64
-        .Bottom => 7u64
-        .Shoes => 8u64
+        .Under => 6u64
+        .Top => 7u64
+        .Bottom => 8u64
+        .Shoes => 9u64
+        .Silver => 10u64
     }
 }
 pub const PACES: [f32; 4] = [0.0, 1.45, 3.8, 6.8]
@@ -129,6 +134,12 @@ priv fn Page.title(mut p: Page, mut ui: app.ui.Ui, s: str) {
 @derive(Copy)
 priv struct Picked { chosen: Option<u64> = .None, gone: Option<u64> = .None }
 
+/// Takes off what cannot be chosen now. Saved characters keep it in their files.
+pub fn dress_down(mut c: app.character.Character) {
+    if !WARDROBE {
+        c.undress()
+    }
+}
 pub fn Creator.new(move c: app.character.Character, move presets: Vec<app.character.Character>, seed: u32) -> Creator {
     let frame = framing("full")
     Creator { c: move c, presets: move presets, height: frame[0], dist: frame[1] * 1.5, goal: frame, luck: seed | 1u32 }
@@ -146,6 +157,7 @@ priv fn Creator.remember(mut me: Creator, move old: app.character.Character) {
 }
 /// Takes over a changed character, and remembers the old one.
 pub fn Creator.change(mut me: Creator, move to: app.character.Character) {
+    dress_down(mut to)
     if to != me.c {
         let old = std.mem.replace(mut me.c, move to)
         me.remember(move old)
@@ -211,10 +223,10 @@ priv fn Creator.any_dye(mut me: Creator, mut c: app.character.Character, dye: u6
 /// A new person, or only new clothes or a new face, depending on what is being looked at.
 priv fn Creator.shuffle(mut me: Creator) {
     let c = me.c.clone()
-    let clothes = me.tab == .Top || me.tab == .Bottom || me.tab == .Shoes || me.tab == .People
+    let clothes = me.tab == .Top || me.tab == .Bottom || me.tab == .Shoes || me.tab == .Silver || me.tab == .People
     let face = me.tab == .Face || me.tab == .Skin || me.tab == .Hair || me.tab == .Makeup || me.tab == .People
-    if clothes {
-        for p in [app.pick.TOP, app.pick.BOTTOM, app.pick.SHOES, app.pick.PRINT, app.pick.TUCK, app.pick.LEGS, app.pick.RIPS] {
+    if clothes && WARDROBE {
+        for p in [app.pick.TOP, app.pick.BOTTOM, app.pick.SHOES, app.pick.PRINT, app.pick.TUCK, app.pick.LEGS, app.pick.RIPS, app.pick.NECK, app.pick.RING, app.pick.EYES] {
             me.one(mut c, p)
         }
         let usual: [str; 3] = ["tee", "jeans", "sneakers"]
@@ -342,9 +354,11 @@ pub fn Creator.show(mut me: Creator, mut ui: app.ui.Ui, mut store: app.store.Sto
         return asks
     }
     // The rail with what there is to change.
-    let rail = app.ui.rect(m, (ui.h - 9.0 * 50.0 - 14.0) * 0.5, 58.0, 9.0 * 50.0 + 14.0)
+    let shown = if WARDROBE { 11u64 } else { 7u64 }
+    let long = shown.to_f32() * 50.0 + 14.0
+    let rail = app.ui.rect(m, (ui.h - long) * 0.5, 58.0, long)
     ui.glass(rail, 20.0)
-    for k in 0u64..9u64 {
+    for k in 0u64..shown {
         let r = app.ui.rect(rail.x + 7.0, rail.y + 7.0 + k.to_f32() * 50.0 + 2.0, 44.0, 46.0)
         if ui.icon_key(NAMES[k], r, ICONS[k], me.tab == TABS[k], true) {
             me.go(TABS[k])
@@ -508,20 +522,23 @@ priv fn Creator.page(mut me: Creator, mut ui: app.ui.Ui, mut p: Page, mut store:
         .People => me.people(mut ui, mut p, mut store)
         .Body => {
             me.words(mut ui, mut p, "Body", app.pick.BODY)
-            p.title(mut ui, "Build")
-            me.dials(mut ui, mut p, [app.dial.HEIGHT, app.dial.WEIGHT, app.dial.MUSCLE])
+            me.words(mut ui, mut p, "Build", app.pick.BUILD)
+            me.dials(mut ui, mut p, [app.dial.HEIGHT, app.dial.WEIGHT, app.dial.MUSCLE, app.dial.CUT])
             p.title(mut ui, "Shape")
-            me.dials(mut ui, mut p, [app.dial.SHOULDERS, app.dial.CHEST, app.dial.WAIST, app.dial.HIPS, app.dial.ARMS, app.dial.LEGS, app.dial.NECK, app.dial.BACK, app.dial.FOREARM, app.dial.CALF])
-            me.words(mut ui, mut p, "Base layer", app.pick.BASE_STYLE)
-            if !me.c.has(app.pick.BASE_STYLE, "clay") {
-                me.words(mut ui, mut p, "Underwear", app.pick.BASE_BOTTOM)
-                me.dye(mut ui, mut p, "Fabric color", app.dye.BASE)
+            me.dials(mut ui, mut p, [app.dial.SHOULDERS, app.dial.CHEST, app.dial.WAIST, app.dial.ARMS, app.dial.LEGS, app.dial.NECK, app.dial.BACK, app.dial.FOREARM, app.dial.CALF])
+            me.words(mut ui, mut p, "Glutes", app.pick.SEAT)
+            me.dials(mut ui, mut p, [app.dial.SEAT_SIZE, app.dial.SEAT_OUT, app.dial.SEAT_WIDE, app.dial.SEAT_LIFT, app.dial.SEAT_ROUND, app.dial.SEAT_FIRM, app.dial.SEAT_UPPER, app.dial.SEAT_LOWER, app.dial.SEAT_GAP])
+            p.title(mut ui, "Hips")
+            me.dials(mut ui, mut p, [app.dial.HIPS, app.dial.HIP_DEPTH, app.dial.HIP_DIPS])
+            if me.c.female() {
+                me.words(mut ui, mut p, "Bust", app.pick.BUST)
+                me.dials(mut ui, mut p, [app.dial.BUST_SIZE, app.dial.BUST_OUT, app.dial.BUST_WIDE, app.dial.BUST_LIFT, app.dial.BUST_APART, app.dial.BUST_FIRM, app.dial.BUST_UPPER, app.dial.BUST_LOWER])
             }
-            me.undress(mut ui, mut p)
             if ui.key("reset", app.ui.rect(p.x, p.y, p.w, 40.0), "Back to usual", false) {
                 let c = me.c.clone()
                 for d in app.dial.HEIGHT..=app.dial.NECK { c.set(d, app.dial.RANGES[d][2]) }
-                for d in app.dial.BACK..=app.dial.CALF { c.set(d, app.dial.RANGES[d][2]) }
+                for d in app.dial.BACK..=app.dial.CUT { c.set(d, app.dial.RANGES[d][2]) }
+                for k in [app.pick.SEAT, app.pick.BUST, app.pick.BUILD] { c.choose(k, "natural") }
                 me.change(move c)
             }
             p.y += 52.0
@@ -592,9 +609,16 @@ priv fn Creator.page(mut me: Creator, mut ui: app.ui.Ui, mut p: Page, mut store:
             p.title(mut ui, "Cheeks")
             me.dials(mut ui, mut p, [app.dial.BLUSH])
         }
+        .Under => {
+            me.words(mut ui, mut p, if me.c.female() { "Top" } else { "Base layer" }, app.pick.BASE_STYLE)
+            if !me.c.has(app.pick.BASE_STYLE, "clay") {
+                me.words(mut ui, mut p, "Bottom", app.pick.BASE_BOTTOM)
+                me.dye(mut ui, mut p, "Fabric color", app.dye.BASE)
+            }
+        }
         .Top => {
             me.cards(mut ui, mut p, "", app.pick.TOP, thumbs)
-            if !me.c.has(app.pick.TOP, "none") {
+            if !me.c.has(app.pick.TOP, "none") && !me.c.own_colors(app.pick.TOP) {
                 me.dye(mut ui, mut p, "Color", app.dye.TOP)
                 if me.c.can_print() {
                     me.words(mut ui, mut p, "Print", app.pick.PRINT)
@@ -611,7 +635,7 @@ priv fn Creator.page(mut me: Creator, mut ui: app.ui.Ui, mut p: Page, mut store:
         }
         .Bottom => {
             me.cards(mut ui, mut p, "", app.pick.BOTTOM, thumbs)
-            if !me.c.has(app.pick.BOTTOM, "none") {
+            if !me.c.has(app.pick.BOTTOM, "none") && !me.c.own_colors(app.pick.BOTTOM) {
                 me.dye(mut ui, mut p, "Color", app.dye.BOTTOM)
                 if me.c.can_rip() {
                     me.words(mut ui, mut p, "Wear", app.pick.RIPS)
@@ -622,7 +646,7 @@ priv fn Creator.page(mut me: Creator, mut ui: app.ui.Ui, mut p: Page, mut store:
         }
         .Shoes => {
             me.cards(mut ui, mut p, "Shoes", app.pick.SHOES, thumbs)
-            if !me.c.has(app.pick.SHOES, "bare") {
+            if !me.c.has(app.pick.SHOES, "bare") && !me.c.own_colors(app.pick.SHOES) {
                 me.dye(mut ui, mut p, "Color", app.dye.SHOES)
                 if me.c.has(app.pick.SHOES, "sneakers") {
                     me.dye(mut ui, mut p, "Stripe", app.dye.ACCENT)
@@ -634,6 +658,11 @@ priv fn Creator.page(mut me: Creator, mut ui: app.ui.Ui, mut p: Page, mut store:
                 p.y += 26.0
             }
             me.undress(mut ui, mut p)
+        }
+        .Silver => {
+            me.words(mut ui, mut p, "Eyes", app.pick.EYES)
+            me.words(mut ui, mut p, "Neck", app.pick.NECK)
+            me.words(mut ui, mut p, "Rings", app.pick.RING)
         }
     }
 }
@@ -739,6 +768,10 @@ priv fn Creator.words(mut me: Creator, mut ui: app.ui.Ui, mut p: Page, title: st
     let x = p.x
     let now = me.c.pick(pick).to_owned()
     for o in app.character.options(pick) {
+        // The base layer is all there is to wear, so it stays on.
+        if !WARDROBE && o.key == "none" && (pick == app.pick.BASE_STYLE && me.c.female() || pick == app.pick.BASE_BOTTOM) {
+            continue
+        }
         let w = ui.width(o.title, 12.5, .Medium) + 28.0
         if x + w > p.x + p.w {
             x = p.x
@@ -746,7 +779,11 @@ priv fn Creator.words(mut me: Creator, mut ui: app.ui.Ui, mut p: Page, title: st
         }
         if ui.key("${app.pick.KEYS[pick]}${o.key}", app.ui.rect(x, p.y, w, 34.0), o.title, now == o.key) {
             let c = me.c.clone()
-            c.choose(pick, o.key)
+            if pick == app.pick.SEAT || pick == app.pick.BUST || pick == app.pick.BUILD {
+                c.take_form(pick, o.key)
+            } else {
+                c.choose(pick, o.key)
+            }
             me.change(move c)
         }
         x += w + 7.0
@@ -949,7 +986,9 @@ test "a surprise is a whole new person who is dressed" {
     let first = me.c.clone()
     me.shuffle()
     assert me.c != first
-    assert !me.c.has(app.pick.TOP, "none") && !me.c.has(app.pick.BOTTOM, "none") && !me.c.has(app.pick.SHOES, "bare")
+    for (p, none) in [(app.pick.TOP, "none"), (app.pick.BOTTOM, "none"), (app.pick.SHOES, "bare")] {
+        assert me.c.has(p, none) != WARDROBE
+    }
     assert me.c.get(app.dial.HEIGHT) >= 0.95 && me.c.get(app.dial.HEIGHT) <= 1.05
     me.undo()
     assert me.c == first

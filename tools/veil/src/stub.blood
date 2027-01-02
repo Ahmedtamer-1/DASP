@@ -1,0 +1,31 @@
+/// The few types Bloodshot's modeling files need from the rest of it. MIT, see its LICENSE.
+namespace bloodshot
+
+@derive(Copy)
+pub struct UV3D { pub u: f32, pub v: f32 }
+@derive(Copy)
+pub struct Point2 { pub x: f32, pub y: f32 }
+pub struct Mesh3D {
+    pub positions: Vec<V3> = []
+    pub normals: Vec<V3> = []
+    pub uvs: Vec<UV3D> = []
+    pub indices: Vec<u32> = []
+}
+pub fn Mesh3D.vertex(mut m: Mesh3D, p: V3, n: V3, u: f32, v: f32) {
+    m.positions.push(p)
+    m.normals.push(n)
+    m.uvs.push(UV3D { u, v })
+}
+pub fn Mesh3D.triangle(mut m: Mesh3D, a: u64, b: u64, c: u64) {
+    m.indices.push(a.to_u32())
+    m.indices.push(b.to_u32())
+    m.indices.push(c.to_u32())
+}
+@derive(Eq, Show)
+pub struct Error { pub kind: ErrorKind, pub detail: str }
+@derive(Copy, Eq, Show)
+pub enum ErrorKind { Timeline, Verify, Audio, Encode, Host, Io, Cli, InvalidInput, SolverDiverged, Cache, BudgetExceeded }
+pub fn err(kind: ErrorKind, detail: str) -> Error { Error { kind, detail: detail.clone() } }
+pub fn is_finite_v3(v: V3) -> bool { std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z) }
+@inline pub fn V3.reflect(i: V3, n: V3) -> V3 { i.sub(n.mul(2.0 * i.dot(n))) }
+@inline pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }

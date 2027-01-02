@@ -91,6 +91,7 @@ pub fn Pack.has(p: Pack, key: str) -> bool {
     let .Some(v) = p.head.get_view(key) else { return false }
     v.is_array()
 }
+pub fn Pack.has_points(p: Pack, key: str) -> bool { p.head.get_view(key) is .Some(_) }
 /// Numbers packed between a lowest and a highest one in each column.
 pub fn Pack.floats(p: Pack, v: std.json.Value) -> Vec<f32> {
     let lo = numbers(v, "lo")

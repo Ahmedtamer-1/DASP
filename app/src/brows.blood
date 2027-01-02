@@ -61,7 +61,7 @@ pub fn Cut.of(c: app.character.Character) -> Cut {
     k.h0 *= thick
     k.hp *= thick
     k.h1 *= thick
-    k.hairs = (k.hairs.to_f32() * thick * (0.75 + 0.25 * full)).to_u64()
+    k.hairs = (k.hairs.to_f32() * 1.7 * thick * (0.75 + 0.25 * full)).to_u64()
     k.x1 += 0.0055 * c.get(app.dial.BROW_LONG)
     let arch = c.get(app.dial.BROW_ARCH)
     k.yp += 0.0030 * arch
@@ -105,7 +105,7 @@ pub fn color(c: app.character.Character) -> [f32; 3] {
     let h = app.character.dyed(c.dye(app.dye.HAIR))
     let bright = h[0] * 0.2126 + h[1] * 0.7152 + h[2] * 0.0722
     let k = mix(1.0, 0.55, app.shape.smooth(0.03, 0.25, bright))
-    [h[0] * k + 0.004, h[1] * k + 0.003, h[2] * k + 0.0025]
+    [h[0] * k + 0.012, h[1] * k + 0.008, h[2] * k + 0.006]
 }
 
 /// Which way a hair grows, as an angle from the brow's own direction towards the top. At the inner end hairs stand up,

@@ -6,6 +6,10 @@ pub const TOP: u64 = 0u64
 pub const BOTTOM: u64 = 1u64
 pub const LEGS: u64 = 2u64
 pub const SHOES: u64 = 3u64
+/// Underwear. It is cut from the body by tools/bake_underwear.py, and no clothes hang on it.
+pub const UNDER: u64 = 4u64
+/// Jewelry, and what is worn over the eyes. It covers no skin, so its bit says nothing.
+pub const SILVER: u64 = 5u64
 pub const NONE: u32 = 0xffff_ffffu32
 
 /// What a body knows of a garment made for it.
@@ -43,7 +47,7 @@ pub struct Hair {
     at: Vec<math.Vec3>
     bury: Vec<f32>
 }
-pub struct Eye { at: math.Vec3, iris: f32 }
+pub struct Eye { at: math.Vec3, iris: f32, look: math.Vec3 }
 pub struct Body {
     at: Vec<math.Vec3>
     arm: Vec<f32>
@@ -69,6 +73,13 @@ pub struct Body {
     /// The skin where brows can grow.
     front: Front
     garments: Vec<About>
+    /// The triangles as they are drawn, where the skin is cut along the seams of its picture: what lies on a seam is there
+    /// twice, and the second ones follow after all points. `twin` is which point each of those is.
+    cut: Vec<u32>
+    twin: Vec<u32>
+    /// Where each point, and each twin, lies on the picture. All ones: nowhere.
+    map: Vec<u32>
+    fine: app.fine.Fine
 }
 
 /// Small steps of chance, the same every time.
@@ -81,8 +92,6 @@ pub fn Dice.roll(mut d: Dice) -> f32 {
 }
 
 pub fn kind(color: u32) -> u32 { color >> 24u32 }
-/// The same color, as part of the plain layer everyone keeps on.
-pub fn as_layer(color: u32) -> u32 { color & 0xff_ffffu32 | 4u32 << 24u32 }
 pub fn part(v: u32, i: u32) -> u32 { (v >> (8u32 * i)) & 255u32 }
 priv fn ramp(a: f32, b: f32, x: f32) -> f32 { std.f32.clamp((x - a) / (b - a), 0.0, 1.0) }
 pub fn points_of(v: Vec<f32>, wide: u64) -> Vec<math.Vec3> {
@@ -179,6 +188,8 @@ pub fn Body.read(assets: str, sex: str) -> Body needs { std.sys.Fs } fails { app
     let p = app.pack.Pack.open(assets, "body_$sex")?
     let r = app.pack.Pack.open(assets, "rig_$sex")?
     let f = app.pack.Pack.open(assets, "face_$sex")?
+    let m = app.pack.Pack.open(assets, "skin_$sex")?
+    let uv = m.list("uv")
     let at = p.points("at")
     let skin = p.points("skin")
     let normal: Vec<math.Vec3> = []
@@ -191,7 +202,8 @@ pub fn Body.read(assets: str, sex: str) -> Body needs { std.sys.Fs } fails { app
         for i in 0u64..2u64 {
             if list.at_view(i) is .Some(e) {
                 let a = app.pack.numbers(e, "at")
-                eyes.push(Eye { at: math.Vec3.new(a[0], a[1], a[2]), iris: app.pack.number(e, "iris") })
+                let l = app.pack.numbers(e, "look")
+                eyes.push(Eye { at: math.Vec3.new(a[0], a[1], a[2]), iris: app.pack.number(e, "iris"), look: math.Vec3.new(l[0], l[1], l[2]).normalize_or_zero() })
             }
         }
     }
@@ -223,6 +235,13 @@ pub fn Body.read(assets: str, sex: str) -> Body needs { std.sys.Fs } fails { app
         face: hair_of(f)
         front: Front { eyes: 0.0, z: [] }
         garments: garments_of(p)
+        cut: m.whole("tris")
+        twin: m.whole("of")
+        map: Vec.from_fn(uv.len() / 2u64) { i => uv[i * 2u64].to_u32() | (uv[i * 2u64 + 1u64].to_u32() << 16u32) }
+        fine: app.fine.Fine.none()
+    }
+    if b.cut.len() != b.tris.len() || b.map.len() != b.at.len() + b.twin.len() {
+        fail app.pack.Trouble { why: "the skin $sex does not fit its body" }
     }
     if b.eyes.len() != 2u64 || b.clips.len() != 3u64 || b.holds.len() != b.at.len() {
         fail app.pack.Trouble { why: "the body $sex is incomplete" }
@@ -242,22 +261,28 @@ pub fn Body.read(assets: str, sex: str) -> Body needs { std.sys.Fs } fails { app
     let woman = sex == "f"
     b.stiffen_skull()
     b.clean_nape()
+    b.round_eyes()
     b.color_teeth(if woman { 0.0 } else { 0.0015 })
     b.front = front_of(b)
     let lids = b.grow_lashes(woman)
     if woman {
         b.plain_layer()
+        b.calm_chest()
     }
     let moods = app.face.Moods.new(b, lids)
     let keep: Vec<u32> = Vec.with_capacity(b.tris.len())
+    let cut: Vec<u32> = Vec.with_capacity(b.tris.len())
     for t in 0u64..(b.tris.len() / 3u64) {
         if !moods.apart[t] {
             for k in 0u64..3u64 {
                 keep.push(b.tris[t * 3u64 + k])
+                cut.push(b.cut[t * 3u64 + k])
             }
         }
     }
     b.tris = keep
+    b.cut = cut
+    b.fine = app.fine.Fine.new(b, moods.movers(0.0003))
     b.moods = moods
     b
 }
@@ -296,13 +321,15 @@ priv fn garments_of(p: app.pack.Pack) -> Vec<About> {
             "bottom" => BOTTOM
             "legs" => LEGS
             "shoes" => SHOES
+            "under" => UNDER
+            "neck" | "ring" | "eyes" => SILVER
             _ => continue
         }
         let moving = slot == BOTTOM || slot == TOP && name != "tank"
         if g.get_view("moving") is .Some(m) {
             moving = m.as_bool() ?? moving
         }
-        out.push(About { name, slot, bit: 1u32 << app.pack.number(g, "bit").to_u32(), moving, tex: app.pack.text(g, "tex") ?? "" })
+        out.push(About { name, slot, bit: if slot == SILVER { 0u32 } else { 1u32 << app.pack.number(g, "bit").to_u32() }, moving, tex: app.pack.text(g, "tex") ?? "" })
     }
     out
 }
@@ -374,6 +401,46 @@ priv fn Body.clean_nape(mut b: Body) {
             let m = b.marks[i]
             let scalp = std.num.max(part(m, 2u32), (dark * 255.0).to_u32())
             b.marks[i] = (m & 0xff00_ffffu32) | (scalp << 16u32)
+        }
+    }
+}
+/// The body comes with an iris that is a hollow dish behind a hole in the eyeball. It is brought out onto the ball, and
+/// bulges a little the way a cornea does, which is what catches the light.
+priv fn Body.round_eyes(mut b: Body) {
+    for e in b.eyes.clone() {
+        // The ball goes through the points around the dish; its middle lies behind the eye, along its look.
+        let n: f32 = 0.0
+        let sum = [0.0f32, 0.0, 0.0, 0.0]
+        for i in 0u64..b.at.len() {
+            let q = b.at[i].sub(e.at)
+            if kind(b.color[i]) == 2u32 && q.length() > 0.0100 && q.length() < 0.030 {
+                let x = q.dot(e.look) * 100.0
+                let y = q.length_sq() * 10000.0
+                n += 1.0
+                sum = [sum[0] + x, sum[1] + y, sum[2] + x * x, sum[3] + x * y]
+            }
+        }
+        if n < 20.0 {
+            continue
+        }
+        let slope = (n * sum[3] - sum[0] * sum[1]) / (n * sum[2] - sum[0] * sum[0])
+        let back = -0.5 * slope * 0.01
+        let round = std.f32.sqrt((sum[1] - slope * sum[0]) / n * 0.0001 + back * back)
+        let middle = e.at.sub(e.look.scale(back))
+        for i in 0u64..b.at.len() {
+            let q = b.at[i].sub(e.at)
+            if kind(b.color[i]) != 2u32 || q.length() > 0.0100 {
+                continue
+            }
+            let side = math.Vec2.new(q.x, q.y).length()
+            let out = b.at[i].sub(middle)
+            // Straight forward, so that what is drawn on it stays where it is.
+            let front = middle.z - std.f32.sqrt(std.f32.max(round * round - out.x * out.x - out.y * out.y, 0.0))
+            if b.at[i].z > front + 0.0002 {
+                b.at[i].z = front - 0.00008 * (1.0 - app.shape.smooth(0.0060, 0.0074, side))
+            }
+            let bulge = 0.42 * (1.0 - app.shape.smooth(0.0046, 0.0066, side)) / 0.006
+            b.normal[i] = b.at[i].sub(middle).normalize_or_zero().add(math.Vec3.new(q.x * bulge, q.y * bulge, 0.0)).normalize_or_zero()
         }
     }
 }
@@ -555,24 +622,33 @@ priv fn Body.grow_lashes(mut b: Body, woman: bool) -> Lids {
                     rim[i] = was[i - 1u64].add(was[i].scale(2.0)).add(was[i + 1u64]).scale(0.25)
                 }
             }
-            let n = if low == 0u64 { 118u64 } else { 52u64 }
+            let n = if low == 0u64 { 156u64 } else { 64u64 }
             for _i in 0u64..n {
                 out.on.push((1u64 + k * 2u64 + (1u64 - low)).to_u8())
             }
             let from = rim[0].x
             let to = rim[rim.len() - 1u64].x
+            // Lashes lean together at their tips in small bunches.
+            let bunch: f32 = 0.0
+            let left = 0u64
             for i in 0u64..n {
+                if left == 0u64 {
+                    left = 3u64 + (dice.roll() * 3.0).to_u64()
+                    bunch = (i.to_f32() + 0.5 * left.to_f32()) / n.to_f32() * 2.0 - 1.0
+                }
+                left -= 1u64
                 let f = std.f32.clamp((i.to_f32() + dice.roll()) / n.to_f32(), 0.0, 0.999) * (rim.len() - 1u64).to_f32()
                 let root = rim[f.to_u64()].lerp(rim[f.to_u64() + 1u64], std.f32.fract(f))
                 let side = (root.x - (from + to) * 0.5) / ((to - from) * 0.5) // From -1 to 1 across the eye.
                 let outer = side * app.shape.sign(e.x)
                 let edge = side * side * side
                 let long = (if low == 0u64 { 0.0072 } else { 0.0032 }) * (if woman { 1.0 } else { 0.78 }) * (0.85 + 0.20 * outer) * (1.0 - 0.48 * edge * edge) * (0.80 + 0.35 * dice.roll())
-                let fan = side * 0.42 + (dice.roll() - 0.5) * 0.16
+                let fan = side * 0.62 + 0.10 * app.shape.sign(e.x) + (dice.roll() - 0.5) * 0.14
+                let lean = (bunch - side) * (to - from) * 0.5 * 0.62 / long
                 for j in 0u64..points {
                     let t = j.to_f32() / (points - 1u64).to_f32()
-                    let rise = if low == 0u64 { 0.12 * t + 0.73 * t * t } else { -0.60 * t + 0.10 * t * t }
-                    b.face.at.push(root.add(math.Vec3.new(fan * t, rise, -0.84 * t + 0.15 * t * t - 0.015).scale(long)))
+                    let rise = if low == 0u64 { -0.16 * t + 0.34 * t * t + 0.42 * t * t * t } else { -0.42 * t + 0.06 * t * t }
+                    b.face.at.push(root.add(math.Vec3.new(fan * t + lean * t * t, rise, -0.96 * t + 0.20 * t * t - 0.015).scale(long)))
                 }
             }
             out.rims[k * 2u64 + low] = rim
@@ -630,6 +706,76 @@ priv fn even(mut at: Vec<math.Vec3>, tris: Vec<u32>, much: Vec<math.Vec2>, round
         }
     }
 }
+/// The chest follows neither the arms nor the hips. Where one of them took over from the other, lowered arms
+/// left a corner below the bust. The same is done to the top she wears there, see tools/bake_underwear.py.
+priv fn Body.calm_chest(mut b: Body) {
+    for i in 0u64..b.at.len() {
+        if kind(b.color[i]) != 0u32 {
+            continue
+        }
+        let p = b.at[i]
+        let front = app.shape.smooth(0.30, 0.10, b.arm[i])
+        let arms = front * app.shape.smooth(0.470, 0.375, p.y) * app.shape.smooth(0.26, 0.30, p.y)
+        let hips = front * app.shape.smooth(0.285, 0.335, p.y)
+        b.holds[i] = passed(passed(b.holds[i], [7u8, 8u8, 9u8, 11u8, 12u8, 13u8], 2u8, arms), [0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 1u8, hips)
+    }
+}
+/// Gives `much` of what some bones hold to another.
+priv fn passed(h: app.shape.Hold, from: [u8; 6], to: u8, much: f32) -> app.shape.Hold {
+    let out = h
+    let given = 0i32
+    let free = 4u64
+    for k in 0u64..4u64 {
+        let one = false
+        for f in from { one = one || h.bone[k] == f }
+        if one && h.part[k] > 0u8 {
+            let x = (h.part[k].to_f32() * much + 0.5).to_i32()
+            out.part[k] = (h.part[k].to_i32() - x).to_u8()
+            given += x
+        }
+        if out.part[k] == 0u8 { free = k }
+    }
+    if given == 0i32 {
+        return h
+    }
+    for k in 0u64..4u64 {
+        if h.bone[k] == to && h.part[k] > 0u8 { free = k }
+    }
+    // No place for it: all stays as it was.
+    if free == 4u64 {
+        return h
+    }
+    out.bone[free] = to
+    out.part[free] = (out.part[free].to_i32() + given).to_u8()
+    out
+}
+test "the iris lies on the eyeball" {
+    provide { std.sys.Host } {
+        for sex in ["f", "m"] {
+            let b = Body.read("play/web", sex)?
+            for e in b.eyes {
+                let seen = 0u32
+                for i in 0u64..b.at.len() {
+                    let q = b.at[i].sub(e.at)
+                    if kind(b.color[i]) == 2u32 && q.length() < 0.0045 {
+                        seen += 1u32
+                        // The dish was up to 4 mm behind the ball, whose front is 3 mm before the eye's place.
+                        assert q.z < -0.0018
+                        assert b.normal[i].z < -0.7
+                    }
+                }
+                assert seen > 50u32
+            }
+        }
+    }
+}
+test "a share that is passed on is not lost" {
+    let h = app.shape.Hold { bone: [2u8, 1u8, 7u8, 0u8], part: [100u8, 80u8, 50u8, 25u8] }
+    let o = passed(h, [7u8, 8u8, 9u8, 11u8, 12u8, 13u8], 2u8, 1.0)
+    assert o.part[0] == 150u8 && o.part[2] == 0u8 && o.part[1] == 80u8 && o.part[3] == 25u8
+    let n = passed(app.shape.Hold { bone: [7u8, 1u8, 0u8, 0u8], part: [200u8, 55u8, 0u8, 0u8] }, [7u8, 8u8, 9u8, 11u8, 12u8, 13u8], 2u8, 0.5)
+    assert n.part[0] == 100u8 && n.part[1] == 55u8 && n.part[2].to_i32() + n.part[3].to_i32() == 100i32
+}
 /// Smooth the fitted layer without shrinking the underlying body.
 /// The original garment triangles remain available for the independent wardrobe selectors.
 priv fn Body.plain_layer(mut b: Body) {
@@ -666,9 +812,13 @@ priv fn Body.plain_layer(mut b: Body) {
     // Bound the displacement so smoothing cannot collapse the silhouette.
     let original = b.at.clone()
     even(mut b.at, tris, much, 8u64)
+    let chest: Vec<math.Vec2> = Vec.from_fn(much.len()) { i => much[i].scale(ramp(0.29, 0.33, original[i].y)) }
+    even(mut b.at, tris, chest, 10u64)
     for i in 0u64..b.at.len() {
         let delta = b.at[i].sub(original[i])
-        b.at[i] = original[i].add(delta.scale(0.003 / std.f32.max(0.003, delta.length())))
+        // The chest is rounded more: its front is flat in the packs, and ends in a corner.
+        let most = 0.003 + 0.0025 * ramp(0.29, 0.33, original[i].y)
+        b.at[i] = original[i].add(delta.scale(most / std.f32.max(most, delta.length())))
     }
     let fresh = point_normals(b.at, tris)
     for i in 0u64..b.at.len() {
@@ -696,7 +846,7 @@ pub fn Garment.read(assets: str, sex: str, about: About) -> Garment needs { std.
     Garment {
         sleeves: if about.slot == TOP && about.moving { sleeves_of(at, tris, holds) } else { [] }
         waist: height[(height.len().to_f32() * 0.985).to_u64()]
-        normals: point_normals(at, tris)
+        normals: if p.has_points("normals") { points_of(p.points("normals"), 3u64) } else { point_normals(at, tris) }
         seams: Seams.new(at, tris)
         seen: p.whole("seen")
         has_seen: p.has("seen")
@@ -882,6 +1032,8 @@ pub fn Seams.split(s: Seams, tris: [u32]) -> Vec<u32> {
     out
 }
 
+/// A garment that brings its own colors, leather, and metal, see tools/bake_wardrobe.py. It is drawn as it was modeled.
+pub const OWN: i32 = 40
 /// How a garment is cut, for the fabric shader. From 30 on it has a texture.
 pub fn cut_of(name: str) -> i32 {
     match name {
@@ -891,12 +1043,15 @@ pub fn cut_of(name: str) -> i32 {
         "skirt" | "midi" => 5
         "hoodie" => 11
         "tank" => 12
+        "band" | "brief" | "trunks" => 14
+        "tube" => 15
         "sneakers" => 20
         "boots" => 21
         "baggy" | "jeans" | "slim" => 30
         "wide" | "trousers" | "track" | "shirt" | "striped" | "jacket" | "suit" => 31
         "oversized" | "crop" | "tee" | "longsleeve" => 32
         "leather" => 33
+        "rock" | "gambeson" | "corset" | "plaid" | "leathers" | "laced" | "collar" | "crosses" | "skull" | "celtic" | "veil" => OWN
         _ => 0
     }
 }

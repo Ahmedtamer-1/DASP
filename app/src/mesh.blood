@@ -22,6 +22,11 @@ pub struct Rest {
     share: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
     shaped: [f32; 3] = [0.0, 0.0, 0.0]
     nrm: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Where it lies on the picture of the skin, two halves of 16 bits. All ones: nowhere.
+    map: u32 = 4294967295u32
+    /// Up to four more bones, for points between others.
+    bone_too: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    share_too: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
 }
 pub fn three(v: math.Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
 
@@ -160,6 +165,6 @@ pub fn Piece.set_index(mut p: Piece, mut g: app.gpu.Gpu, index: [u32], seams: ap
     p.index = if all.is_empty() { g.fixed([0u32, 0u32, 0u32]) } else { g.fixed(all) }
 }
 test "the card and the program agree on sizes" {
-    assert std.mem.size_of<Rest>() == 72u64
+    assert std.mem.size_of<Rest>() == 84u64
     assert std.mem.size_of<Mesh>() == 256u64
 }

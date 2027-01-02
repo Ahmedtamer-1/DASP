@@ -1013,17 +1013,33 @@ priv fn feel(mut a: Animator, m: Motion, v: math.Vec3, dt: f32) {
 
 /// How far behind the hips the ankles are of someone at ease, and how much of a straight leg's length is used.
 priv const AT_EASE: f32 = 0.015
-priv const TALL: f32 = 0.9982
-/// The recorded stance is that of someone ready to jump: knees bent, feet behind the hips. At ease the legs are nearly
-/// straight and below the body. The feet keep their turn and the distance between them.
+priv const TALL: f32 = 0.9992
+/// How much of the way from below the hips to where the recorded feet are someone at ease puts them.
+priv const APART: f32 = 0.45
+/// Feet that are less than this apart, front to back, stand level.
+priv const LEVEL: f32 = 0.02
+/// How much of the recorded lean is taken out of the back of someone at ease.
+priv const UPRIGHT: f32 = 0.85
+/// How far someone at ease tucks the pelvis, so that the thighs hang straight below it.
+priv const TUCK: f32 = 0.14
+/// The recorded stance is that of someone ready to jump: back bent forward, knees bent, feet
+/// behind the hips. At ease the back is upright and the legs are nearly straight and below the body, with the feet closer
+/// together. The feet keep their turn.
 priv fn stand_tall(r: Rig, mut p: Pose) {
     let b = place(r, p)
+    let flat = [b.turn[LEGS[0] + 2u64], b.turn[LEGS[1] + 2u64]]
+    for i in 0u64..=CHEST {
+        let up = b.turn[i].mul_vec3(math.Vec3.Y)
+        b.turn[i] = rx(std.f32.atan2(-up.z, up.y) * UPRIGHT + (if i == 0u64 { TUCK } else { 0.0 })).mul(b.turn[i])
+        p.rot[i] = if i == 0u64 { b.turn[0] } else { b.turn[PARENT[i]].conjugate().mul(b.turn[i]) }
+    }
+    b = place(r, p)
     let goals = [b.joint[LEGS[0] + 2u64], b.joint[LEGS[1] + 2u64]]
     let rise: f32 = 9.0
     for s in 0u64..2u64 {
         let i = LEGS[s]
         // A foot that is flat on the ground has its ankle where the resting body has it.
-        goals[s] = v3(goals[s].x, r.joints[i + 2u64].y, b.joint[i].z + AT_EASE)
+        goals[s] = v3(mix(b.joint[i].x, goals[s].x, APART), r.joints[i + 2u64].y, b.joint[i].z + AT_EASE)
         let whole = (r.joints[i].distance(r.joints[i + 1u64]) + r.joints[i + 1u64].distance(r.joints[i + 2u64])) * TALL
         let out = std.f32.hypot(b.joint[i].x - goals[s].x, AT_EASE)
         rise = std.f32.min(rise, goals[s].y + std.f32.sqrt(std.f32.max(whole * whole - out * out, 0.0)) - b.joint[i].y)
@@ -1035,7 +1051,7 @@ priv fn stand_tall(r: Rig, mut p: Pose) {
         for k in 0u64..4u64 {
             b.joint[i + k] = b.joint[i + k].add(up)
         }
-        reach(mut b, r, i, goals[s], b.turn[i + 2u64])
+        reach(mut b, r, i, goals[s], flat[s])
         for k in 0u64..3u64 {
             p.rot[i + k] = b.turn[PARENT[i + k]].conjugate().mul(b.turn[i + k])
         }
@@ -1152,8 +1168,8 @@ pub fn Animator.step(mut a: Animator, m: Motion, near: dasp.col.ShapeSet, dt: f3
         a.phase = if a.phase > 0.25 && a.phase <= 0.75 { 0.5 } else { 0.0 }
     }
     if a.moving < 0.03 && speed > 0.2 {
-        // Set off with the foot that is further behind.
-        a.phase = if a.feet[0].off.z > a.feet[1].off.z { 0.62 } else { 0.12 }
+        // Set off with the foot that is further behind, and always with the same one when they are about level.
+        a.phase = if a.feet[0].off.z > a.feet[1].off.z + LEVEL { 0.62 } else { 0.12 }
     }
     a.moving = ease(a.moving, if grounded { ramp(0.12, 0.75, speed) } else { a.moving }, 11.0, dt)
     a.running = ease(a.running, ramp(1.9, 3.1, speed) * (1.0 - m.crouch), 9.0, dt)

@@ -96,6 +96,15 @@ void shoe(int cut, vec3 accent, vec3 facts, inout vec3 c, inout float dent, inou
   c *= 1. - .35 * band(s - .20 - y * .4, .0025);
 }
 
+/* Clothes with colours of their own. The second picture holds where the surface leans, how rough it is, and what is metal. */
+Look own_look(Mesh m, vec2 uv, vec3 N, vec3 world, bool back) {
+  vec4 t = texture(tex[m.tex], uv), k = texture(tex[m.creases], uv); if (t.a < .4) discard;
+  vec3 dx = dFdx(world), dy = dFdy(world); vec2 ux = dFdx(uv), uy = dFdy(uv); float d = ux.x * uy.y - ux.y * uy.x;
+  if (abs(d) > 1e-14) { vec3 T = normalize((dx * uy.y - dy * ux.y) / d), B = -normalize((dy * ux.x - dx * uy.x) / d); vec2 s = (k.xy - .502) * 2.; if (dot(s, s) < .95) N = normalize(N * sqrt(1. - dot(s, s)) + T * s.x + B * s.y); }
+  vec3 base = t.rgb * t.rgb; if (back) base *= .6;
+  if (k.a > .5) return Look(base, N, clamp(k.b, .12, 1.), lum(base), 1., 0., SOLID);
+  return Look(base, N, clamp(k.b, .2, 1.), .04, .06 * smoothstep(.5, .9, k.b), 0., FABRIC);
+}
 Look fabric_look(Mesh m, vec3 home, vec3 facts, vec4 marks, vec2 uv, vec2 wear, vec3 N, vec3 world, bool back) {
   vec3 base = m.tint; float dent = 0., shine = 1., rough = .8, f0 = .04, sheen = 0., h = 0.; int cut = m.cut;
   if (cut >= 20 && cut < 30) { shoe(cut, m.accent, facts, base, dent, shine); rough = cut == 21 ? .38 : .55; if (cut == 21 && shine > .9) weave(m.stuff, home, base, h, rough, f0, sheen); }
@@ -126,7 +135,15 @@ Look fabric_look(Mesh m, vec3 home, vec3 facts, vec4 marks, vec2 uv, vec2 wear, 
       float row = q.y * 420. + .8 * noise(q * 60.), id = floor(row), thread = step(abs(fract(row) - .5), .20) * step(.42 + .5 * smoothstep(.45, 1., wear.y), hash(vec2(id, floor(q.x * 22.))));
       base = mix(base, vec3(.70, .71, .70), max(fray * .6, gone)); if (gone > .5 && thread < .5) discard;
     }
-    if (back) base = m.stuff == 0 ? mix(base, vec3(.50, .53, .58), .65) : base * .75;   // Denim shows its white threads on the inside.
+    bool fold = abs(home.x) < .07 && home.z > 0. && abs(home.y) < .16;   // A small fold in the seat's seam can turn over. It is no lining.
+    if (back && !fold) base = m.stuff == 0 ? mix(base, vec3(.50, .53, .58), .65) : base * .75;   // Denim shows its white threads on the inside.
+  }
+  if (cut == 14 || cut == 15) { // Underwear. `facts.x` is how far it is to the nearest edge, `facts.y` the way around the body.
+    float deep = facts.x, along = home.x + home.y + home.z;
+    if (cut == 15) { // A knitted tube: ribs all the way up, finer ones in the band at either end, and a groove where that is joined on.
+      float pitch = deep < .013 ? .0025 : .0050, u = facts.y / pitch, fine = smoothstep(.42, .14, fwidth(u)), rib = .5 + .5 * cos(u * 6.2832); h += .00055 * (pitch / .0050) * sqrt(rib) * fine; base *= 1. - .22 * (1. - rib) * fine; base *= 1. - .28 * band(deep - .0131, .0007);
+    } else { float sewn = stitch(deep - .0070, along) + stitch(deep - .0095, along + .0013); base *= 1. - .30 * min(sewn, 1.) - .10 * band(deep - .0108, .0006); h += .0005 * smoothstep(.0112, .0100, deep) - .0004 * min(sewn, 1.); }
+    sheen = max(sheen, .25);
   }
   N = bump(N, world, h - min(dent, .8) * .0012);
   return Look(base * (1. - min(dent, .8) * .8), N, rough, f0 * shine, sheen, 0., FABRIC);

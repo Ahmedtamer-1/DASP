@@ -15,6 +15,27 @@
 
 The MakeHuman models were released under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) in September 2020 by Data Collection AB, Joel Palmius, and Jonas Hauquier. The community asset packs are CC0 1.0 as well. Attribution is not required; it is given here so that the origin stays known. The files were taken from the npm package [`ara3d-data`](https://www.npmjs.com/package/ara3d-data) 1.4.0, which is CC0-1.0 and repeats these terms in `assets/LICENSE.txt`.
 
+## Studded jacket, gambeson, silver, and the rest of the dark wardrobe
+
+These models are by the artists below, from Sketchfab, and were taken from the Objaverse collection. Each is licensed under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/). All of them were fitted to the bodies here, and their pictures were changed as noted.
+
+| In the creator | Model | By | Changes |
+| --- | --- | --- | --- |
+| Studded jacket | [Rock Jacket (mid-poly)](https://sketchfab.com/3d-models/rock-jacket-mid-poly-25711a832a344c2dbe0b592c9d98707b) | Teliri | Dyed black. The marks of bands were taken off and replaced by drawings of our own |
+| Gambeson | [Gambeson](https://sketchfab.com/3d-models/gambeson-0fc44d2876ed449ca9473e78c83a8d39) | Leon Steiner | Dyed charcoal and wine |
+| Corset | [Medieval Corset 001](https://sketchfab.com/3d-models/medieval-corset-001-7c8c94ed8c324cb6a7dfe6ce9fc084ca) | MarbleBallStudio | Blue brocade dyed plum |
+| Plaid and chain | [Plaid Gothic Mini Skirt](https://sketchfab.com/3d-models/plaid-gothic-mini-skirt-7a1869479e58422b84ad18533b5b4439) | Yasmany Batista | Belt flattened |
+| Leather pants | [Leather Pants (Free)](https://sketchfab.com/3d-models/leather-pants-free-f3d8e925db784591ad54ce18a27e540d) | wolfgar74 | Dyed black |
+| Knee boots | [Leather Boots](https://sketchfab.com/3d-models/leather-boots-01e35903910841fdb2f3c4dc41ff8b74) | Flenehens | Mirrored to make a pair |
+| Studded collar | [Studded Punk Collar](https://sketchfab.com/3d-models/studded-punk-collar-a4cb561a34f8467096b4f8cadbb00ebb) | SpaceCat | Bent around the neck |
+| Cross chain | [Cross Chain 2](https://sketchfab.com/3d-models/cross-chain-2-c286785e30bd44d8b179d28ad100b065) | Tiko | Recolored |
+| Skull | [Skull Ring](https://sketchfab.com/3d-models/skull-ring-cbf799fad63e40d48cca3c9d5c67d337) | Binhou | Recolored |
+| Celtic seal | [Celtic silver ring](https://sketchfab.com/3d-models/celtic-silver-ring-652808223e544ea2a014fd77cf99efb2) | Aren Boada | Recolored |
+
+The thorned veil was made here. `tools/veil` describes it and models it with parts of [Bloodshot](https://github.com/anomalyco/bloodshot), which is under the MIT license (`tools/veil/BLOODSHOT-LICENSE.txt`). Nothing of Bloodshot is in the program.
+
+`tools/bake_wardrobe.py PACK_DIR MODELS_DIR` fits all of it and writes the pictures.
+
 ## Regenerate
 
 Needs Python with numpy, scipy, scikit-image, pymeshlab, and Pillow, plus Node and Blood 0.0.28. Run from the project root:

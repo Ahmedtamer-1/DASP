@@ -21,19 +21,28 @@ pub const BROW: u64 = 15u64
 pub const BROW_TINT: u64 = 16u64
 pub const BASE_STYLE: u64 = 17u64
 pub const BASE_BOTTOM: u64 = 18u64
-pub const COUNT: u64 = 19u64
-pub const KEYS: [str; 19] = ["body", "hair", "top", "print", "tuck", "bottom", "rips", "legs", "shoes", "moles", "scar", "lips", "topStuff", "bottomStuff", "mood", "browStyle", "browTint", "baseStyle", "baseBottom"]
+/// The form of the seat and of the bust. Picking one sets the dials, see `Character.take_form`.
+pub const SEAT: u64 = 19u64
+pub const BUST: u64 = 20u64
+/// The build of the whole body. It sets dials as well.
+pub const BUILD: u64 = 21u64
+/// Silver.
+pub const NECK: u64 = 22u64
+pub const RING: u64 = 23u64
+pub const EYES: u64 = 24u64
+pub const COUNT: u64 = 25u64
+pub const KEYS: [str; 25] = ["body", "hair", "top", "print", "tuck", "bottom", "rips", "legs", "shoes", "moles", "scar", "lips", "topStuff", "bottomStuff", "mood", "browStyle", "browTint", "baseStyle", "baseBottom", "gluteShape", "bustShape", "build", "neckSilver", "ringSilver", "eyeSilver"]
 /// What can be picked: a key, a colon, and a title each.
-pub const OPTIONS: [str; 19] = [
+pub const OPTIONS: [str; 25] = [
     "f:Woman,m:Man",
     "bob:Bob,curly:Curly,long:Long,ponytail:Ponytail,bun:Bun,shaved:Shaved,bald:Bald",
-    "none:None,tank:Tank,tee:T-shirt,crop:Cropped tee,oversized:Oversized,longsleeve:Long sleeve,hoodie:Hoodie,shirt:Shirt,striped:Striped shirt,jacket:Field jacket,suit:Suit and tie",
+    "none:None,tank:Tank,tee:T-shirt,crop:Cropped tee,oversized:Oversized,longsleeve:Long sleeve,hoodie:Hoodie,shirt:Shirt,striped:Striped shirt,jacket:Field jacket,suit:Suit and tie,rock:Studded jacket,corset:Corset,gambeson:Gambeson",
     "plain:Plain,stripes:Stripes,band:Band,sun:Sun,check:Check,dots:Dots",
     "out:Out,in:Tucked in",
-    "none:None,baggy:Baggy jeans,jeans:Straight jeans,slim:Slim jeans,cargo:Cargos,wide:Wide leg,trousers:Suit trousers,joggers:Joggers,track:Track pants,shorts:Shorts,skirt:Skirt,midi:Midi skirt",
+    "none:None,baggy:Baggy jeans,jeans:Straight jeans,slim:Slim jeans,cargo:Cargos,wide:Wide leg,trousers:Suit trousers,joggers:Joggers,track:Track pants,shorts:Shorts,skirt:Skirt,midi:Midi skirt,plaid:Plaid and chain,leathers:Leather pants",
     "none:Whole,knees:Ripped knees",
     "bare:None,sheer:Sheer tights,opaque:Opaque tights",
-    "bare:None,sneakers:Sneakers,boots:Boots,leather:Leather shoes",
+    "bare:None,sneakers:Sneakers,boots:Boots,leather:Leather shoes,laced:Knee boots",
     "none:None,one:Beauty mark,some:Several",
     "none:None,brow:Brow,cheek:Cheek,lip:Lip",
     "bare:Bare,rose:Rose,nude:Nude,red:Red,plum:Plum,own:Own color",
@@ -42,8 +51,14 @@ pub const OPTIONS: [str; 19] = [
     "calm:Calm,happy:Happy,focused:Focused,sad:Sad,angry:Angry,surprised:Surprised,tired:Tired",
     "natural:Natural,soft:Soft arch,arch:High arch,straight:Straight,round:Rounded,thin:Thin,bold:Bold,bushy:Bushy,none:None",
     "hair:Like the hair,own:Own color",
-    "auto:Classic,fit:Fitted,tank:Tank,original:Original,clay:Clay study",
-    "auto:Classic,fit:Fitted shorts,original:Original",
+    "auto:Classic,fit:Fitted,tank:Tank,original:Original,clay:Clay study,none:None",
+    "auto:Classic,fit:Fitted shorts,original:Original,none:None",
+    "natural:Natural,round:Round,heart:Heart,lifted:Lifted,square:Square,slim:Slim,wide:Wide set",
+    "natural:Natural,round:Round,teardrop:Teardrop,close:Close set,wide:Wide set,athletic:Athletic",
+    "natural:Natural,slim:Slim,athletic:Athletic,strong:Strong,curvy:Curvy",
+    "none:None,collar:Studded collar,crosses:Cross chain,both:Both",
+    "none:None,skull:Skull,celtic:Celtic seal,both:Both",
+    "none:None,veil:Thorned veil",
 ]
 
 namespace app.dye
@@ -140,11 +155,32 @@ pub const PUPIL: u64 = 58u64
 pub const BACK: u64 = 59u64
 pub const FOREARM: u64 = 60u64
 pub const CALF: u64 = 61u64
-pub const COUNT: u64 = 62u64
-pub const KEYS: [str; 62] = ["height", "weight", "muscle", "shoulders", "chest", "waist", "hips", "arms", "legLine", "neck", "headSize", "faceLength", "jaw", "chin", "cheeks", "eyeSize", "eyeGap", "eyeTilt", "browHeight", "noseWidth", "noseLength", "noseTip", "lipFullness", "mouthWidth", "ears", "templeWidth", "crownHeight", "pores", "oil", "age", "flush", "veins", "freckles", "blush", "down", "bodyHair", "stubble", "brows", "eyeshadow", "eyeliner", "lipGloss", "hairLength", "hairVolume", "hairFrizz", "greyHair", "browLength", "browArch", "foreheadSlope", "cheekFullness", "jawAngle", "noseBridge", "nostrilWidth", "lipContour", "lashLength", "lashThickness", "poreScale", "skinRoughness", "skinDetail", "pupilSize", "backWidth", "forearmSize", "calfSize"]
-pub const TITLES: [str; 62] = ["Height", "Weight", "Muscle", "Shoulders", "Ribcage", "Waist", "Hips", "Arms", "Legs", "Neck", "Head size", "Face length", "Jaw width", "Chin", "Cheekbones", "Eye size", "Eye distance", "Eye tilt", "Height", "Nose width", "Nose depth", "Nose tip", "Lip fullness", "Mouth width", "Ears", "Temple width", "Crown height", "Pores", "Shine", "Age lines", "Redness", "Veins", "Freckles", "Blush", "Peach fuzz", "Body hair", "Stubble", "Thickness", "Eyeshadow", "Eyeliner", "Lip gloss", "Length", "Volume", "Frizz", "Grey hairs", "Length", "Arch", "Forehead slope", "Cheek fullness", "Jaw angle", "Nose bridge", "Nostril width", "Lip contour", "Lash length", "Lash thickness", "Pore size", "Roughness", "Color variation", "Pupil size", "Back volume", "Forearm size", "Calf size"]
+pub const SEAT_SIZE: u64 = 62u64
+pub const SEAT_LIFT: u64 = 63u64
+pub const BUST_SIZE: u64 = 64u64
+pub const BUST_LIFT: u64 = 65u64
+pub const SEAT_OUT: u64 = 66u64
+pub const SEAT_WIDE: u64 = 67u64
+pub const SEAT_ROUND: u64 = 68u64
+pub const SEAT_FIRM: u64 = 69u64
+pub const SEAT_UPPER: u64 = 70u64
+pub const SEAT_LOWER: u64 = 71u64
+pub const SEAT_GAP: u64 = 72u64
+pub const HIP_DEPTH: u64 = 73u64
+pub const HIP_DIPS: u64 = 74u64
+pub const BUST_OUT: u64 = 75u64
+pub const BUST_WIDE: u64 = 76u64
+pub const BUST_APART: u64 = 77u64
+pub const BUST_FIRM: u64 = 78u64
+pub const BUST_UPPER: u64 = 79u64
+pub const BUST_LOWER: u64 = 80u64
+/// How clearly muscles are set off from each other.
+pub const CUT: u64 = 81u64
+pub const COUNT: u64 = 82u64
+pub const KEYS: [str; 82] = ["height", "weight", "muscle", "shoulders", "chest", "waist", "hips", "arms", "legLine", "neck", "headSize", "faceLength", "jaw", "chin", "cheeks", "eyeSize", "eyeGap", "eyeTilt", "browHeight", "noseWidth", "noseLength", "noseTip", "lipFullness", "mouthWidth", "ears", "templeWidth", "crownHeight", "pores", "oil", "age", "flush", "veins", "freckles", "blush", "down", "bodyHair", "stubble", "brows", "eyeshadow", "eyeliner", "lipGloss", "hairLength", "hairVolume", "hairFrizz", "greyHair", "browLength", "browArch", "foreheadSlope", "cheekFullness", "jawAngle", "noseBridge", "nostrilWidth", "lipContour", "lashLength", "lashThickness", "poreScale", "skinRoughness", "skinDetail", "pupilSize", "backWidth", "forearmSize", "calfSize", "gluteSize", "gluteLift", "bustSize", "bustLift", "gluteProjection", "gluteWidth", "gluteRoundness", "gluteFirmness", "gluteUpper", "gluteLower", "gluteGap", "hipDepth", "hipDips", "bustProjection", "bustWidth", "bustSpacing", "bustFirmness", "bustUpper", "bustLower", "definition"]
+pub const TITLES: [str; 82] = ["Height", "Weight", "Muscle", "Shoulders", "Ribcage", "Waist", "Width", "Arms", "Legs", "Neck", "Head size", "Face length", "Jaw width", "Chin", "Cheekbones", "Eye size", "Eye distance", "Eye tilt", "Height", "Nose width", "Nose depth", "Nose tip", "Lip fullness", "Mouth width", "Ears", "Temple width", "Crown height", "Pores", "Shine", "Age lines", "Redness", "Veins", "Freckles", "Blush", "Peach fuzz", "Body hair", "Stubble", "Thickness", "Eyeshadow", "Eyeliner", "Lip gloss", "Length", "Volume", "Frizz", "Grey hairs", "Length", "Arch", "Forehead slope", "Cheek fullness", "Jaw angle", "Nose bridge", "Nostril width", "Lip contour", "Lash length", "Lash thickness", "Pore size", "Roughness", "Color variation", "Pupil size", "Back volume", "Forearm size", "Calf size", "Size", "Height", "Size", "Height", "Projection", "Width", "Roundness", "Firmness", "Upper fullness", "Lower fullness", "Gap", "Depth", "Hip dips", "Projection", "Width", "Spacing", "Firmness", "Upper fullness", "Lower fullness", "Definition"]
 /// Lowest, highest, usual.
-pub const RANGES: [[f32; 3]; 62] = [
+pub const RANGES: [[f32; 3]; 82] = [
     [0.92, 1.08, 1.0],
     [-1.0, 1.0, 0.0],
     [-1.0, 1.0, 0.0],
@@ -207,11 +243,31 @@ pub const RANGES: [[f32; 3]; 62] = [
     [-1.0, 1.0, 0.0],
     [-1.0, 1.0, 0.0],
     [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, 1.0, 0.0],
 ]
 
 /// Geometry changes require rebuilding the shared skin, garment and hair surfaces.
 pub fn geometry(k: u64) -> bool {
-    (k >= WEIGHT && k <= CROWN) || (k >= FOREHEAD && k <= LIP_CONTOUR) || (k >= BACK && k <= CALF)
+    (k >= WEIGHT && k <= CROWN) || (k >= FOREHEAD && k <= LIP_CONTOUR) || (k >= BACK && k <= CUT)
 }
 
 namespace app.character
@@ -266,6 +322,13 @@ pub fn hex_of(c: [u8; 3]) -> str {
     b.into_str_lossy()
 }
 
+priv const NONE: (u64, f32) = (0u64, 0.0)
+/// What a form sets.
+priv const SEAT_DIALS: [u64; 9] = [app.dial.SEAT_LIFT, app.dial.SEAT_OUT, app.dial.SEAT_WIDE, app.dial.SEAT_ROUND, app.dial.SEAT_FIRM, app.dial.SEAT_UPPER, app.dial.SEAT_LOWER, app.dial.SEAT_GAP, app.dial.HIP_DIPS]
+priv const BUST_DIALS: [u64; 9] = [app.dial.BUST_LIFT, app.dial.BUST_OUT, app.dial.BUST_WIDE, app.dial.BUST_APART, app.dial.BUST_FIRM, app.dial.BUST_UPPER, app.dial.BUST_LOWER, app.dial.BUST_LOWER, app.dial.BUST_LOWER]
+
+priv const BUILD_DIALS: [u64; 9] = [app.dial.WEIGHT, app.dial.MUSCLE, app.dial.CUT, app.dial.SHOULDERS, app.dial.WAIST, app.dial.HIPS, app.dial.ARMS, app.dial.LEGS, app.dial.BACK]
+
 pub fn Character.new() -> Character {
     let c = Character { name: "New character", picks: [], dyes: [], dials: [] }
     for p in 0u64..app.pick.COUNT {
@@ -287,6 +350,36 @@ pub fn Character.choose(mut c: Character, p: u64, value: str) {
         }
     }
 }
+/// Picks a form of the seat or the bust, or a build, and sets the dials that make it. They can be changed from there. The size stays.
+pub fn Character.take_form(mut c: Character, p: u64, value: str) {
+    c.choose(p, value)
+    for d in if p == app.pick.SEAT { SEAT_DIALS } else if p == app.pick.BUST { BUST_DIALS } else { BUILD_DIALS } {
+        c.set(d, 0.0)
+    }
+    let most: [(u64, f32); 6] = match "${app.pick.KEYS[p]} $value" {
+        "gluteShape round" => [(app.dial.SEAT_ROUND, 0.8), (app.dial.SEAT_OUT, 0.35), (app.dial.SEAT_UPPER, 0.3), (app.dial.SEAT_LOWER, 0.3), (app.dial.SEAT_FIRM, 0.2), NONE]
+        "gluteShape heart" => [(app.dial.SEAT_LOWER, 0.75), (app.dial.SEAT_UPPER, -0.6), (app.dial.SEAT_WIDE, 0.8), (app.dial.SEAT_LIFT, -0.15), (app.dial.SEAT_ROUND, 0.2), NONE]
+        "gluteShape lifted" => [(app.dial.SEAT_FIRM, 0.9), (app.dial.SEAT_LIFT, 0.7), (app.dial.SEAT_UPPER, 0.5), (app.dial.SEAT_LOWER, -0.35), (app.dial.SEAT_ROUND, 0.3), NONE]
+        "gluteShape square" => [(app.dial.HIP_DIPS, 0.5), (app.dial.SEAT_UPPER, 0.5), (app.dial.SEAT_WIDE, 0.2), (app.dial.SEAT_ROUND, -0.7), (app.dial.SEAT_LOWER, 0.1), NONE]
+        "gluteShape slim" => [(app.dial.SEAT_OUT, -0.7), (app.dial.SEAT_WIDE, -0.5), (app.dial.SEAT_LOWER, -0.3), (app.dial.SEAT_FIRM, 0.3), NONE, NONE]
+        "gluteShape wide" => [(app.dial.SEAT_GAP, 0.7), (app.dial.SEAT_WIDE, 0.4), NONE, NONE, NONE, NONE]
+        "bustShape round" => [(app.dial.BUST_UPPER, 0.8), (app.dial.BUST_LOWER, 0.3), (app.dial.BUST_FIRM, 0.4), (app.dial.BUST_OUT, 0.2), NONE, NONE]
+        "bustShape teardrop" => [(app.dial.BUST_UPPER, -0.6), (app.dial.BUST_LOWER, 0.8), (app.dial.BUST_LIFT, -0.2), NONE, NONE, NONE]
+        "bustShape close" => [(app.dial.BUST_APART, -0.9), (app.dial.BUST_WIDE, 0.2), NONE, NONE, NONE, NONE]
+        "bustShape wide" => [(app.dial.BUST_APART, 0.9), NONE, NONE, NONE, NONE, NONE]
+        "bustShape athletic" => [(app.dial.BUST_OUT, -0.8), (app.dial.BUST_FIRM, 0.8), (app.dial.BUST_LOWER, -0.4), (app.dial.BUST_LIFT, 0.3), NONE, NONE]
+        "build slim" => [(app.dial.WEIGHT, -0.55), (app.dial.MUSCLE, -0.1), (app.dial.WAIST, -0.15), NONE, NONE, NONE]
+        "build athletic" => [(app.dial.WEIGHT, -0.25), (app.dial.MUSCLE, 0.6), (app.dial.CUT, 0.7), (app.dial.SHOULDERS, 0.25), (app.dial.WAIST, -0.2), (app.dial.BACK, 0.2)]
+        "build strong" => [(app.dial.WEIGHT, 0.1), (app.dial.MUSCLE, 1.0), (app.dial.CUT, 0.8), (app.dial.SHOULDERS, 0.55), (app.dial.ARMS, 0.3), (app.dial.BACK, 0.5)]
+        "build curvy" => [(app.dial.WEIGHT, 0.35), (app.dial.WAIST, -0.45), (app.dial.HIPS, 0.5), (app.dial.LEGS, 0.3), NONE, NONE]
+        _ => [NONE, NONE, NONE, NONE, NONE, NONE]
+    }
+    for (d, v) in most {
+        if v != 0.0 {
+            c.set(d, v)
+        }
+    }
+}
 pub fn Character.dye(c: Character, d: u64) -> [u8; 3] { c.dyes[d] }
 pub fn Character.set_dye(mut c: Character, d: u64, v: [u8; 3]) { c.dyes[d] = v }
 pub fn Character.get(c: Character, d: u64) -> f32 { c.dials[d] }
@@ -297,9 +390,11 @@ pub fn Character.set(mut c: Character, d: u64, v: f32) {
 /// Whether two characters have the same choices, colors, and dials.
 pub fn Character.has(c: Character, p: u64, value: str) -> bool { c.picks[p] == value }
 pub fn Character.female(c: Character) -> bool { c.has(app.pick.BODY, "f") }
-pub fn Character.is_skirt(c: Character) -> bool { c.has(app.pick.BOTTOM, "skirt") || c.has(app.pick.BOTTOM, "midi") }
-pub fn Character.can_rip(c: Character) -> bool { !c.can_tights() }
-pub fn Character.can_print(c: Character) -> bool { !c.has(app.pick.TOP, "none") && !c.has(app.pick.TOP, "striped") }
+pub fn Character.is_skirt(c: Character) -> bool { c.has(app.pick.BOTTOM, "skirt") || c.has(app.pick.BOTTOM, "midi") || c.has(app.pick.BOTTOM, "plaid") }
+/// Made with its own colors, so there is nothing to dye, to print on, or to weave anew.
+pub fn Character.own_colors(c: Character, p: u64) -> bool { app.body.cut_of(c.picks[p]) == app.body.OWN }
+pub fn Character.can_rip(c: Character) -> bool { !c.can_tights() && !c.own_colors(app.pick.BOTTOM) }
+pub fn Character.can_print(c: Character) -> bool { !c.has(app.pick.TOP, "none") && !c.has(app.pick.TOP, "striped") && !c.own_colors(app.pick.TOP) }
 pub fn Character.can_tuck(c: Character) -> bool {
     (c.has(app.pick.TOP, "tee") || c.has(app.pick.TOP, "oversized") || c.has(app.pick.TOP, "longsleeve")) && !c.has(app.pick.BOTTOM, "none")
 }
@@ -307,22 +402,51 @@ pub fn Character.can_tights(c: Character) -> bool { c.is_skirt() || c.has(app.pi
 pub fn Character.tucked(c: Character) -> bool { c.can_tuck() && c.has(app.pick.TUCK, "in") }
 pub fn Character.bald(c: Character) -> bool { c.has(app.pick.HAIR, "shaved") || c.has(app.pick.HAIR, "bald") }
 
-/// Names of everything worn over the underwear.
+/// Names of everything worn, from the skin outwards.
 pub fn Character.worn(c: Character) -> Vec<str> {
-    let out: Vec<str> = []
+    let out = c.under()
     if !c.has(app.pick.BOTTOM, "none") {
         out.push(c.picks[app.pick.BOTTOM].clone())
     }
     if !c.has(app.pick.TOP, "none") {
         out.push(c.picks[app.pick.TOP].clone())
-    } else if c.has(app.pick.BASE_STYLE, "tank") || c.female() && c.has(app.pick.BASE_STYLE, "auto") {
-        out.push("tank") // Her base layer, in the color of the base layer.
+    } else if c.has(app.pick.BASE_STYLE, "tank") {
+        out.push("tank") // In the color of the base layer.
     }
     if !c.has(app.pick.LEGS, "bare") && c.can_tights() {
         out.push("tights")
     }
     if !c.has(app.pick.SHOES, "bare") {
         out.push(c.picks[app.pick.SHOES].clone())
+    }
+    for (p, all) in [(app.pick.NECK, ["collar", "crosses"]), (app.pick.RING, ["skull", "celtic"])] {
+        for n in all {
+            if c.has(p, n) || c.has(p, "both") {
+                out.push(n.clone())
+            }
+        }
+    }
+    if !c.has(app.pick.EYES, "none") {
+        out.push(c.picks[app.pick.EYES].clone())
+    }
+    out
+}
+/// Names of the underwear, which is worn below everything else. What is part of the body, the original and the clay study, needs
+/// none. Every top covers all that is worn on the chest below it, so there is nothing to see there, and it could only poke through.
+priv fn Character.under(c: Character) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.has(app.pick.BASE_STYLE, "clay") {
+        return out
+    }
+    if c.female() && c.has(app.pick.TOP, "none") {
+        if c.has(app.pick.BASE_STYLE, "fit") {
+            out.push("band")
+        } else if c.has(app.pick.BASE_STYLE, "auto") {
+            out.push("tube")
+        }
+    }
+    if !c.has(app.pick.BASE_BOTTOM, "none") && !(c.has(app.pick.BASE_BOTTOM, "original") && c.has(app.pick.BOTTOM, "none")) {
+        out.push(if !c.female() || c.has(app.pick.BASE_BOTTOM, "fit") { "trunks" } else { "brief" })
     }
     out
 }
@@ -332,6 +456,9 @@ pub fn Character.undress(mut c: Character) {
     c.choose(app.pick.BOTTOM, "none")
     c.choose(app.pick.LEGS, "bare")
     c.choose(app.pick.SHOES, "bare")
+    for p in [app.pick.NECK, app.pick.RING, app.pick.EYES] {
+        c.choose(p, "none")
+    }
 }
 
 pub fn Character.to_json(c: Character) -> str {
@@ -382,7 +509,11 @@ pub fn Character.change(mut c: Character, v: std.json.Value) {
     }
     for p in 0u64..app.pick.COUNT {
         if app.pack.text(v, app.pick.KEYS[p]) is .Some(s) {
-            c.choose(p, s)
+            if p == app.pick.SEAT || p == app.pick.BUST || p == app.pick.BUILD {
+                c.take_form(p, s) // Dials that were saved as well come later, and win.
+            } else {
+                c.choose(p, s)
+            }
         }
     }
     for d in 0u64..app.dye.COUNT {
@@ -427,6 +558,8 @@ test "saving and loading keeps everything" {
     c.set(app.dial.LASH_LENGTH, 1.2)
     c.set(app.dial.PORE_SCALE, 0.8)
     c.set(app.dial.CALF, 0.35)
+    c.set(app.dial.BUST_LIFT, 0.5)
+    c.choose(app.pick.SEAT, "heart")
     c.choose(app.pick.BASE_STYLE, "fit")
     let b = Character.from_json(std.json.Value.parse(c.to_json())?)
     assert b == c
@@ -442,14 +575,14 @@ test "outer clothes never overwrite a foundation choice" {
     let c = Character.new()
     for sex in ["f", "m"] {
         c.choose(app.pick.BODY, sex)
-        for style in ["fit", "tank", "original", "clay"] {
+        for style in ["fit", "tank", "original", "clay", "none"] {
             c.choose(app.pick.BASE_STYLE, style)
             c.choose(app.pick.BASE_BOTTOM, "original")
             c.choose(app.pick.TOP, "hoodie")
-            assert c.worn() == ["hoodie"]
+            assert c.worn().contains("hoodie") && !c.worn().contains("tank")
             c.undress()
             assert c.has(app.pick.BASE_STYLE, style) && c.has(app.pick.BASE_BOTTOM, "original")
-            assert c.worn().is_empty() == (style != "tank")
+            assert !c.worn().contains("hoodie") && c.worn().contains("tank") == (style == "tank")
         }
     }
 }
@@ -458,9 +591,48 @@ test "undressing leaves only the base layer" {
     c.choose(app.pick.TOP, "hoodie")
     c.choose(app.pick.SHOES, "boots")
     c.undress()
-    assert c.worn() == ["tank"]
+    assert c.worn() == ["tube", "brief"]
+    c.choose(app.pick.BASE_STYLE, "tank")
+    assert c.worn() == ["brief", "tank"]
+    c.choose(app.pick.BASE_STYLE, "auto")
     c.choose(app.pick.BODY, "m")
+    assert c.worn() == ["trunks"]
+}
+test "silver is worn over everything, and comes off with the clothes" {
+    let c = Character.new()
+    c.choose(app.pick.NECK, "both")
+    c.choose(app.pick.RING, "celtic")
+    c.choose(app.pick.EYES, "veil")
+    assert c.worn() == ["tube", "brief", "collar", "crosses", "celtic", "veil"]
+    c.undress()
+    assert c.worn() == ["tube", "brief"]
+}
+test "clothes with colors of their own are not printed on" {
+    let c = Character.new()
+    c.choose(app.pick.TOP, "rock")
+    c.choose(app.pick.BOTTOM, "leathers")
+    assert !c.can_print() && !c.can_rip() && c.own_colors(app.pick.TOP)
+    c.choose(app.pick.TOP, "tee")
+    assert c.can_print() && !c.own_colors(app.pick.TOP)
+}
+test "each part of the underwear comes off by itself" {
+    let c = Character.new()
+    c.undress()
+    assert c.has(app.pick.BASE_STYLE, "auto") && c.has(app.pick.BASE_BOTTOM, "auto")
+    c.choose(app.pick.BASE_STYLE, "none")
+    assert c.worn() == ["brief"]
+    c.choose(app.pick.BASE_BOTTOM, "none")
     assert c.worn().is_empty()
+    c.choose(app.pick.BASE_STYLE, "fit")
+    c.choose(app.pick.BASE_BOTTOM, "fit")
+    assert c.worn() == ["band", "trunks"]
+    // The original underwear gives way below clothes.
+    c.choose(app.pick.BASE_STYLE, "original")
+    c.choose(app.pick.BASE_BOTTOM, "original")
+    assert c.worn().is_empty()
+    c.choose(app.pick.TOP, "tee")
+    c.choose(app.pick.BOTTOM, "skirt")
+    assert c.worn() == ["brief", "skirt", "tee"]
 }
 test "a character saved before there were eyebrow styles loads with the usual ones" {
     let c = Character.from_json(std.json.Value.parse("{\"name\":\"Old\",\"brows\":\"thin\",\"hairColor\":\"#c9a25f\"}")?)

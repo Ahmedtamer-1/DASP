@@ -1,0 +1,154 @@
+/// Fabric is stretched from one side of the seat to the other. It does not follow the skin in between.
+namespace app.span
+
+/// How far back a surface reaches, in columns seen from behind.
+priv const WIDE: f32 = 0.100
+priv const LOW: f32 = -0.080
+priv const DX: f32 = 0.004
+priv const DY: f32 = 0.008
+priv const NX: u64 = 51u64
+priv const NY: u64 = 37u64
+priv const NONE: f32 = -9.0
+/// What is left of the hollow, in metres.
+priv const DIP: f32 = 0.0045
+
+pub struct Span {
+    /// For each row the fullest points of the left and of the right, as x and z, and how much it is stretched.
+    priv rows: Vec<[f32; 5]>
+}
+priv fn column(u: u64) -> f32 { u.to_f32() * DX - WIDE }
+priv fn reach(at: Vec<math.Vec3>, tris: Vec<u32>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(NX * NY, NONE)
+    for t in 0u64..(tris.len() / 3u64) {
+        let a = at[tris[t * 3u64].to_u64()]
+        let b = at[tris[t * 3u64 + 1u64].to_u64()]
+        let c = at[tris[t * 3u64 + 2u64].to_u64()]
+        let x0 = std.f32.min(a.x, std.f32.min(b.x, c.x))
+        let x1 = std.f32.max(a.x, std.f32.max(b.x, c.x))
+        let y0 = std.f32.min(a.y, std.f32.min(b.y, c.y))
+        let y1 = std.f32.max(a.y, std.f32.max(b.y, c.y))
+        if std.f32.max(a.z, std.f32.max(b.z, c.z)) < 0.03 || x1 < -WIDE || x0 > WIDE || y1 < LOW || y0 > LOW + DY * (NY - 1u64).to_f32() {
+            continue
+        }
+        let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+        if std.f32.abs(area) < 0.000000001 {
+            continue
+        }
+        let i0 = std.f32.max(std.f32.ceil((x0 + WIDE) / DX), 0.0).to_u64()
+        let j0 = std.f32.max(std.f32.ceil((y0 - LOW) / DY), 0.0).to_u64()
+        for j in j0..NY {
+            let y = LOW + j.to_f32() * DY
+            if y > y1 { break }
+            for i in i0..NX {
+                let x = column(i)
+                if x > x1 { break }
+                let v = ((x - a.x) * (c.y - a.y) - (c.x - a.x) * (y - a.y)) / area
+                let w = ((b.x - a.x) * (y - a.y) - (x - a.x) * (b.y - a.y)) / area
+                if v >= -0.0001 && w >= -0.0001 && v + w <= 1.0001 {
+                    out[j * NX + i] = std.f32.max(out[j * NX + i], a.z + v * (b.z - a.z) + w * (c.z - a.z))
+                }
+            }
+        }
+    }
+    out
+}
+pub fn Span.of(at: Vec<math.Vec3>, tris: Vec<u32>) -> Span {
+    let far = reach(at, tris)
+    let rows: Vec<[f32; 5]> = Vec.filled(NY, [0.0, 0.0, 0.0, 0.0, -1.0])
+    for j in 0u64..NY {
+        let l = 0u64
+        let r = NX - 1u64
+        for i in 0u64..(NX / 2u64) {
+            let o = NX - 1u64 - i
+            if far[j * NX + i] >= far[j * NX + l] { l = i }
+            if far[j * NX + o] >= far[j * NX + r] { r = o }
+        }
+        let zl = far[j * NX + l]
+        let zr = far[j * NX + r]
+        if zl < 0.0 || zr < 0.0 || r <= l + 2u64 {
+            continue
+        }
+        // Below, where the legs part, fabric passes between them. Above is the small of the back. A narrow strip lies between
+        // both sides anyway.
+        let y = LOW + j.to_f32() * DY
+        let much = app.shape.smooth(-0.065, -0.010, y) * app.shape.smooth(0.215, 0.160, y) * app.shape.smooth(0.010, 0.040, (r - l).to_f32() * DX)
+        rows[j] = [column(l), zl, column(r), zr, much]
+    }
+    for _ in 0u64..3u64 {
+        rows = Vec.from_fn(NY) { j =>
+            let o = rows[j]
+            if o[4] >= 0.0 {
+                let a = if j > 0u64 && rows[j - 1u64][4] >= 0.0 { rows[j - 1u64] } else { o }
+                let b = if j + 1u64 < NY && rows[j + 1u64][4] >= 0.0 { rows[j + 1u64] } else { o }
+                for k in 0u64..4u64 {
+                    o[k] = 0.25 * a[k] + 0.5 * rows[j][k] + 0.25 * b[k]
+                }
+            }
+            o
+        }
+    }
+    Span { rows }
+}
+/// How far a point moves back that is `deep` below the outside of the fabric.
+pub fn Span.back(s: Span, p: math.Vec3, deep: f32) -> f32 {
+    let v = (p.y - LOW) / DY
+    if p.z < 0.03 || v <= 0.0 || v >= (NY - 1u64).to_f32() {
+        return 0.0
+    }
+    let j = v.to_u64()
+    let g = v - j.to_f32()
+    let a = s.rows[j]
+    let b = s.rows[j + 1u64]
+    if a[4] <= 0.0 && b[4] <= 0.0 {
+        return 0.0
+    }
+    if a[4] < 0.0 { a = b } else if b[4] < 0.0 { b = a }
+    let m: [f32; 5] = [0.0; 5]
+    for k in 0u64..5u64 {
+        m[k] = a[k] + (b[k] - a[k]) * g
+    }
+    let t = (p.x - m[0]) / (m[2] - m[0])
+    if t <= 0.0 || t >= 1.0 {
+        return 0.0
+    }
+    let goal = m[1] + (m[3] - m[1]) * t - DIP * 4.0 * t * (1.0 - t) - deep
+    // A little of the depth is kept. Points that fell together would be sewn together.
+    0.95 * m[4] * std.f32.max(goal - p.z, 0.0) * app.shape.smooth(0.03, 0.08, p.z)
+}
+pub fn Span.over(s: Span, p: math.Vec3, deep: f32) -> math.Vec3 { math.Vec3.new(p.x, p.y, p.z + s.back(p, deep)) }
+/// How much of the way a point faces is decided by the stretched fabric, and no longer by the skin below it.
+pub fn Span.share(s: Span, p: math.Vec3, deep: f32) -> f32 { app.shape.smooth(0.0, 0.0015, s.back(p, deep)) }
+
+/// Two round forms side by side, seen from behind, with a hollow between them.
+priv fn forms() -> (Vec<math.Vec3>, Vec<u32>) {
+    let at: Vec<math.Vec3> = []
+    let tris: Vec<u32> = []
+    for j in 0u32..41u32 {
+        for i in 0u32..61u32 {
+            let x = i.to_f32() * 0.004 - 0.12
+            let d = std.f32.abs(x) - 0.06
+            at.push(math.Vec3.new(x, j.to_f32() * 0.008 - 0.12, 0.13 + std.f32.sqrt(std.f32.max(0.0049 - d * d, 0.0))))
+            if i > 0u32 && j > 0u32 {
+                let k = j * 61u32 + i
+                for o in [k, k - 1u32, k - 61u32, k - 1u32, k - 62u32, k - 61u32] { tris.push(o) }
+            }
+        }
+    }
+    (at, tris)
+}
+test "fabric spans the hollow, leaves the forms, and keeps its thickness" {
+    let (at, tris) = forms()
+    let s = Span.of(at, tris)
+    for p in at {
+        let to = s.over(p, 0.0)
+        assert to.z >= p.z && to.x == p.x && to.y == p.y
+        if p.y > 0.0 && p.y < 0.13 {
+            if std.f32.abs(p.x) < 0.05 { assert to.z > 0.13 + 0.07 - 0.010 }
+            let inside = s.over(math.Vec3.new(p.x, p.y, p.z - 0.002), 0.002)
+            assert std.f32.abs(to.z - inside.z - 0.002) < 0.0001
+        }
+        // Between the legs, and in front, all stays as it is.
+        if p.y < -0.075 { assert to.z == p.z }
+        assert s.back(math.Vec3.new(p.x, p.y, -0.05), 0.0) == 0.0
+    }
+}
