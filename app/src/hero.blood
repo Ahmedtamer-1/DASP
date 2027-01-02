@@ -1003,6 +1003,9 @@ pub fn Hero.paint(mut h: Hero, lib: app.library.Library, c: app.character.Charac
     let covered = if base_top || clay { 0 } else { 1 }
     h.pieces[0].mesh.flags = covered
     h.pieces[0].mesh.behind = behind
+    // The skin as it shows through tights, see `tan`.
+    let skin = app.character.light(c.dye(app.dye.SKIN))
+    let beneath = [skin[0] * 0.62, skin[1] * 0.62, skin[2] * 0.62]
     for i in 0u64..h.parts.len() {
         let slot = h.parts[i].slot
         let m = h.pieces[i + 1u64].mesh
@@ -1013,7 +1016,7 @@ pub fn Hero.paint(mut h: Hero, lib: app.library.Library, c: app.character.Charac
             app.body.SHOES => app.character.dyed(c.dye(app.dye.SHOES))
             _ => [0.018, 0.016, 0.022]
         }
-        m.accent = app.character.dyed(c.dye(app.dye.ACCENT))
+        m.accent = if slot == app.body.LEGS { beneath } else { app.character.dyed(c.dye(app.dye.ACCENT)) }
         m.stuff = h.parts[i].stuff.to_i32()
         m.art = if slot == app.body.TOP && c.can_print() { place_in(["plain", "stripes", "band", "sun", "check", "dots"], c.pick(app.pick.PRINT)) } else { 0 }
         m.tuck = if slot == app.body.TOP && tucked { waist } else if slot == app.body.LEGS { -0.05 } else { -9.0 }
@@ -1021,7 +1024,7 @@ pub fn Hero.paint(mut h: Hero, lib: app.library.Library, c: app.character.Charac
         m.pull = if slot != app.body.BOTTOM || !has_top || c.own_colors(app.pick.BOTTOM) { 0.0 } else if over { 0.006 } else { -0.006 }
         m.behind = match slot {
             app.body.BOTTOM => if over { 0.045 } else { -0.030 }
-            app.body.LEGS => std.f32.max(behind - 0.003, 0.0)
+            app.body.LEGS => std.f32.max(behind - 0.012, 0.0)
             app.body.UNDER => behind
             _ => 0.0
         }

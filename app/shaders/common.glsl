@@ -41,7 +41,8 @@ layout(buffer_reference, scalar) readonly buffer Frame {
   vec3 tan; float freckles; vec3 lipTint; float moles; vec3 iris; float blush; vec3 hairTint; float scar;
   vec4 eyes[2]; vec2 gaze; float scalp, stubble; float brow, pores, age, oil; vec3 shadeTint; float shadeAmount; float liner, gloss, flush, veins;
   vec3 sway[2]; vec3 swayWas[2]; vec3 skull[2]; float spin, spinWas; float still, grain; int skinTex, shadowTex; float floorY, glare; float mood[16], moodWas[16]; vec4 motion[2]; vec4 skinControls;
-  vec4 air[32], sun, moon, day; vec3 airUp; float pad0; vec3 airDown; int glowCount; vec3 sunlit; float pad1; vec4 glows[32]; mat4 lightVpFar; ivec4 shadowFar;   // day: the hour, lamps, stars, how used the eye is to the dark. glows: place and reach, color and whether inside.
+  vec4 air[32], sun, moon, day; vec3 airUp; float pad0; vec3 airDown; int glowCount; vec3 sunlit; float pad1; vec4 glows[32]; mat4 lightVpFar; ivec4 shadowFar; vec4 look[3];   // What one step to the right, up, and ahead is on the screen. Then how depth is stored.
+   // day: the hour, lamps, stars, how used the eye is to the dark. glows: place and reach, color and whether inside.
 };
 layout(push_constant, scalar) uniform Push { Frame F; uint a, b, c, d; vec4 v, w; uint64_t p, q, r; } P;
 #define F P.F
@@ -76,7 +77,8 @@ mat3x4 bones_of(Rest r, bool was) {
   return m;
 }
 vec3 through(mat3x4 m, vec4 p) { return vec3(dot(m[0], p), dot(m[1], p), dot(m[2], p)); }
-vec3 place(vec2 uv, float depth) { vec4 p = F.inv * vec4(uv.x * 2. - 1., 1. - uv.y * 2., depth, 1.); return p.xyz / p.w; }
+// Not by the inverse of the matrix: that is off by centimeters far away, and a wall that is off shades itself.
+vec3 place(vec2 uv, float depth) { return F.eye + (F.look[2].xyz + F.look[0].xyz * (uv.x * 2. - 1.) + F.look[1].xyz * (1. - uv.y * 2.)) * (F.look[1].w / (F.look[0].w - depth)); }
 
 // Shared surface parameters for rasterization, screen-space diffusion and secondary rays.
 const vec3 SKIN_DEPTH = vec3(.00175, .00072, .00042);

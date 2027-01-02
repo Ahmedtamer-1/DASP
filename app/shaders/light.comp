@@ -99,7 +99,9 @@ bool meet(vec3 o, vec3 d, float near, float far, uint who, out Spot s) {
   else if (m.mode == 5) s.kind = FLOOR; else if (lum(m.glow) > .05) { s.kind = GLOW; s.base = m.glow; } else if (m.mode == 3) { s.kind = SOLID; s.rough = m.rough; s.f0 = mix(.04, lum(m.tint), m.metal); }
   return true;
 }
-vec3 away(Spot s, vec3 d) { return s.at + s.G * sign(dot(d, s.G) + 1e-6) * (.0004 + .00002 * length(s.at - F.eye)); }
+/* How far from a surface rays start. Depth gets coarser with the square of the distance. */
+float away_by(float d) { return .0004 + .00002 * d + min(.000008 * d * d, .6); }
+vec3 away(Spot s, vec3 d) { return s.at + s.G * sign(dot(d, s.G) + 1e-6) * away_by(length(s.at - F.eye)); }
 float least(Spot s) { return F.scene == 1 && s.kind == FLAG ? 1.1 : s.kind == HAIR ? .010 : s.kind == FABRIC ? .004 : s.kind == SKIN || s.kind == EYE ? .0012 : .001; }
 uint others(Spot s) { return s.kind == HAIR ? 15u : 15u; }
 /* Light of one lamp that reaches a spot, 0 when something stands between. */

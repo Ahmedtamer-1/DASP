@@ -232,10 +232,10 @@ priv fn matrix(f: Vec<f32>, k: u64) -> math.Mat4 {
 }
 /// What is known of the run: speed, orbs found, orbs in all, and time.
 pub fn Course.run(c: Course) -> [f32; 4] { [c.sim.out[22], c.sim.out[24], c.sim.out[25], c.sim.out[26]] }
+/// The nearest that the camera of the course shows.
+const NEAR: f32 = 0.1
 pub fn Course.view(c: Course, light: app.render.Light, time: f32, still: bool, flare: f32) -> app.render.View {
     let m = matrix(c.sim.out, 0u64)
-    // The course counts depth from -1, the card from 0.
-    let fix = math.Mat4.from_cols(math.Vec4.new(1.0, 0.0, 0.0, 0.0), math.Vec4.new(0.0, 1.0, 0.0, 0.0), math.Vec4.new(0.0, 0.0, 0.5, 0.0), math.Vec4.new(0.0, 0.0, 0.5, 1.0))
     let up = math.Vec3.new(m.x_axis.y, m.y_axis.y, m.z_axis.y).length()
     let f = c.sim.out.slice(16u64, 22u64)
     let air = app.air.Air {}
@@ -243,7 +243,7 @@ pub fn Course.view(c: Course, light: app.render.Light, time: f32, still: bool, f
         air = app.air.Air.new(c.sim.it.town[0].hour, c.dark)
         air.lit(c.sim.it.town[0].near(math.Vec3.new(f[3], f[4] + 1.0, f[5])), time)
     }
-    app.render.View { air, vp: fix.mul(m), eye: math.Vec3.new(f[0], f[1], f[2]), fov_scale: 1.0 / up, light, place: .None, focus: math.Vec3.new(f[3], f[4] + 0.9, f[5]), time, flare, still, cut: c.hurt, hair: 0.6 }
+    app.render.View { near: NEAR, air, vp: m, eye: math.Vec3.new(f[0], f[1], f[2]), fov_scale: 1.0 / up, light, place: .None, focus: math.Vec3.new(f[3], f[4] + 0.9, f[5]), time, flare, still, cut: c.hurt, hair: 0.6 }
 }
 /// What is written over the course: the orbs, the time, and the speed while it is played, and what was last said.
 pub fn Course.show(c: Course, mut ui: app.ui.Ui, playing: bool) {
@@ -268,5 +268,18 @@ pub fn Course.show(c: Course, mut ui: app.ui.Ui, playing: bool) {
         let r = app.ui.rect((ui.w - w) * 0.5, ui.h * 0.22, w, 52.0)
         ui.fill(r, 26.0, app.ui.shade(0.0, 0.30 * a))
         ui.centered(ui.w * 0.5, r.y + 26.0, 22.0, .Bold, app.ui.ink(a), c.note)
+    }
+}
+test "a pixel of the course is found again where it was drawn" {
+    let .Some(s) = app.sim.Game.new() else { return }
+    for _ in 0u64..5u64 {
+        s.frame(1024u64, 0.0166667, 1.7777, 0u32, [0.0, 0.0], [0.0, 0.0])
+    }
+    let m = matrix(s.out, 0u64)
+    let eye = math.Vec3.new(s.out[16], s.out[17], s.out[18])
+    // On the paving, on the west front, and high on a tower.
+    for at in [math.Vec3.new(20.0, 0.0, 1.0), math.Vec3.new(79.0, 12.0, 4.0), math.Vec3.new(80.0, 45.0, -9.0)] {
+        let c = m.mul_vec4(math.Vec4.new(at.x, at.y, at.z, 1.0))
+        assert app.render.found(app.render.look_of(m, NEAR), eye, c.x / c.w, c.y / c.w, c.z / c.w).distance(at) < 0.0004 + 0.00002 * 60.0 + 0.000008 * 60.0 * 60.0
     }
 }
